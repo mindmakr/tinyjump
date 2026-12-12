@@ -19,6 +19,7 @@ ROWS=$(awk '
   }' docs/vision.md)
 [[ -n "$ROWS" ]] || { echo "no platform table found in docs/vision.md" >&2; exit 1; }
 ROWS="$ROWS" awk '{ if (index($0, "<!-- PLATFORMS -->")) { sub(/<!-- PLATFORMS -->/, ENVIRON["ROWS"]) } print }' site/index.html > "$out/index.html"
+cp site/lucid-coding.jpg "$out/"
 cp site/demo/index.html "$out/demo/"
 cp hosts/web/tinyjump.js "$out/demo/"
 cp target/wasm32-unknown-unknown/small/tj_wasm.wasm "$out/demo/tinyjump.wasm"

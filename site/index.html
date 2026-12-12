@@ -4,8 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23111114'/%3E%3Cpath d='M9 22L16 9l7 13h-4.2L16 16.5 13.2 22z' fill='%23ff6b2c'/%3E%3C/svg%3E">
-  <title>tinyjump — One runtime for humans and AI agents to build reliable software</title>
-  <meta name="description" content="Open-source runtime where humans and AI agents collaborate to build reliable, private, native software. One TypeScript-shaped codebase compiles to Web, Android, iOS, and a durable real-time backend.">
+  <title>tinyjump: bring human engineering back into agentic coding</title>
+  <meta name="description" content="Open-source runtime for Lucid Coding: people set the bar, AI agents build to it, and proof decides. One TypeScript-shaped codebase runs on Web, Android, iOS, macOS, Linux and a durable real-time server.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://mindmakr.github.io/tinyjump/">
+  <meta property="og:title" content="tinyjump: bring human engineering back into agentic coding">
+  <meta property="og:description" content="Open-source runtime for Lucid Coding: people set the bar, AI agents build to it, and proof decides. One TypeScript-shaped codebase runs on Web, Android, iOS, macOS, Linux and a durable real-time server.">
+  <meta property="og:image" content="https://mindmakr.github.io/tinyjump/lucid-coding.jpg">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="720">
+  <meta name="twitter:card" content="summary_large_image">
   <style>
     :root {
       --bg: #fafaf8;
@@ -952,6 +960,15 @@
     .decision span { color: var(--fg-2); }
 
     /* Footer */
+    /* Lucid Coding */
+    .lucid-grid { gap: 44px; }
+    .lucid-list { margin: 18px 0 26px; padding-left: 20px; color: var(--fg-2); }
+    .lucid-list li { margin-bottom: 8px; }
+    .video-link { display: block; align-self: center; text-decoration: none; }
+    .video-link:hover span { color: var(--accent); }
+    .video-link img { display: block; width: 100%; height: auto; border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); }
+    .video-link span { display: flex; align-items: center; gap: 8px; margin-top: 16px; font-weight: 600; }
+
     footer {
       padding: 40px 0 56px;
       color: var(--muted);
@@ -1024,7 +1041,7 @@
         <a href="#what-it-can">What it can</a>
         <a href="#timeline">Timeline</a>
         <a href="guide/">Agent Skills</a>
-        <a href="https://mindmakr.github.io/tj-plugins/">Registry</a>
+        <a href="#lucid-coding">Lucid Coding</a>
       </nav>
       <div class="nav-actions">
         <a class="btn sm" href="https://mindmakr.github.io/tj-plugins/">Registry</a>
@@ -1127,6 +1144,30 @@
             <span>Device plugins, WebRTC, desktop hosts &amp; 12 registry pkgs</span>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- LUCID CODING -->
+    <section id="lucid-coding" class="sec tinted">
+      <div class="wrap grid-2 lucid-grid">
+        <div>
+          <h2>Bring human engineering back into agentic coding</h2>
+          <p class="sec-sub"><strong>Vibe coding is a feeling. Lucid Coding is knowing.</strong> Agents write the code. You know what they changed, why, and what proved it. tinyjump gives you and your agents what that takes:</p>
+          <ul class="lucid-list">
+            <li><strong>Instruments, not just screenshots.</strong> Agents read the live app's screen tree, state and timings through <code>tj mcp</code>.</li>
+            <li><strong>Evidence for every pass.</strong> <code>tj test</code> replays a run the same way each time, and <code>tj review</code> checks layout, accessibility and contrast.</li>
+            <li><strong>A person decides when it matters.</strong> With <code>tj:approve</code>, an agent's action waits for someone to say yes.</li>
+          </ul>
+          <div class="hero-cta" style="margin-bottom:0;">
+            <a class="btn accent" href="https://mindmakr.github.io/coordinator/lucid-coding.html">Read the manifesto</a>
+            <a class="btn" href="https://mindmakr.github.io/coordinator/lucid-coding-whitepaper.html">Whitepaper</a>
+            <a class="btn" href="https://x.com/asifraja/status/2131776501750345909">Join in on X</a>
+          </div>
+        </div>
+        <a class="video-link" href="https://www.youtube.com/watch?v=jN9OKXTb-JE">
+          <img src="lucid-coding.jpg" width="1280" height="720" alt="Asif Raja, beside the words: Lucid Coding, the new standard for AI agentic coding">
+          <span><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l14 8-14 8z"/></svg>Watch the video (8 min)</span>
+        </a>
       </div>
     </section>
 
@@ -2003,6 +2044,8 @@ curl -X POST localhost:4700/api/Cart/demo/add \
         <strong style="color:var(--fg);">tinyjump</strong> · Created by Asif Raja (<a href="https://github.com/mindmakr">mindmakr</a>) · Dual-licensed MIT / Apache-2.0
       </div>
       <div class="footer-links">
+        <a href="https://mindmakr.github.io/coordinator/lucid-coding.html">Lucid Coding</a>
+        <a href="https://www.youtube.com/watch?v=jN9OKXTb-JE">Video</a>
         <a href="guide/">Agent Skills</a>
         <a href="demo/">Demo</a>
         <a href="https://github.com/mindmakr/tinyjump/blob/main/docs/language.md">Language</a>
