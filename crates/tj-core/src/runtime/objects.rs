@@ -38,7 +38,7 @@ pub(crate) struct Instance {
     pub(crate) alarms: Vec<Alarm>,
     /// The change number of the current state: assigned here for objects this runtime owns,
     /// the server's for replicas. Streams resume from it and replicas ignore older states.
-    seq: u64,
+    pub(crate) seq: u64,
     /// Results of recent calls made with an id (see `calls.rs`), oldest first.
     pub(crate) calls: Vec<CallRecord>,
     /// The last persisted record, to skip unchanged writes.
@@ -273,7 +273,7 @@ impl Runtime {
         if self.now >= self.unload_after {
             self.mend();
             let (touched, unsure) = (&self.touched, &self.unsure);
-            self.instances.retain(|key, i| i.remote || !i.alarms.is_empty() || Rc::strong_count(&i.handle) > 1 || touched.contains(key) || unsure.contains(key) || !unshared(&Value::Rec(i.state.clone().into()), 2));
+            self.instances.retain(|key, i| i.remote || !i.alarms.is_empty() || Rc::strong_count(&i.handle) > 1 || touched.contains(key) || unsure.contains_key(key) || !unshared(&Value::Rec(i.state.clone().into()), 2));
             if self.instances.len() >= self.max_objects {
                 self.unload_after = self.now + 1000.0;
             }
@@ -287,27 +287,32 @@ impl Runtime {
         let Some(inst) = self.instances.get(key) else { return };
         if self.store.load(&inst.handle.key()).is_ok_and(|text| text.unwrap_or_default() == inst.saved) {
             self.unsure.remove(key);
-        } else {
-            self.unsure.insert(key.clone());
+            return;
+        }
+        // What an erasure may have blanked stays so: the erasure is tried again by itself.
+        let mend = !self.erasing && self.unsure.get(key).map_or(true, |m| *m);
+        self.unsure.insert(key.clone(), mend);
+        if mend && !std::mem::replace(&mut self.mending, true) {
+            self.push_timer(self.now, TimerKind::Mend);
         }
     }
 
-    /// Writes what memory holds over records that a failed save left different. Not those of
-    /// people: the failed save may have been an erasure, which is tried again by itself.
+    /// Writes what memory holds over records that a failed save left different, so a refused
+    /// change does not come back after a restart. Whether none is left to write.
     #[cfg(feature = "server")]
-    fn mend(&mut self) {
-        for key in self.unsure.iter().cloned().collect::<Vec<_>>() {
+    pub(crate) fn mend(&mut self) -> bool {
+        let mut all = true;
+        for key in self.unsure.iter().filter(|(_, mend)| **mend).map(|(key, _)| key.clone()).collect::<Vec<_>>() {
             let Some(inst) = self.instances.get(&key) else { continue };
-            let def = &self.program.objects[key.0 as usize];
-            if !def.pii.is_empty() || def.belongs_to_a_person() {
-                continue;
-            }
             let object = inst.handle.key();
             let done = if inst.saved.is_empty() { self.store.remove(&object) } else { self.store.save(&object, &inst.saved) };
             if done.is_ok() {
                 self.unsure.remove(&key);
+            } else {
+                all = false;
             }
         }
+        all
     }
 
     /// Whether a deleted object of this class needs no blank record: no device can have read
@@ -727,9 +732,12 @@ impl Runtime {
         }
     }
 
+    /// The alarm `id`, if it is due: one brought forward by a change that was not saved is
+    /// back at its own time, and its early timer finds nothing.
     pub(crate) fn take_alarm(&mut self, o: &ObjRef, id: u64) -> Option<Alarm> {
+        let now = self.now;
         let inst = self.instances.get_mut(&(o.class, o.id.clone()))?;
-        let i = inst.alarms.iter().position(|a| a.id == id)?;
+        let i = inst.alarms.iter().position(|a| a.id == id && a.at <= now)?;
         let a = inst.alarms.remove(i);
         self.consumed_alarms.push(((o.class, o.id.clone()), id));
         self.touch(o);
@@ -1395,7 +1403,8 @@ impl Runtime {
             let remote = inst.remote;
             let mut record = Stored { state, alarms: inst.alarms.clone(), seq: inst.seq, calls: inst.calls.clone(), created: inst.created, changed: inst.changed };
             let mut text = serde_json::to_string(&record).expect("JSON values serialize");
-            if text == inst.saved {
+            // An erased record is written even if it was blank before: its key is gone.
+            if text == inst.saved && !inst.cleared {
                 continue;
             }
             #[cfg(feature = "server")]
@@ -1471,8 +1480,13 @@ impl Runtime {
             }
         }
         if failed {
+            // What an erasure did save stays erased; trying it again does the rest.
             #[cfg(feature = "server")]
-            if !saved_before.is_empty() {
+            let erasing = self.erasing;
+            #[cfg(not(feature = "server"))]
+            let erasing = false;
+            #[cfg(feature = "server")]
+            if !erasing {
                 for (prev_key, prev_obj, prev_saved, prev_seq) in saved_before.into_iter().rev() {
                     if prev_saved.is_empty() {
                         let _ = self.store.remove(&prev_obj);
@@ -1492,7 +1506,7 @@ impl Runtime {
             }
             let mut i = 0;
             self.outputs.retain(|o| {
-                let keep = i < mark || !matches!(o, Output::Changed { .. } | Output::Emit { .. } | Output::Effect { .. });
+                let keep = i < mark || erasing || !matches!(o, Output::Changed { .. } | Output::Emit { .. } | Output::Effect { .. });
                 i += 1;
                 keep
             });
@@ -1570,7 +1584,8 @@ impl Runtime {
             for a in &mut alarms {
                 self.keep_alarm_id(a);
                 if consumed.iter().any(|(k, id)| k == key && *id == a.id) {
-                    self.push_timer(a.at, TimerKind::Alarm { obj: handle.clone(), alarm: a.id });
+                    // Not at once: a full disk would keep the server busy with nothing else.
+                    self.push_timer(self.now + 1000.0, TimerKind::Alarm { obj: handle.clone(), alarm: a.id });
                 }
             }
         }
