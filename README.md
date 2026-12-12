@@ -5,7 +5,11 @@ TypeScript-shaped file. Durable **objects** hold state, timers and events. The U
 with **native widgets**. The same objects are your **backend API**. Every host has
 built-in **automation**, so AI agents can write, run and check apps in one loop.
 
-**[Try it in your browser](https://mindmakr.github.io/tinyjump/demo/)** · [Site](https://mindmakr.github.io/tinyjump/) · [Registry](https://mindmakr.github.io/tj-plugins/)
+**[Try it in your browser](https://mindmakr.github.io/tinyjump/demo/)** · [Site](https://mindmakr.github.io/tinyjump/) · [Registry](https://mindmakr.github.io/tj-plugins/) · [Video](https://www.youtube.com/watch?v=jN9OKXTb-JE)
+
+tinyjump is built for [Lucid Coding](https://mindmakr.github.io/coordinator/lucid-coding.html),
+which brings human engineering back into agentic coding: agents write the code, and you know
+what they changed, why, and what proved it.
 
 > Status: early. The language, VM, runtime, web, Android and iOS hosts, and the
 > Linux/Windows/macOS server work. See [docs/vision.md](docs/vision.md).
