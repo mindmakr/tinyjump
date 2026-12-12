@@ -519,8 +519,13 @@ impl Runtime {
         let Json::Object(state) = Value::Rec(self.defaults(class).map_err(|e| e.message())?.into()).to_json()? else { unreachable!("state is a record") };
         self.change_seq += 1;
         let seq = self.change_seq;
-        let record = serde_json::json!({ "state": state, "seq": seq });
-        self.store.save(key, &record.to_string())?;
+        if self.program.objects[class as usize].read.is_none() {
+            // No device can have read it, so none needs the blank.
+            self.store.remove(key)?;
+        } else {
+            let record = serde_json::json!({ "state": state, "seq": seq });
+            self.store.save(key, &record.to_string())?;
+        }
         self.store.save("tj:seq", &seq.to_string())?;
         // Replicas hear of it as a deletion, like any erasure.
         self.outputs.push(Output::Changed { object: key.to_string(), state: Json::Null, seq });

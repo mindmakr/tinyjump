@@ -1429,15 +1429,84 @@ fn a_call_id_belongs_to_one_caller_and_one_call() {
 }
 
 #[test]
-fn remote_requests_cannot_load_unlimited_objects() {
-    let program = compile(GUARDED).unwrap();
-    let opts = Options { server: true, render: false, max_objects: 2, ..Options::new(0.0, 7) };
-    let mut rt = Runtime::boot(program, Box::new(Shared::default()), opts).unwrap().0;
+fn a_full_server_unloads_idle_objects_and_refuses_only_when_the_rest_are_busy() {
+    let src = r#"let kept: any = null
+@server @read("anyone") object Board {
+  notes: string[] = []
+  seen: number = 0
+  @allow("anyone") add(text: string) { this.notes.push(text) }
+  @allow("anyone") later() { this.schedule(1000, "note") }
+  private note() { this.notes.push("on time") }
+  @allow("anyone") keep() { kept = this.notes }
+  @allow("anyone") async wait() { const r = await fetch("https://x.test/"); this.notes.push("waited") }
+  @allow("anyone") kept(): number { return kept.length }
+}"#;
+    let store = Shared::default();
+    let opts = Options { server: true, render: false, max_objects: 4, ..Options::new(0.0, 7) };
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), opts).unwrap().0;
     let anon = || who("", &[]);
-    assert!(call_as(&mut rt, 1.0, "Board/a", "add", json!(["x"]), anon()).is_ok());
-    assert!(call_as(&mut rt, 1.0, "Board/b", "add", json!(["x"]), anon()).is_ok());
-    assert_eq!(call_as(&mut rt, 1.0, "Board/c", "add", json!(["x"]), anon()).unwrap_err().0, Some(503));
-    assert!(call_as(&mut rt, 1.0, "Board/a", "add", json!(["y"]), anon()).is_ok(), "loaded objects stay reachable");
+    let loaded = |rt: &Runtime| rt.stats()["objects"].as_object().unwrap().values().map(|n| n.as_u64().unwrap()).sum::<u64>();
+    // Ids made up by strangers no longer fill the server.
+    for i in 0..50 {
+        call_as(&mut rt, 1.0, &format!("Board/{i}"), "add", json!(["x"]), anon()).unwrap();
+        assert!(loaded(&rt) <= 4);
+    }
+    // What was unloaded comes back as it was, and its change number goes on.
+    call_as(&mut rt, 2.0, "Board/0", "add", json!(["y"]), anon()).unwrap();
+    assert_eq!(state(&mut rt, 2.0, "Board/0")["notes"], json!(["x", "y"]));
+
+    // Busy ones stay: an alarm, a call that waits, a list held elsewhere, and a repeat.
+    call_as(&mut rt, 1_000_000.0, "Board/alarm", "later", json!([]), anon()).unwrap();
+    call_as(&mut rt, 1_000_000.0, "Board/held", "keep", json!([]), anon()).unwrap();
+    let wait = |n: &str, r| Input::Call { object: format!("Board/{n}"), method: "wait".into(), args: vec![], reply: Some(r), call: None, caller: anon() };
+    let out = rt.handle(1_000_000.0, wait("w1", 5));
+    let fetched = out.iter().find_map(|o| if let Output::Effect { id, .. } = o { Some(*id) } else { None }).unwrap();
+    rt.handle(1_000_000.0, wait("w2", 6));
+    assert_eq!(call_as(&mut rt, 1_000_001.0, "Board/new", "add", json!(["x"]), anon()).unwrap_err().0, Some(503));
+    call_as(&mut rt, 1_000_001.0, "Board/held", "add", json!(["z"]), anon()).expect("loaded objects stay reachable");
+    assert_eq!(call_as(&mut rt, 1_000_001.0, "Board/held", "kept", json!([]), anon()).unwrap(), json!(1), "the same list");
+    rt.handle(1_000_002.0, answered(fetched, json!({ "status": 200, "headers": {}, "body": "" })));
+    assert_eq!(state(&mut rt, 1_000_002.0, "Board/w1")["notes"], json!(["waited"]));
+    rt.handle(1_001_000.0, Input::Tick);
+    assert_eq!(state(&mut rt, 1_001_000.0, "Board/alarm")["notes"], json!(["on time"]));
+    // And there is room again.
+    call_as(&mut rt, 1_002_000.0, "Board/new", "add", json!(["x"]), anon()).unwrap();
+}
+
+#[test]
+fn a_deleted_object_nobody_outside_could_read_leaves_no_record() {
+    let src = r#"@server object Job {
+  n: number = 0
+  set(n: number) { this.n = n }
+  done() { this.delete() }
+}
+@server @read("anyone") object Card {
+  n: number = 0
+  set(n: number) { this.n = n }
+  done() { this.delete() }
+}
+@server @read("anyone") object Api {
+  @allow("anyone") make() { Job.get("a").set(1); Card.get("a").set(1) }
+  @allow("anyone") end() { Job.get("a").done(); Card.get("a").done() }
+  @allow("anyone") again() { Job.get("a").set(2) }
+  @allow("anyone") jobs(): number { return Job.all().length }
+}"#;
+    let store = Shared::default();
+    let boot = || boot_as(src, store.clone(), 0.0, true).0;
+    let has = |k: &str| store.0.borrow().data.contains_key(k);
+    let mut rt = boot();
+    let api = |rt: &mut Runtime, m: &str| call_as(rt, 1.0, "Api/x", m, json!([]), who("", &[])).unwrap();
+    api(&mut rt, "make");
+    assert!(has("Job/a") && has("Card/a"));
+    api(&mut rt, "end");
+    // Devices may hold a copy of the card, so its record stays to tell them.
+    assert!(!has("Job/a") && has("Card/a"));
+    assert_eq!(api(&mut rt, "jobs"), json!(0));
+    let mut rt = boot();
+    assert_eq!(api(&mut rt, "jobs"), json!(0));
+    api(&mut rt, "again");
+    assert_eq!(api(&mut rt, "jobs"), json!(1));
+    assert!(has("Job/a"));
 }
 
 #[test]
@@ -5568,4 +5637,60 @@ fn personal_data_cannot_be_put_in_front_of_an_approver() {
         let e = errors(&src(fixed));
         assert!(e.contains("cannot go in `withApproval`"), "{fixed}: {e}");
     }
+}
+
+#[test]
+fn code_that_used_an_agents_tool_is_told_when_the_change_was_not_saved() {
+    let store = Flaky::default();
+    let opts = Options { server: true, render: false, ..Options::new(0.0, 7) };
+    let mut rt = Runtime::boot(compile(APPROVING).unwrap(), Box::new(store.clone()), opts).unwrap().0;
+    rt.handle(0.0, Input::Entropy { bytes: "ab".repeat(32) });
+    let mut a = Approving { rt, store: Shared::default() };
+    let sam = who("key:sam", &["staff"]);
+    let note = |a: &mut Approving, t: f64, i: usize| state(&mut a.rt, t, "NoteInbox/key:sam")["list"][i]["summary"].clone();
+    a.agent(1.0, sam.clone(), "user:boss", json!({ "order": "A1", "amount": 40 }));
+    *store.3.borrow_mut() = "Till/t".into();
+    a.decide(2.0, "user:boss", "yes");
+    assert_eq!(note(&mut a, 4.0, 0), json!("refund failed: the change could not be saved; try again"));
+    assert_eq!(a.log(4.0), json!([]));
+    store.3.borrow_mut().clear();
+    a.agent(5.0, sam, "user:boss", json!({ "order": "A1", "amount": 40 }));
+    a.decide(6.0, "user:boss", "yes");
+    assert_eq!(note(&mut a, 8.0, 1), json!("refund: done"));
+    assert_eq!(a.log(8.0).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_message_whose_change_was_not_saved_is_delivered_again() {
+    let src = r#"@server @read("anyone") object Box {
+  got: string[] = []
+  @allow("anyone") send(to: string, text: string) { this.deliver(Box.get(to), "put", text) }
+  put(text: string) {
+    this.got.push(text)
+    if (text === "bad") { throw new Error("no") }
+  }
+}"#;
+    let store = Flaky::default();
+    *store.3.borrow_mut() = "Box/a".into();
+    let opts = Options { server: true, render: false, ..Options::new(0.0, 7) };
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), opts).unwrap().0;
+    for (to, text) in [("a", "one"), ("b", "two"), ("a", "three"), ("b", "bad")] {
+        call_as(&mut rt, 1.0, "Box/from", "send", json!([to, text]), who("", &[])).unwrap();
+    }
+    let mut runs = Vec::new();
+    for t in [2.0, 3.0, 1500.0] {
+        runs.extend(rt.handle(t, Input::Tick).into_iter().filter_map(|o| if let Output::Ran { object, ok, .. } = o { Some((object, ok)) } else { None }));
+    }
+    assert!(runs.iter().any(|(o, _)| o == "Box/a") && runs.iter().all(|(o, ok)| o != "Box/a" || !ok), "reported as failed: {runs:?}");
+    // Other messages are not held up, and a method that throws is not tried again.
+    assert_eq!(state(&mut rt, 1500.0, "Box/b")["got"], json!(["two"]));
+    assert_eq!(state(&mut rt, 1500.0, "Box/a")["got"], json!([]));
+    store.3.borrow_mut().clear();
+    for t in [3000.0, 3001.0, 9000.0] {
+        rt.handle(t, Input::Tick);
+    }
+    assert_eq!(state(&mut rt, 9000.0, "Box/a")["got"], json!(["one", "three"]));
+    let mut rt = boot_as(src, store.0, 10_000.0, true).0;
+    rt.handle(10_001.0, Input::Tick);
+    assert_eq!(state(&mut rt, 10_002.0, "Box/a")["got"], json!(["one", "three"]), "once each");
 }

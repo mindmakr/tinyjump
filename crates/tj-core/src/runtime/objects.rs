@@ -167,6 +167,17 @@ pub(crate) struct Stored {
     pub(crate) changed: f64,
 }
 
+/// Whether nothing else refers to this list or record, or to one inside it; `by` counts the
+/// references to it that are known of.
+#[cfg(feature = "server")]
+fn unshared(v: &Value, by: usize) -> bool {
+    match v {
+        Value::Arr(a) => Rc::strong_count(a) == by && a.borrow().iter().all(|v| unshared(v, 1)),
+        Value::Rec(r) => Rc::strong_count(r) == by && r.borrow().values().all(|v| unshared(v, 1)),
+        _ => true,
+    }
+}
+
 impl Runtime {
     /// Returns the handle of `Class/id`, loading or creating the instance.
     pub(crate) fn instance(&mut self, class: u16, id: &str) -> Result<Rc<ObjRef>, Exc> {
@@ -240,6 +251,22 @@ impl Runtime {
     pub(crate) fn is_loaded(&self, key: &str) -> bool {
         let Some((class, id)) = key.split_once('/') else { return false };
         self.program.object(class).is_some_and(|c| self.instances.contains_key(&(c, Rc::from(id))))
+    }
+
+    /// Makes room on a full server: unloads every object that is idle, as its record brings it
+    /// back. Whether there is room now. Busy are those something refers to (a call, a timer, a
+    /// variable, another object), to the object itself or to a list or record inside it.
+    #[cfg(feature = "server")]
+    pub(crate) fn unload_idle(&mut self) -> bool {
+        // Looking through all of them for every refused request would be slow.
+        if self.now >= self.unload_after {
+            let touched = &self.touched;
+            self.instances.retain(|key, i| i.remote || !i.alarms.is_empty() || Rc::strong_count(&i.handle) > 1 || touched.contains(key) || !unshared(&Value::Rec(i.state.clone().into()), 2));
+            if self.instances.len() >= self.max_objects {
+                self.unload_after = self.now + 1000.0;
+            }
+        }
+        self.instances.len() < self.max_objects
     }
 
     /// A fresh record of the default state of class `class`.
@@ -774,6 +801,7 @@ impl Runtime {
     #[cfg(feature = "server")]
     pub(crate) fn deliver_pending_messages(&mut self) {
         let count = self.messages.len().min(MESSAGE_BATCH_LIMIT);
+        let mut again = false;
         for _ in 0..count {
             let Some(msg) = self.messages.pop_front() else { break };
             let text = serde_json::to_string(&self.messages).expect("messages serialize");
@@ -816,9 +844,11 @@ impl Runtime {
             }
             let args = msg.args.iter().map(Value::from_json).collect();
             let who = msg.caller.as_ref().map_or(Who::System, |c| Who::from_caller(c, self.server));
+            let (id, method) = (msg.id, msg.method.clone());
+            self.consumed_message = Some(msg);
             self.invoke(
                 target,
-                &msg.method,
+                &method,
                 args,
                 false,
                 None,
@@ -829,9 +859,12 @@ impl Runtime {
                     call_id: None,
                 },
             );
+            // Not taken by a save: the call has not started, as its object is busy.
+            self.consumed_message = None;
+            again |= self.messages.back().is_some_and(|m| m.id == id);
         }
         if !self.messages.is_empty() {
-            self.push_timer(self.now, TimerKind::Message);
+            self.push_timer(if again { self.now + 1000.0 } else { self.now }, TimerKind::Message);
         }
     }
 
@@ -1130,6 +1163,8 @@ impl Runtime {
         self.staged_messages.clear();
         let touched = std::mem::take(&mut self.touched);
         let consumed = std::mem::take(&mut self.consumed_alarms);
+        #[cfg(feature = "server")]
+        self.consumed_message.take();
         for key in &touched {
             self.revert(key, &consumed, false);
         }
@@ -1229,6 +1264,8 @@ impl Runtime {
         }
         let mut touched = std::mem::take(&mut self.touched);
         let consumed = std::mem::take(&mut self.consumed_alarms);
+        #[cfg(feature = "server")]
+        let message = self.consumed_message.take();
         let mut index_changed = false;
         let mut seq_changed = false;
         let mut failed = false;
@@ -1295,7 +1332,10 @@ impl Runtime {
                 }
                 text = serde_json::to_string(&record).expect("JSON values serialize");
             }
-            if let Err(e) = self.store.save(&object, &text) {
+            // No device can have read it, so none needs the blank to learn that it is gone.
+            let unseen = gone && !remote && self.server && record.calls.is_empty() && self.program.objects[key.0 as usize].read.is_none();
+            let saved = if unseen { self.store.remove(&object) } else { self.store.save(&object, &text) };
+            if let Err(e) = saved {
                 // The change did not happen: back to the last saved record, and the turn's
                 // answers become errors below, so nobody is told it worked.
                 self.outputs.push(Output::Error { message: format!("{object}: could not save: {e}"), trace: Vec::new() });
@@ -1304,7 +1344,7 @@ impl Runtime {
                 continue;
             }
             if let Some(inst) = self.instances.get_mut(&key) {
-                inst.saved = text;
+                inst.saved = if unseen { String::new() } else { text };
                 inst.seq = record.seq;
                 inst.state_text = state_text;
                 inst.changed = record.changed;
@@ -1342,6 +1382,15 @@ impl Runtime {
             }
         }
         if failed {
+            // Like an alarm, a message whose change was not saved is tried again: last, so that
+            // it does not hold up the others.
+            #[cfg(feature = "server")]
+            if let Some(m) = message {
+                self.messages.push_back(m);
+                let text = serde_json::to_string(&self.messages).expect("messages serialize");
+                // If this fails too, it is tried again while the server runs.
+                let _ = self.store.save(MESSAGES_KEY, &text);
+            }
             #[cfg(feature = "server")]
             if !saved_before.is_empty() {
                 for (prev_key, prev_obj, prev_saved, prev_seq) in saved_before.into_iter().rev() {
@@ -1370,7 +1419,7 @@ impl Runtime {
                 if let Output::Reply { ok, error, field, status, .. } = o {
                     if error.is_none() {
                         *ok = None;
-                        *error = Some("the change could not be saved; try again".into());
+                        *error = Some(super::NOT_SAVED.into());
                         *field = None;
                         *status = Some(503);
                     }

@@ -201,6 +201,9 @@ impl Ord for Timer {
     }
 }
 
+/// What a caller is told when the disk refused the change; nothing happened.
+pub(crate) const NOT_SAVED: &str = "the change could not be saved; try again";
+
 pub struct Runtime {
     pub(crate) program: Rc<Program>,
     pub(crate) globals: Vec<Value>,
@@ -261,6 +264,7 @@ pub struct Runtime {
     #[cfg(feature = "server")]
     pub(crate) remote_classes: std::collections::HashSet<u16>,
     explain: bool,
+    #[cfg(feature = "server")]
     max_objects: usize,
     #[cfg(feature = "server")]
     max_object_bytes: usize,
@@ -296,6 +300,12 @@ pub struct Runtime {
     /// Alarms already fired and consumed during the current turn: kept removed even if the
     /// alarm handler throws or fails an `@invariant`, so a failing alarm never re-fires forever.
     pub(crate) consumed_alarms: Vec<((u16, Rc<str>), u64)>,
+    /// The durable message being delivered, until what it changed is saved.
+    #[cfg(feature = "server")]
+    consumed_message: Option<objects::DurableMessage>,
+    /// When `unload_idle` may look through every object again.
+    #[cfg(feature = "server")]
+    unload_after: f64,
     /// True while evaluating an `@invariant` method (forbids state mutation and I/O).
     pub(crate) in_invariant: bool,
     /// Active BCP-47 locale tag for `t()` translations (default `"en"`, or `"pseudo"`).
@@ -387,6 +397,7 @@ impl Runtime {
             #[cfg(feature = "server")]
             remote_classes,
             explain: opts.explain,
+            #[cfg(feature = "server")]
             max_objects: opts.max_objects,
             #[cfg(feature = "server")]
             max_object_bytes: opts.max_object_bytes,
@@ -410,6 +421,10 @@ impl Runtime {
             next_message_id: 0,
             secret: None,
             consumed_alarms: Vec::new(),
+            #[cfg(feature = "server")]
+            consumed_message: None,
+            #[cfg(feature = "server")]
+            unload_after: 0.0,
             in_invariant: false,
             locale: Rc::from("en"),
             outputs: Vec::new(),
@@ -792,7 +807,7 @@ impl Runtime {
 
     /// Who a `call` or `get` comes from, after the access rules and the object cap; or the
     /// refusal. Checked before anything is loaded.
-    fn admit(&self, object: &str, method: Option<&str>, caller: Option<protocol::Caller>) -> Result<Who, (u16, String)> {
+    fn admit(&mut self, object: &str, method: Option<&str>, caller: Option<protocol::Caller>) -> Result<Who, (u16, String)> {
         let who = match caller.map(|c| Who::from_caller(&c, self.server)) {
             Some(Who::Local { .. }) | None if !self.server => self.local(),
             Some(who) => who,
@@ -801,7 +816,8 @@ impl Runtime {
         if let Some(why) = self.refusal(object, method, &who) {
             return refused(403, why).map(|_| Who::System);
         }
-        if matches!(who, Who::Remote { .. }) && self.max_objects > 0 && self.instances.len() >= self.max_objects && !self.is_loaded(object) {
+        #[cfg(feature = "server")]
+        if matches!(who, Who::Remote { .. }) && self.max_objects > 0 && self.instances.len() >= self.max_objects && !self.is_loaded(object) && !self.unload_idle() {
             return refused(503, "too many objects are loaded; try again later").map(|_| Who::System);
         }
         Ok(who)
@@ -901,11 +917,23 @@ impl Runtime {
         }
         match ok {
             Run::Done(v) => {
-                self.ran(&mut f, true);
-                if reply.is_some() {
-                    self.reply(reply, v.to_json().map_err(|e| (e, None)));
+                let r = v.to_json().map_err(|e| (e, None));
+                // A request's answer waits in `outputs`, where a failed save makes it an error.
+                // Code here that called `invoke` goes on at once, so the save comes first, as it
+                // does when nobody waits and only the report of the run can say it failed.
+                if reply.is_none_or(|id| (INVOKE_REPLY_BASE..CALL_REPLY_BASE).contains(&id)) {
+                    let saved = self.flush_from(mark.out);
+                    self.ran(&mut f, saved);
+                    match reply {
+                        Some(_) if !saved => self.reply_status(reply, 503, NOT_SAVED.into()),
+                        Some(_) => self.reply(reply, r),
+                        None => {}
+                    }
+                } else {
+                    self.ran(&mut f, true);
+                    self.reply(reply, r);
+                    self.flush_from(mark.out);
                 }
-                self.flush_from(mark.out);
                 None
             }
             Run::Await(_) | Run::Blocked(_) if !self.flush_from(mark.out) => {
@@ -920,7 +948,7 @@ impl Runtime {
                             keep
                         });
                     }
-                    self.refuse_start(reply, 503, "the change could not be saved; try again".into());
+                    self.refuse_start(reply, 503, NOT_SAVED.into());
                 }
                 Some(503)
             }
