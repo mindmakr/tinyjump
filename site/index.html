@@ -833,6 +833,10 @@
       background: var(--accent);
       box-shadow: 0 0 0 4px var(--accent-soft);
     }
+    .tl-item.later::before {
+      background: var(--bg);
+      box-shadow: 0 0 0 1px var(--line-strong);
+    }
     .tl-head {
       display: flex;
       flex-wrap: wrap;
@@ -1859,7 +1863,7 @@
             </div>
           </article>
 
-          <article class="tl-item active">
+          <article class="tl-item active" id="coming" style="scroll-margin-top:84px;">
             <div class="tl-head">
               <h3>Next · UI Craft &amp; Ecosystem Polish</h3>
               <div class="tl-badges">
@@ -1867,12 +1871,29 @@
                 <span class="badge doing">Next milestone</span>
               </div>
             </div>
-            <p>Sealed OCI app units (<code>tj build --oci</code>) and React/TS porting (<code>tj migrate</code> + <code>compare</code>) are shipped; next up is polishing <code>tj:ui</code> components and starter apps (<code>examples/booking</code>) from real mobile design patterns, agent actions that wait for a person's approval (on <code>tj:ask</code>), plus Sigstore provenance.</p>
+            <p>Sealed OCI app units (<code>tj build --oci</code>) and React/TS porting (<code>tj migrate</code> + <code>compare</code>) are shipped; next up is polishing <code>tj:ui</code> components and starter apps (<code>examples/booking</code>) from real mobile design patterns, and agent actions that wait for a person's approval (on <code>tj:ask</code>).</p>
             <div class="tl-pills">
               <span class="mini-tag">tj:ui polish</span>
               <span class="mini-tag">examples/booking</span>
-              <span class="mini-tag">OCI + tj migrate</span>
+              <span class="mini-tag">Agent approvals</span>
             </div>
+          </article>
+
+          <article class="tl-item later">
+            <div class="tl-head">
+              <h3>Later · Ideas we are keeping</h3>
+              <div class="tl-badges">
+                <span class="badge date">No dates yet</span>
+              </div>
+            </div>
+            <p>These are written up as open issues but not scheduled. Comment on the ones you need: it helps us choose the order.</p>
+            <ul style="margin:12px 0 0;padding-left:20px;color:var(--fg-2);font-size:14.5px;line-height:1.8;">
+              <li><a href="https://github.com/mindmakr/tinyjump/issues/91">Native Windows desktop apps</a>: the same app file as a small native Windows app</li>
+              <li><a href="https://github.com/mindmakr/tinyjump/issues/79">Parallel and chained steps</a>: one input fanned out to many tasks, then joined, chained or branched</li>
+              <li><a href="https://github.com/mindmakr/tinyjump/issues/92">Serverless functions</a>: stateless and durable functions in <code>.tj</code> on edge and serverless hosts</li>
+              <li><a href="https://github.com/mindmakr/tinyjump/issues/78">Event casting</a>: very low-latency broadcasts to many devices</li>
+              <li><a href="https://github.com/mindmakr/tinyjump/issues/87">Signed packages</a>: Sigstore and SLSA proof of who built a registry package</li>
+            </ul>
           </article>
         </div>
       </div>
