@@ -38,7 +38,7 @@ pub(crate) struct Instance {
     pub(crate) alarms: Vec<Alarm>,
     /// The change number of the current state: assigned here for objects this runtime owns,
     /// the server's for replicas. Streams resume from it and replicas ignore older states.
-    seq: u64,
+    pub(crate) seq: u64,
     /// Results of recent calls made with an id (see `calls.rs`), oldest first.
     pub(crate) calls: Vec<CallRecord>,
     /// The last persisted record, to skip unchanged writes.
@@ -1480,8 +1480,13 @@ impl Runtime {
             }
         }
         if failed {
+            // What an erasure did save stays erased; trying it again does the rest.
             #[cfg(feature = "server")]
-            if !saved_before.is_empty() {
+            let erasing = self.erasing;
+            #[cfg(not(feature = "server"))]
+            let erasing = false;
+            #[cfg(feature = "server")]
+            if !erasing {
                 for (prev_key, prev_obj, prev_saved, prev_seq) in saved_before.into_iter().rev() {
                     if prev_saved.is_empty() {
                         let _ = self.store.remove(&prev_obj);
@@ -1501,7 +1506,7 @@ impl Runtime {
             }
             let mut i = 0;
             self.outputs.retain(|o| {
-                let keep = i < mark || !matches!(o, Output::Changed { .. } | Output::Emit { .. } | Output::Effect { .. });
+                let keep = i < mark || erasing || !matches!(o, Output::Changed { .. } | Output::Emit { .. } | Output::Effect { .. });
                 i += 1;
                 keep
             });

@@ -6400,3 +6400,70 @@ fn a_full_disk_does_not_keep_the_server_busy() {
         assert_eq!(state(&mut rt, 14_000.0, "Box/a")["n"], json!(1), "once");
     }
 }
+
+/// `FailsSome`, which also cannot destroy the key of a `Profile` when the flag says so.
+struct KeepsKeys(FailsSome, bool);
+
+impl Store for KeepsKeys {
+    fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        self.0.load(key)
+    }
+    fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.0.save(key, value)
+    }
+    fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.keys(prefix)
+    }
+    fn forget(&mut self, key: &str) -> Result<(), String> {
+        if self.1 && key.starts_with("Profile/") { Err("busy".into()) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn what_an_erasure_that_stopped_part_way_did_erase_stays_erased() {
+    let src = r#"const lawfulBasis = { account: "contract" }
+@server @read("owner") object Account {
+  @pii("contact", "account") email: string = ""
+  @allow("owner") set(v: string) { this.email = v }
+}
+@server @read("owner") object Profile {
+  @pii("contact", "account") phone: string = ""
+  @allow("owner") set(v: string) { this.phone = v }
+}"#;
+    // The second object's key cannot be destroyed, or its blank cannot be saved.
+    for (keeps_key, prefix, written) in [(true, "Account/", true), (false, "Profile/", false)] {
+        let disk = FailsSome::default();
+        let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(KeepsKeys(disk.clone(), keeps_key)), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+        for object in ["Account/user:ana", "Profile/user:ana"] {
+            call_as(&mut rt, 1.0, object, "set", json!(["secret"]), who("user:ana", &[])).unwrap();
+        }
+        *disk.1.borrow_mut() = Plan { prefix, skip: 0, fails: 1, written, once: false };
+        assert!(rt.erase_subject("user:ana", None).is_err());
+        let out: Vec<Output> = [10.0, 20.0, 2000.0].into_iter().flat_map(|t| rt.handle(t, Input::Tick)).collect();
+        let account = disk.0.0.borrow().data["Account/user:ana"].clone();
+        assert!(!account.contains("secret"), "{prefix}: {account}");
+        if !keeps_key {
+            assert!(out.iter().any(|o| matches!(o, Output::Changed { object, state: Json::Null, .. } if object == "Account/user:ana")), "open screens are told: {out:?}");
+            rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(!disk.0.0.borrow().data["Profile/user:ana"].contains("secret"));
+        }
+    }
+}
+
+#[test]
+fn retention_reports_the_lists_it_saved_when_another_fails() {
+    let src = r#"type Booker = { customer: string, at: number }
+@server @read("staff") @retain("1d") object Day {
+  @pii("contact", "booking") @by("customer", "at") bookers: Booker[] = []
+  @allow("signedIn") book() { this.bookers.push({ customer: caller.id, at: Date.now() }) }
+}"#;
+    let disk = FailsOnce::default();
+    let mut rt = disk.boot(src, 0.0, 0);
+    for day in ["Day/mon", "Day/tue"] {
+        call_as(&mut rt, 1000.0, day, "book", json!([]), who("user:ana", &[])).unwrap();
+    }
+    *disk.1.borrow_mut() = Some(("Day/tue", false));
+    let reported = |out: &[Output]| erased_outputs(out).into_iter().map(|(object, _)| object).collect::<Vec<_>>();
+    assert_eq!(reported(&rt.handle(1.5 * DAY, Input::Tick)), ["Day/mon#bookers"]);
+    assert_eq!(reported(&rt.handle(1.6 * DAY, Input::Tick)), ["Day/tue#bookers"]);
+}

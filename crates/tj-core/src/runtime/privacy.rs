@@ -262,6 +262,15 @@ impl Runtime {
     /// `awaiting`: the promise of the call doing the erasure (`tj:privacy` from a method of
     /// the person's own object), which is not counted as a call part way through.
     pub fn erase_subject(&mut self, subject: &str, awaiting: Option<u32>) -> Result<Erasure, (u16, String)> {
+        let r = self.erase(subject, awaiting);
+        if r.is_err() && !self.touched.is_empty() {
+            // It stopped part way: what is blank already is saved as an erasure.
+            self.save_erased(self.outputs.len());
+        }
+        r
+    }
+
+    fn erase(&mut self, subject: &str, awaiting: Option<u32>) -> Result<Erasure, (u16, String)> {
         let objects = self.subject_objects(subject).map_err(|e| (503, e))?;
         if let Some((_, key)) = objects.iter().find(|(class, _)| self.in_use(*class, subject, awaiting)) {
             return Err((409, format!("{key} is part way through a call; try again in a moment")));
@@ -304,7 +313,7 @@ impl Runtime {
         // Entries taken out of shared lists and fields naming them (`Class/id#field`) have no
         // key of their own.
         for key in erased.iter().filter(|k| !k.contains('#')) {
-            self.store.forget(key).map_err(|e| (503, format!("could not destroy the key of {key}: {e}; nothing was erased; try again")))?;
+            self.store.forget(key).map_err(|e| (503, format!("could not destroy the key of {key}: {e}; the erasure is not complete; try again")))?;
         }
         if !self.save_erased(0) {
             return Err((503, "the old data can no longer be read, but the blank could not be saved; try again".into()));
@@ -324,8 +333,8 @@ impl Runtime {
         Ok(Erasure { erased, held, outputs: std::mem::take(&mut self.outputs) })
     }
 
-    /// Saves what an erasure changed. If that fails, the old data is never written again by
-    /// itself over a blank that did reach the disk.
+    /// Saves what an erasure changed. If part of it fails, the rest stays erased, and the old
+    /// data is never written again by itself over a blank that did reach the disk.
     fn save_erased(&mut self, mark: usize) -> bool {
         self.erasing = true;
         let saved = self.flush_from(mark);
@@ -408,15 +417,20 @@ impl Runtime {
             for (class, _, _, at) in self.shared_lists() {
                 let Some(r) = self.program.objects[class as usize].retain.filter(|_| at.is_some()) else { continue };
                 match self.take_entries("", Some((class, self.now - r.ms)), true) {
-                    // Reported once it is saved; if not, the entries are back for the next round.
-                    Ok(gone) if !self.save_erased(self.outputs.len()) => drop(gone),
+                    // Reported once saved (a new change number); if not, the entries are back for
+                    // the next round.
                     Ok(gone) => {
-                        for (o, field, entries) in gone {
+                        let before: Vec<u64> = gone.iter().map(|(o, ..)| self.inst(o).seq).collect();
+                        self.save_erased(self.outputs.len());
+                        for ((o, field, entries), seq) in gone.into_iter().zip(before) {
+                            if self.inst(&o).seq == seq {
+                                continue;
+                            }
                             self.outputs.push(Output::Erased { object: format!("{}#{field}", o.key()), reason: format!("retention: {} entries", entries.len()), forget: false });
                         }
                     }
                     Err(e) => {
-                        self.flush();
+                        self.save_erased(self.outputs.len());
                         self.outputs.push(Output::Error { message: format!("retention could not check {}: {e}", self.program.objects[class as usize].name), trace: Vec::new() });
                     }
                 }
