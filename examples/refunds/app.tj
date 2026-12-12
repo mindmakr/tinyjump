@@ -76,8 +76,8 @@ function App() {
     <Text size={18} weight="bold">Waiting for your approval</Text>
     {AskInbox.get(caller.id).list.length === 0 && <Text>Nothing right now.</Text>}
     {AskInbox.get(caller.id).list.map(a => <Column key={a.id} gap={8}>
-      <Text>{`${a.from} asks: ${a.summary}`}</Text>
-      <Text>{JSON.stringify(a.data)}</Text>
+      <Text>{`${a.from} asks: ${a.data.method} on ${a.data.object}`}</Text>
+      {Object.keys(a.data.args).map(k => <Text key={k} weight="bold">{`${k}: ${JSON.stringify(a.data.args[k])}`}</Text>)}
       <Row gap={8}>
         <Button id={`yes-${a.id}`} onPress={() => screen.answer(a.id, "yes")}>Approve</Button>
         <Button id={`no-${a.id}`} onPress={() => screen.answer(a.id, "no")}>Refuse</Button>

@@ -6,8 +6,12 @@
 import { Skill } from "tj:agent"
 import { ask, tell, Answer } from "tj:ask"
 
+// Characters that reorder the text after them, so that 9100 could be shown as 0019.
+const approvalReordering = ["\u202A", "\u202B", "\u202C", "\u202D", "\u202E", "\u2066", "\u2067", "\u2068", "\u2069"]
+
 /// One action waiting for a yes. No rules: only server code reaches it, and it is deleted
-/// once decided. Its timer remembers who the agent acts for, and goes when they are erased.
+/// once it ran or was turned down. The "run" timer remembers who the agent acts for, and goes
+/// when they are erased.
 @server object AgentAction {
   tool: string = ""
   object: string = ""
@@ -15,47 +19,64 @@ import { ask, tell, Answer } from "tj:ask"
   args: any[] = []
   approved: boolean = false
 
-  open(skill: Skill, args: any[], who: string, ttlMs: number): string {
-    // Nobody is asked to approve what would be refused anyway.
-    const why = __mayCall(skill.object, skill.method, args)
-    if (why !== null) { throw new Error(why) }
+  open(tool: Skill, args: any[], who: string, ttlMs: number) {
     const shown: any = {}
-    skill.params.forEach((p, i) => { shown[p] = args[i] })
+    tool.params.forEach((p, i) => { shown[p] = args[i] })
     // The whole action or none of it: a cut-off summary could hide what matters.
-    const full = `${skill.name} on ${skill.object}: ${JSON.stringify(shown)}`
-    const summary = full.length <= 200 ? full : `${skill.name.slice(0, 100)}: read the details before you answer`
-    ask(who, summary, { tool: skill.name, description: skill.description, object: skill.object, method: skill.method, args: shown }, ttlMs, this, "decided")
-    this.tool = skill.name
-    this.object = skill.object
-    this.method = skill.method
+    const full = `${tool.name} on ${tool.object}: ${JSON.stringify(shown)}`
+    const summary = full.length <= 200 ? full : `${tool.name.slice(0, 100)}: read the details before you answer`
+    ask(who, summary, { tool: tool.name, description: tool.description, object: tool.object, method: tool.method, args: shown }, ttlMs, this, "decided")
+    this.tool = tool.name
+    this.object = tool.object
+    this.method = tool.method
     this.args = args
     // Set now, so that it runs as the caller of now; a yes brings it forward.
     this.schedule("run", ttlMs + 86400000, "run")
-    return `Waiting for ${who} to approve. It has not happened yet: say so, and do not ask again.`
   }
 
   decided(a: Answer) {
     this.approved = a.decision === "yes" && __runNow(this, "run")
-    if (!this.approved) { this.delete() }
+    if (!this.approved) { this.delete(); return }
+    // The server's own timer, for when a crash or an erasure stops the run.
+    this.schedule(86400000, "clean")
   }
 
   private async run() {
     if (!this.approved) { this.delete(); return }
     this.approved = false
+    // Set again only to tell whether the person is erased meanwhile, which drops it.
+    this.schedule("run", 86400000, "run")
     let outcome = `${this.tool}: done`
     try {
       await invoke(this.object, this.method, this.args)
     } catch (e) {
       outcome = `${this.tool} failed: ${e.message}`
     }
-    if (caller.id !== "system") { tell([caller.id], outcome.slice(0, 200)) }
+    if (this.unschedule("run") && caller.id !== "system") { tell([caller.id], outcome.slice(0, 200)) }
     this.delete()
   }
+
+  private clean() { this.delete() }
 }
 
 /// `skill`, but each use of it first asks `who` (a caller id, such as "user:ana") with tj:ask
 /// and runs on a yes within `ttlMs`. Use `caller.id` to have people confirm what their own
 /// agent does.
 export function withApproval(skill: Skill, who: string, ttlMs: number = 3600000): Skill {
-  return { ...skill, run: (args: any[]) => AgentAction.get(crypto.randomId()).open(skill, args, who, ttlMs) }
+  if (skill.run !== null) { throw new Error(`${skill.name} already waits for an approval; one person approves each use`) }
+  // Copies, here and of the arguments: what is approved must not change afterwards.
+  const tool: Skill = JSON.parse(JSON.stringify(skill))
+  return { ...skill, run: (input: any) => {
+    const args: any[] = JSON.parse(JSON.stringify(tool.params.map(p => tool.fixed[p] ?? input[p])))
+    // The method's default would run in its place, unseen by the approver.
+    const missing = tool.params.filter((p, i) => args[i] === null)
+    if (missing.length > 0) { throw new Error(`give a value for ${missing.join(", ")}`) }
+    const text = JSON.stringify(args)
+    if (approvalReordering.some(c => text.includes(c))) { throw new Error("leave out characters that change the direction of text") }
+    // Nobody is asked to approve what would be refused anyway.
+    const why = __mayCall(tool.object, tool.method, args)
+    if (why !== null) { throw new Error(why) }
+    AgentAction.get(crypto.randomId()).open(tool, args, who, ttlMs)
+    return "Waiting for a person to approve. It has not happened yet: say so, and do not ask again."
+  } }
 }

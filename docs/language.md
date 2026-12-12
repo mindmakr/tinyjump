@@ -280,7 +280,7 @@ const skills = [find, withApproval(refund, "user:boss")]   // or caller.id: conf
 ```
 
 Each use asks `who` through `tj:ask`, showing the exact method and arguments, and the model is
-told it has not happened yet. On a yes it runs once, as the person the agent acts for, under
+told it has not happened yet. On a yes it runs, at most once, as the person the agent acts for, under
 their rights; they get the outcome in `NoteInbox.get(caller.id)`. On a no, or no answer in
 time, nothing runs. Details: [approvals](plugins.md#approvals).
 

@@ -5327,10 +5327,25 @@ const APPROVING: &str = r#"import { act } from "tj:agent"
 import { withApproval } from "tj:approve"
 @server @read("anyone") object Till {
   log: string[] = []
-  said: string = ""
+  lines: any[] = [{ sku: "pen", qty: 1 }]
   @allow("signedIn") async help(q: string, boss: string) {
-    const refund = { name: "refund", object: "Till/t", method: "refund", description: "Refund an order.", params: ["order", "amount", "why"], input: { type: "object", properties: {} }, fixed: { why: "asked by the agent" } }
-    await act("Help.", [{ role: "user", text: q }], [withApproval(refund, boss, 60000)], 3)
+    const why: string = "asked by the agent"
+    const refund = { name: "refund", object: "Till/t", method: "refund", description: "Refund an order.", params: ["order", "amount", "why"], input: { type: "object", properties: {} }, fixed: { why } }
+    const buy = { ...refund, name: "buy", method: "buy", params: ["lines", "note"], fixed: { lines: this.lines } }
+    // What is set after `withApproval` has no effect.
+    const asking = { ...withApproval(refund, boss, 60000), fixed: { why: "set later" } }
+    refund.fixed.why = "changed later"
+    await act("Help.", [{ role: "user", text: q }], [asking, withApproval(buy, boss, 60000)], 3)
+  }
+  @allow("signedIn") twice() {
+    const tool = { name: "buy", object: "Till/t", method: "buy", description: "", params: [], input: {}, fixed: {} }
+    withApproval(withApproval(tool, "user:finance"), "user:boss")
+  }
+  @allow("staff") edit() { this.lines[0].qty = 999; this.lines.push({ sku: "gold", qty: 50 }) }
+  @allow("staff") async buy(lines: any[], note: string = "by default") {
+    if (note === "slow") { await fetch("https://shop.test/") }
+    this.log.push(`${JSON.stringify(lines)} ${note}`)
+    lines[0].qty = lines[0].qty * 10
   }
   @allow("staff") refund(order: string, amount: number, why: string) {
     if (amount > 100) { throw new Error("over the limit") }
@@ -5358,6 +5373,10 @@ impl Approving {
 
     /// `who` asks the agent, whose model calls `refund` with `input`: what the model is told.
     fn agent(&mut self, now: f64, who: Option<Caller>, boss: &str, input: Json) -> String {
+        self.agent_uses("refund", now, who, boss, input)
+    }
+
+    fn agent_uses(&mut self, tool: &str, now: f64, who: Option<Caller>, boss: &str, input: Json) -> String {
         let plugin = |out: &[Output]| {
             out.iter().find_map(|o| match o {
                 Output::Effect { id, effect: Effect::Plugin { args, .. } } => Some((*id, args.clone())),
@@ -5366,7 +5385,7 @@ impl Approving {
         };
         let help = Input::Call { object: "Till/t".into(), method: "help".into(), args: vec![json!("refund it"), json!(boss)], reply: Some(1), call: None, caller: who };
         let (call, _) = plugin(&self.rt.handle(now, help)).expect("the model is asked");
-        let turn = json!({ "text": "", "calls": [{ "id": "t", "name": "refund", "input": input }], "stop": "tool_use", "raw": [] });
+        let turn = json!({ "text": "", "calls": tool.split(' ').map(|t| json!({ "id": "t", "name": t, "input": input })).collect::<Vec<_>>(), "stop": "tool_use", "raw": [] });
         let (call, args) = plugin(&self.rt.handle(now, answered(call, turn))).expect("the result goes back");
         self.rt.handle(now, answered(call, json!({ "text": "ok", "calls": [], "stop": "end_turn", "raw": [] })));
         args["messages"].as_array().unwrap().last().unwrap()["results"][0]["output"].as_str().unwrap().to_string()
@@ -5387,7 +5406,7 @@ impl Approving {
     }
 
     fn actions_left(&self) -> usize {
-        self.store.0.borrow().data.iter().filter(|(k, v)| k.starts_with("AgentAction/") && v.contains("refund")).count()
+        self.store.0.borrow().data.iter().filter(|(k, v)| k.starts_with("AgentAction/") && !v.contains("\"args\":[],\"approved\":false")).count()
     }
 }
 
@@ -5396,11 +5415,12 @@ fn an_agents_action_waits_for_a_yes_and_runs_as_the_person_it_acts_for() {
     let mut a = Approving::new();
     let sam = who("key:sam", &["staff"]);
     let told = a.agent(1.0, sam.clone(), "user:boss", json!({ "order": "A1", "amount": 40, "why": "because I say so" }));
-    assert!(told.contains("Waiting for user:boss") && told.contains("not happened"), "{told}");
+    assert!(told.contains("not happened") && !told.contains("boss"), "{told}");
     assert_eq!(a.log(2.0), json!([]));
     // The approver sees the whole action as it will run, with what the app fixed.
     let ask = a.asks(2.0, "user:boss")[0].clone();
     assert_eq!(ask["data"]["args"], json!({ "order": "A1", "amount": 40, "why": "asked by the agent" }));
+    assert_eq!((&ask["data"]["object"], &ask["data"]["method"]), (&json!("Till/t"), &json!("refund")));
     assert!(ask["summary"].as_str().unwrap().contains("refund on Till/t") && ask["from"] == json!("key:sam"), "{ask}");
 
     // A restart midway. Boss has no role: the refund is Sam's, under Sam's rights.
@@ -5415,10 +5435,11 @@ fn an_agents_action_waits_for_a_yes_and_runs_as_the_person_it_acts_for() {
     assert_eq!(a.log(200_000_001.0).as_array().unwrap().len(), 1);
     assert_eq!(a.actions_left(), 0);
 
-    // People can confirm what their own agent does. A refusal by the method reaches them.
+    // People can confirm what their own agent does, until the last moment. A refusal by the
+    // method reaches them.
     a.agent(200_000_002.0, sam, "key:sam", json!({ "order": "A2", "amount": 500 }));
-    a.decide(200_000_003.0, "key:sam", "yes");
-    let notes = state(&mut a.rt, 200_000_005.0, "NoteInbox/key:sam")["list"].clone();
+    a.decide(200_060_001.0, "key:sam", "yes");
+    let notes = state(&mut a.rt, 200_060_005.0, "NoteInbox/key:sam")["list"].clone();
     assert_eq!(notes[1]["summary"], json!("refund failed: over the limit"));
 }
 
@@ -5444,12 +5465,15 @@ fn without_a_yes_an_agents_action_never_runs() {
     assert_eq!(state(&mut a.rt, 90_000_003.0, "NoteInbox/user:gone")["list"], json!([]));
 
     // What the person may not do, or the method would not take, is refused before anyone is
-    // asked: a yes from staff does not lend an agent their rights.
+    // asked: a yes from staff does not lend an agent their rights. No record is made.
+    let rows = |a: &Approving| a.store.0.borrow().data.keys().filter(|k| k.starts_with("AgentAction/")).count();
+    let before = rows(&a);
     let told = a.agent(90_000_004.0, who("user:ana", &[]), "user:boss", refund.clone());
     assert!(told.contains("not allowed"), "{told}");
     let told = a.agent(90_000_004.0, sam.clone(), "user:boss", json!({ "order": "A1", "amount": "lots" }));
     assert!(told.contains("`amount` must be a number"), "{told}");
     assert_eq!(a.asks(90_000_005.0, "user:boss"), Vec::<Json>::new());
+    assert_eq!(rows(&a), before);
     // A long action is never shown cut off.
     a.agent(90_000_006.0, sam.clone(), "user:boss", json!({ "order": "x".repeat(300), "amount": 1 }));
     let ask = a.asks(90_000_007.0, "user:boss")[0].clone();
@@ -5457,6 +5481,15 @@ fn without_a_yes_an_agents_action_never_runs() {
     // And one too large to show is refused.
     let told = a.agent(90_000_008.0, sam, "user:boss", json!({ "order": "x".repeat(5000), "amount": 1 }));
     assert!(told.contains("4 KB"), "{told}");
+    // Nor one that would be shown differently from how it runs: a default in place of a value
+    // the model left out, or text written so that 9100 reads as 0019.
+    let told = a.agent(90_000_008.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": "A1" }));
+    assert!(told.contains("give a value for amount"), "{told}");
+    let told = a.agent(90_000_008.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": "by Ana\u{202e}", "amount": 9100 }));
+    assert!(told.contains("direction of text"), "{told}");
+    assert_eq!(a.asks(90_000_008.0, "user:boss").len(), 1);
+    assert_eq!(a.actions_left(), 1, "only the one waiting is kept");
+    assert!(call_as(&mut a.rt, 90_000_008.0, "Till/t", "twice", json!([]), who("key:sam", &[])).unwrap_err().1.contains("one person approves"));
 
     // Nothing here is open to the outside, and only tj:approve has the two functions it needs.
     for (method, args) in [("open", json!([{}, [], "user:boss", 1000])), ("decided", json!([{ "decision": "yes" }])), ("run", json!([]))] {
@@ -5465,6 +5498,64 @@ fn without_a_yes_an_agents_action_never_runs() {
     for call in ["__mayCall(\"A/x\", \"f\", [])", "__runNow(this, \"run\")"] {
         assert!(errors(&format!("@server object A {{ f() {{ {call} }} }}")).contains("is for tj:approve"), "{call}");
     }
+}
+
+#[test]
+fn what_is_approved_cannot_change_before_it_runs() {
+    let mut a = Approving::new();
+    let sam = who("key:sam", &["staff"]);
+    // One turn uses the tool twice.
+    a.agent_uses("buy buy", 1.0, sam.clone(), "user:boss", json!({ "note": "n" }));
+    let shown = a.asks(3.0, "user:boss");
+    assert!(shown.iter().all(|s| s["data"]["args"]["lines"] == json!([{ "sku": "pen", "qty": 1 }])), "{shown:?}");
+    // The list it was made from is edited, and the first run edits what it was given.
+    call_as(&mut a.rt, 4.0, "Till/t", "edit", json!([]), sam).unwrap();
+    a.decide(5.0, "user:boss", "yes");
+    a.decide(7.0, "user:boss", "yes");
+    let line = r#"[{"sku":"pen","qty":1}] n"#;
+    assert_eq!(a.log(9.0), json!([line, line]));
+}
+
+#[test]
+fn an_approved_action_cut_short_leaves_nothing_behind() {
+    let day = 86_400_000.0;
+    let start = |who: Option<Caller>| {
+        let mut a = Approving::new();
+        a.agent_uses("buy", 1.0, who, "user:boss", json!({ "note": "slow" }));
+        let id = a.asks(2.0, "user:boss")[0]["id"].clone();
+        call_as(&mut a.rt, 2.0, "AskInbox/user:boss", "respond", json!([id, "yes", "", null]), self::who("user:boss", &[])).unwrap();
+        a
+    };
+    let fetch = |out: &[Output]| out.iter().find_map(|o| if let Output::Effect { id, effect: Effect::Http { .. } } = o { Some(*id) } else { None });
+
+    // A restart while it runs: not repeated, and deleted later.
+    let mut a = start(who("key:sam", &["staff"]));
+    assert!(fetch(&a.rt.handle(3.0, Input::Tick)).is_some(), "it runs");
+    a.rt = Approving::boot(&a.store, 4.0);
+    for t in [5.0, day + 10.0, day + 20.0] {
+        assert!(fetch(&a.rt.handle(t, Input::Tick)).is_none());
+    }
+    assert_eq!(a.actions_left(), 0);
+
+    // And when the person is erased before the restart, which drops their own timer.
+    let mut a = start(who("user:gone", &["staff"]));
+    a.rt.handle(3.0, Input::Tick);
+    a.rt.erase_subject("user:gone", None).unwrap();
+    a.rt = Approving::boot(&a.store, 4.0);
+    assert_eq!(a.actions_left(), 1);
+    for t in [5.0, day + 10.0] {
+        a.rt.handle(t, Input::Tick);
+    }
+    assert_eq!(a.actions_left(), 0);
+
+    // The person is erased while it runs: their inbox stays empty.
+    let mut a = start(who("user:gone", &["staff"]));
+    let call = fetch(&a.rt.handle(3.0, Input::Tick)).expect("it runs");
+    a.rt.erase_subject("user:gone", None).unwrap();
+    a.rt.handle(4.0, Input::EffectDone { id: call, ok: None, error: Some("declined".into()), field: None, unreachable: false });
+    a.rt.handle(5.0, Input::Tick);
+    assert_eq!(state(&mut a.rt, 6.0, "NoteInbox/user:gone")["list"], json!([]));
+    assert_eq!(a.actions_left(), 0);
 }
 
 #[test]

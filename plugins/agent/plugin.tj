@@ -35,8 +35,9 @@ export async function act(system: string, messages: Message[], skills: Skill[], 
         continue
       }
       try {
-        const args = skill.params.map(p => skill.fixed[p] ?? call.input[p])
-        const out = skill.run === null ? await invoke(skill.object, skill.method, args) : skill.run(args)
+        const out = skill.run === null
+          ? await invoke(skill.object, skill.method, skill.params.map(p => skill.fixed[p] ?? call.input[p]))
+          : skill.run(call.input)
         results.push({ id: call.id, output: out === null ? "done" : JSON.stringify(out) })
       } catch (e) {
         results.push({ id: call.id, output: e.message, error: true })

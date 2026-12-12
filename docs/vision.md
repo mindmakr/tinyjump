@@ -389,9 +389,9 @@ built on demand when packaging precompiled `.tjb` apps:
 
 | Build | Default (compiler + VM) | AOT-only (`--no-default-features`) | Savings |
 |---|---|---|---|
-| Web WASM (`tj_wasm.wasm`) | 869 KB (327 KB gz) | 556 KB / 221 KB gz (`cargo web-aot`) | -313 KB (-36%) |
-| Android `arm64-v8a` (`libtj_android.so`) | 1118 KB | 853 KB | -265 KB (-24%) |
-| Android `armeabi-v7a` (`libtj_android.so`) | 797 KB | 611 KB | -186 KB (-23%) |
+| Web WASM (`tj_wasm.wasm`) | 876 KB (329 KB gz) | 557 KB / 221 KB gz (`cargo web-aot`) | -319 KB (-36%) |
+| Android `arm64-v8a` (`libtj_android.so`) | 1124 KB | 853 KB | -271 KB (-24%) |
+| Android `armeabi-v7a` (`libtj_android.so`) | 803 KB | 611 KB | -192 KB (-24%) |
 
 Splitting `server` privacy/retention out of device builds is already done (`check` and
 `server` features in `crates/tj-core/Cargo.toml`); the remaining server access/call-record

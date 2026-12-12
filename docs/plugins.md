@@ -134,25 +134,31 @@ asks `who` first, with `tj:ask`. The action waits, not the agent: its turn ends,
 is told that nothing has happened yet. `examples/refunds` shows it.
 
 - **What is approved is what runs.** The approver sees the method and every argument, with
-  those the app fixed. They are kept on the server; neither the model nor the approver can
-  change them. An action too large to show in full (4 KB) is refused. The approver's screen
-  should show `data`, as a long action's `summary` only says to read the details.
+  those the app fixed. A copy is kept on the server, which nobody can change. An action is
+  refused when it is too large to show in full (4 KB), lacks an argument named in `params`
+  (the method's default would run unseen), or holds characters that reorder text. Parameters
+  not named in `params` are not shown, so name every one that matters.
+- **Show `data` on the approver's screen,** each argument on a line of its own, as in
+  `examples/refunds`: a long action's `summary` only says to read the details.
 - **A yes lends no rights.** The action runs as the person the agent acts for, under `@allow`
   and the argument checks. What they may not do is refused before anyone is asked. The
   approver needs no rights to the method.
 - **At most once.** A no, an abstention, no answer in time, or erasing the person the agent
-  acts for means it never runs. It survives restarts, but a crash during the action loses it
-  rather than repeating it.
+  acts for means it never runs. It survives restarts, but a crash during the action does not
+  repeat it and sends no outcome. An app update must keep the method's parameters in order
+  while actions wait.
 - **The outcome** (`refund: done`, or why it failed) reaches the person the agent acts for in
   `NoteInbox`. What the method returns is dropped, and the model is not told: the next turn can
   read the app's state.
 - **Rights are those of when the agent asked.** A role taken away while an action waits still
   counts until it runs, so keep `ttlMs` short for what matters, or check again in the method.
+- **One approver for each use.** Wrapping a tool twice is an error.
 - **The app picks the approver**, not the model. It is code in `who`, so a manager can come
   from an object. The same person may approve their own agent's action, when `who` is
   `caller.id`.
 - **Personal data:** the compiler refuses `@pii` in the tool itself. It cannot follow what a
-  model writes into its arguments, so ask for ids, not names or addresses.
+  model writes into its arguments, so ask for ids, not names or addresses. Arguments are
+  kept until the action is decided, or a day after a run that was cut short.
 
 ## Rollout
 
