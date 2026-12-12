@@ -5053,6 +5053,8 @@ fn asks_refuse_what_cannot_work_and_change_nothing() {
     }
     // Choosing who to ask, and the object that gets the answer, is not sending its data.
     assert_eq!(msg("ask(\"user:bo\", \"Hi\", { id: this.id }, 60000, this, \"got\")\n }\n got(a: any) {"), "");
+    let answer = errors("import { AskInbox } from \"tj:ask\"\nconst lawfulBasis = { account: \"contract\" }\n@server @read(\"owner\") object A {\n  @pii(\"contact\", \"account\") email: string = \"\"\n  @allow(\"owner\") f() { AskInbox.get(caller.id).respond(\"x\", \"yes\", \"\", this.email) }\n}\n");
+    assert!(answer.contains("demo/app.tj:5:") && answer.contains("cannot go in `respond`") && answer.matches("error:").count() == 1, "{answer}");
     assert!(msg("tell([this.email], \"Hi\")").contains("write reveal"));
     assert_eq!(msg("tell([reveal(this.email, \"account\")], \"Hi\")"), "");
     assert!(errors("@server object A { f() { __callback(this, \"A/x\", \"f\") } }").contains("is for tj:ask"));
@@ -5127,4 +5129,146 @@ fn erasing_a_person_empties_their_inboxes_and_keeps_them_empty() {
     }
     let gone = call_as(&mut later, 91.0 * 86_400_000.0 + 200_000.0, "Order/o1", "find", json!([asked]), who("", &[])).unwrap();
     assert_eq!(gone, Json::Null);
+}
+
+/// What apps naturally write around `ask`: try the next supplier, skip a busy one, get the
+/// answer in the person's own object.
+const ASKING_AROUND: &str = r#"import { ask, tell, Answer } from "tj:ask"
+@server @read("anyone") object Quote {
+  status: string = "new"
+  log: string[] = []
+  @allow("staff") start(to: string) { this.status = "asking"; ask(to, "Price?", null, 60000, this, "answered") }
+  answered(a: Answer) {
+    this.status = a.decision
+    this.log.push(`${a.from} ${a.decision} ${caller.id}`)
+    if (a.decision === "no") { ask("key:b", "Price?", null, 60000, this, "answered") }
+  }
+  @allow("staff") tryAsk(to: string) {
+    try { ask(to, "Price?", null, 60000, this, "answered") } catch (e) { this.status = e.message }
+  }
+  @allow("staff") tryTell(people: string[]) { try { tell(people, "Hi") } catch (e) { this.status = "failed" } }
+  @allow("staff") open() { ask("key:a", "Price?", null, 60000, this, "forged") }
+  @allow("anyone") forged(a: Answer) { this.status = a.decision }
+}
+@server @read("owner") object Account {
+  got: string = ""
+  @allow("owner") start() { ask("key:a", "Price?", null, 60000, this, "answered") }
+  answered(a: Answer) { this.got = a.decision }
+}
+@server @read("anyone") object Box {
+  v: any = null
+  @allow("anyone") put(v: any) { this.v = v }
+}
+"#;
+
+fn asking_around(store: &Shared, now: f64) -> Runtime {
+    let mut rt = Runtime::boot(compile(ASKING_AROUND).unwrap(), Box::new(store.clone()), Options { server: true, render: false, max_object_bytes: 262_144, ..Options::new(now, 7) }).unwrap().0;
+    rt.handle(now, Input::Entropy { bytes: "ab".repeat(32) });
+    rt
+}
+
+/// Saved state is read back with a limit on nesting, so deeper data is refused, not saved.
+#[test]
+fn data_too_deep_to_load_again_is_refused() {
+    let store = Shared::default();
+    let mut rt = asking_around(&store, 0.0);
+    let deep = |levels: usize| (0..levels).fold(json!(1), |v, _| json!([v]));
+    let (mut saved, mut refused) = (0, 0);
+    for levels in 112..126 {
+        // An answer from outside, into the inbox of the person who asked, and a plain object.
+        call_as(&mut rt, 1.0, "Quote/q1", "start", json!(["key:a"]), who("key:sam", &["staff"])).unwrap();
+        let id = state(&mut rt, 1.0, "AskInbox/key:a")["list"][0]["id"].clone();
+        let answered = call_as(&mut rt, 1.0, "AskInbox/key:a", "respond", json!([id, "yes", "", deep(levels)]), who("key:a", &[]));
+        let put = call_as(&mut rt, 1.0, "Box/b", "put", json!([deep(levels)]), who("", &[]));
+        for done in [answered.map(|_| ()), put.map(|_| ())] {
+            match done {
+                Ok(()) => saved += 1,
+                Err((_, message)) => {
+                    assert!(message.contains("levels deep"), "{levels}: {message}");
+                    refused += 1;
+                }
+            }
+        }
+        // Still waiting after a refusal, so the next round starts clean.
+        call_as(&mut rt, 1.0, "AskInbox/key:a", "respond", json!([id, "yes", "", null]), who("key:a", &[])).ok();
+        let mut again = asking_around(&store, 2.0);
+        for object in ["AnswerInbox/key:sam", "AskInbox/key:a", "Box/b", "Quote/q1"] {
+            state(&mut again, 2.0, object);
+        }
+    }
+    assert!(saved > 0 && refused > 0, "{saved} saved, {refused} refused");
+}
+
+#[test]
+fn an_ask_made_from_an_answer_is_the_servers_not_the_answerers() {
+    let mut rt = asking_around(&Shared::default(), 0.0);
+    call_as(&mut rt, 1.0, "Quote/q1", "start", json!(["key:a"]), who("key:sam", &["staff"])).unwrap();
+    let waiting = |rt: &mut Runtime, person: &str| state(rt, 2.0, &format!("AskInbox/{person}"))["list"][0].clone();
+    let first = waiting(&mut rt, "key:a")["id"].clone();
+    call_as(&mut rt, 2.0, "AskInbox/key:a", "respond", json!([first, "no", "", null]), who("key:a", &[])).unwrap();
+    let second = waiting(&mut rt, "key:b");
+    assert_eq!(second["from"], json!("system"));
+    call_as(&mut rt, 3.0, "AskInbox/key:b", "respond", json!([second["id"], "yes", "our price", { "price": 4200 }]), who("key:b", &[])).unwrap();
+    // The answer moves the quote on, and the supplier who declined sees nothing of it.
+    assert_eq!(state(&mut rt, 4.0, "Quote/q1")["log"], json!(["key:a no system", "key:b yes system"]));
+    let declined = state(&mut rt, 4.0, "AnswerInbox/key:a");
+    assert_eq!((&declined["list"], &declined["waiting"]), (&json!([]), &json!([])));
+    // A method anyone may call cannot take answers: they could be forged.
+    let e = call_as(&mut rt, 5.0, "Quote/q2", "open", json!([]), who("key:sam", &["staff"])).unwrap_err();
+    assert!(e.1.contains("Quote.forged has @allow"), "{e:?}");
+}
+
+#[test]
+fn erasing_who_asked_still_tells_the_object_waiting_and_writes_nothing_of_theirs() {
+    let store = Shared::default();
+    let mut rt = asking_around(&store, 0.0);
+    let sam = who("user:sam", &["staff"]);
+    call_as(&mut rt, 1.0, "Quote/q1", "start", json!(["key:a"]), sam.clone()).unwrap();
+    call_as(&mut rt, 1.0, "Quote/q2", "start", json!(["key:c"]), sam.clone()).unwrap();
+    call_as(&mut rt, 1.0, "Account/user:sam", "start", json!([]), sam.clone()).unwrap();
+    rt.erase_subject("user:sam", None).unwrap();
+    let asks = state(&mut rt, 2.0, "AskInbox/key:a")["list"].clone();
+    for ask in asks.as_array().unwrap() {
+        call_as(&mut rt, 3.0, "AskInbox/key:a", "respond", json!([ask["id"], "yes", "", null]), who("key:a", &[])).unwrap();
+    }
+    assert_eq!(asks.as_array().unwrap().len(), 2);
+    assert_eq!(state(&mut rt, 4.0, "Quote/q1")["status"], json!("yes"));
+    // Nobody answered the other: the server's timer outlives the person who asked, and a restart.
+    let mut rt = asking_around(&store, 5.0);
+    rt.handle(60_002.0, Input::Tick);
+    rt.handle(60_003.0, Input::Tick);
+    assert_eq!(state(&mut rt, 60_004.0, "Quote/q2")["status"], json!("expired"));
+    assert_eq!(state(&mut rt, 60_004.0, "Account/user:sam")["got"], json!(""));
+    assert_eq!(state(&mut rt, 60_004.0, "AnswerInbox/user:sam")["list"], json!([]));
+    for (key, value) in &store.0.borrow().data {
+        assert!(!key.starts_with("AskRecord/") || !value.contains("user:sam"), "{key}: {value}");
+    }
+}
+
+#[test]
+fn an_ask_or_tell_that_failed_did_not_happen_even_when_the_error_is_caught() {
+    let mut rt = asking_around(&Shared::default(), 0.0);
+    let sam = who("key:sam", &["staff"]);
+    for n in 0..30 {
+        call_as(&mut rt, 1.0, &format!("Quote/a{n}"), "start", json!(["key:a"]), sam.clone()).unwrap();
+    }
+    // The person asked is full.
+    call_as(&mut rt, 2.0, "Quote/q1", "tryAsk", json!(["key:a"]), sam.clone()).unwrap();
+    assert!(state(&mut rt, 2.0, "Quote/q1")["status"].as_str().unwrap().contains("already has 30 asks waiting"));
+    assert_eq!(state(&mut rt, 2.0, "AnswerInbox/key:sam")["waiting"].as_array().unwrap().len(), 30);
+    // So is the person asking.
+    for n in 0..470 {
+        call_as(&mut rt, 3.0, "Quote/many", "start", json!([format!("key:p{n}")]), sam.clone()).unwrap();
+    }
+    call_as(&mut rt, 4.0, "Quote/q2", "tryAsk", json!(["key:free"]), sam.clone()).unwrap();
+    assert!(state(&mut rt, 4.0, "Quote/q2")["status"].as_str().unwrap().contains("500 asks waiting"));
+    assert_eq!(state(&mut rt, 4.0, "AskInbox/key:free")["list"], json!([]));
+    call_as(&mut rt, 5.0, "Quote/q3", "tryTell", json!([["key:t", ""]]), sam.clone()).unwrap();
+    assert_eq!(state(&mut rt, 5.0, "Quote/q3")["status"], json!("failed"));
+    assert_eq!(state(&mut rt, 5.0, "NoteInbox/key:t")["list"], json!([]));
+    for t in 0..20 {
+        rt.handle(60_010.0 + f64::from(t), Input::Tick);
+    }
+    assert_eq!(state(&mut rt, 60_100.0, "Quote/a0")["status"], json!("expired"));
+    assert_eq!((&state(&mut rt, 60_100.0, "Quote/q1")["log"], &state(&mut rt, 60_100.0, "Quote/q2")["log"]), (&json!([]), &json!([])));
 }

@@ -693,18 +693,31 @@ impl Runtime {
     /// answer comes, as a handle does not outlive a restart. Without a `value`, checks that
     /// `method` can be delivered to the handle `target` and returns its key; with one, sends
     /// the value to the object that key names, as a durable message. Only a handle starts one,
-    /// so a name that came from data never becomes a target.
+    /// so a name that came from data never becomes a target. A number instead of a target runs
+    /// `method` on the asking record itself after that many milliseconds.
+    ///
+    /// Both run as the server: as the person who answered, an `ask` made there would be
+    /// theirs, and a timer of the person who asked would go when they are erased.
     #[cfg(feature = "server")]
     pub(crate) fn callback(&mut self, from: &Rc<ObjRef>, target: &Value, method: &str, value: Option<&Value>) -> Result<Value, Exc> {
         let to = match (target, value) {
-            (Value::Obj(o), None) => o.clone(),
+            (Value::Num(_), None) => {
+                let name = Value::str(method);
+                return self.schedule_alarm(from, &[name.clone(), target.clone(), name], &Who::System);
+            }
+            (Value::Obj(o), None) => {
+                let def = &self.program.objects[o.class as usize];
+                if def.methods.get(method).is_some_and(|m| m.allow.is_some()) {
+                    return Err(Exc::msg(format!("{}.{method} has @allow, so callers could forge an answer; give answers a method without it", def.name)));
+                }
+                o.clone()
+            }
             (Value::Str(key), Some(_)) => self.resolve_object(key).map_err(Exc::msg)?,
             (other, _) => return Err(Exc::msg(format!("an answer goes to an @server object, such as `this`, not {}", other.type_name()))),
         };
         self.check_deliverable(from, &to, method)?;
         if let Some(value) = value {
-            let who = self.running_caller.clone();
-            self.stage_message(from.key(), &to, method, std::slice::from_ref(value), &who)?;
+            self.stage_message(from.key(), &to, method, std::slice::from_ref(value), &Who::System)?;
         }
         Ok(Value::str(&to.key()))
     }
@@ -1132,12 +1145,13 @@ impl Runtime {
         }
     }
 
-    /// Checks every modified, owned object in `self.touched` against `self.max_object_bytes`.
+    /// Checks that every modified, owned object in `self.touched` can be saved, and its size
+    /// against `self.max_object_bytes`.
     /// Shrinking or erasing an already-oversized object (even when a device `Idempotency-Key`
     /// `CallRecord` makes the wrapper slightly larger while `state` strictly shrinks) is always allowed.
     #[cfg(feature = "server")]
     pub(crate) fn check_touched_object_sizes(&self) -> Result<(), String> {
-        if self.max_object_bytes == 0 {
+        if self.max_object_bytes == 0 && !self.server {
             return Ok(());
         }
         for key in &self.touched {
@@ -1145,7 +1159,11 @@ impl Runtime {
             if inst.remote {
                 continue;
             }
-            let Ok(state_val) = Value::Rec(inst.state.clone().into()).to_json() else { continue };
+            // State that cannot be saved fails the call, so nobody is told it worked.
+            let state_val = Value::Rec(inst.state.clone().into()).to_json().map_err(|e| format!("{}: object state must be data ({e})", inst.handle.key()))?;
+            if self.max_object_bytes == 0 {
+                continue;
+            }
             let state_len = state_val.to_string().len();
             let Json::Object(state) = state_val else { continue };
             let record = Stored { state, alarms: inst.alarms.clone(), seq: inst.seq, calls: inst.calls.clone(), created: inst.created, changed: inst.changed };

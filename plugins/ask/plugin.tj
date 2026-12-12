@@ -45,46 +45,62 @@ function askData(data: any): any {
   return JSON.parse(json)
 }
 
-/// The state of one ask. Only its timer names people, and it ends with the ask.
-/// "owner" lets nobody read it, as no person has its random id; it is what @retain needs.
+/// The state of one ask. "owner" lets nobody read it, as no person has its random id; it is
+/// what @retain needs. "self" makes erasing a person clear the fields that name them, so
+/// nothing is sent to them, or to an object of theirs, afterwards.
 @server @read("owner") @retain("90d") object AskRecord {
   status: string = ""
   until: number = 0
-  target: string = ""
+  @read("self") from: string = ""
+  @read("self") to: string = ""
+  @read("self") targetId: string = ""
+  targetClass: string = ""
   method: string = ""
 
   open(to: string, summary: string, data: any, ttlMs: number, target: any, method: string) {
+    // Everything that can refuse the ask comes before the first change: an app that catches
+    // the error must not have asked.
+    const key = target === null ? "" : __callback(this, target, method)
+    const inbox = AskInbox.get(to)
+    inbox.checkRoom()
+    // Nobody signs in as the server's own timers, so nobody would read that inbox.
+    const from = caller.id === "system" ? "" : caller.id
+    if (from !== "") { AnswerInbox.get(from).expect(this.id) }
     this.status = "pending"
     this.until = Date.now() + ttlMs
-    if (target !== null) {
-      this.target = __callback(this, target, method)
+    this.from = from
+    this.to = to
+    if (key !== "") {
+      this.targetId = target.id
+      this.targetClass = key.slice(0, key.indexOf("/"))
       this.method = method
     }
-    this.schedule("expire", ttlMs, "expire", caller.id, to)
-    AskInbox.get(to).add({ id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until })
-    // Nobody signs in as the server's own timers, so nobody would read that inbox.
-    if (caller.id !== "system") { AnswerInbox.get(caller.id).expect(this.id) }
+    __callback(this, ttlMs, "expire")
+    inbox.add({ id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until })
   }
 
-  finish(from: string, to: string, decision: string, message: string, data: any) {
+  finish(decision: string, message: string, data: any) {
     this.status = decision
     this.unschedule("expire")
-    const item = AskInbox.get(to).take(this.id)
-    if (from !== "system") {
-      AnswerInbox.get(from).add({ ask: this.id, from: to, summary: item === null ? "" : item.summary, decision, message, data, at: Date.now() })
+    const item = this.to === "" ? null : AskInbox.get(this.to).take(this.id)
+    if (this.from !== "") {
+      AnswerInbox.get(this.from).add({ ask: this.id, from: this.to, summary: item === null ? "" : item.summary, decision, message, data, at: Date.now() })
     }
-    if (this.target !== "") {
+    if (this.targetId !== "") {
       // An app updated since may have lost the method: the answer still counts.
       try {
-        __callback(this, this.target, this.method, { ask: this.id, from: to, decision, message, data })
+        __callback(this, `${this.targetClass}/${this.targetId}`, this.method, { ask: this.id, from: this.to, decision, message, data })
       } catch (e) {
-        console.error(`the answer to ask ${this.id} did not reach ${this.target}.${this.method}: ${e.message}`)
+        console.error(`the answer to ask ${this.id} did not reach ${this.targetClass}.${this.method}: ${e.message}`)
       }
     }
+    this.from = ""
+    this.to = ""
+    this.targetId = ""
   }
 
-  private expire(from: string, to: string) {
-    if (this.status === "pending") { this.finish(from, to, "expired", "", null) }
+  private expire() {
+    if (this.status === "pending") { this.finish("expired", "", null) }
   }
 }
 
@@ -96,15 +112,14 @@ export @server @read("owner") object AskInbox {
     const item = this.list.find(a => a.id === id)
     if (item === null || item.until <= Date.now()) { throw new Error("This ask is no longer waiting for an answer") }
     check(["yes", "no", "abstain"].includes(decision), "decision", "Answer yes, no or abstain")
-    AskRecord.get(id).finish(item.from, this.id, decision, askText(message, "message"), askData(data))
+    AskRecord.get(id).finish(decision, askText(message, "message"), askData(data))
   }
 
-  add(item: AskItem) {
-    // Erasing the person who asked drops the ask's timer, so what it left here goes now.
-    this.list = this.list.filter(a => a.until > Date.now() - 86400000)
+  checkRoom() {
     if (this.list.length >= askKeep) { throw new Error(`This person already has ${askKeep} asks waiting; try again later`) }
-    this.list.push(item)
   }
+
+  add(item: AskItem) { this.list.push(item) }
 
   take(id: string): AskItem | null {
     const item = this.list.find(a => a.id === id)
@@ -124,8 +139,6 @@ export @server @read("owner") object AnswerInbox {
   }
 
   add(item: AnswerItem) {
-    // Once erased, a person gets no more answers: their inbox stays empty.
-    if (!this.waiting.includes(item.ask)) { return }
     this.waiting = this.waiting.filter(id => id !== item.ask)
     this.list = [...this.list, item].slice(-askKeep)
   }
@@ -166,8 +179,10 @@ export function askState(id: string): string | null {
 export function tell(people: string[], summary: string, data: any = null) {
   check(people.length <= 100, "people", "Tell at most 100 people at once, or post to a channel")
   const text = askSummary(summary)
-  for (const person of people) {
-    NoteInbox.get(person).add({ id: crypto.randomId(), from: caller.id, summary: text, data: askData(data), at: Date.now() })
+  // Every name is checked before the first note is sent.
+  const inboxes = people.map(person => NoteInbox.get(person))
+  for (const inbox of inboxes) {
+    inbox.add({ id: crypto.randomId(), from: caller.id, summary: text, data: askData(data), at: Date.now() })
   }
 }
 

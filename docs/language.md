@@ -278,8 +278,10 @@ from `@server` methods, behind your own `@allow`:
 ```tsx
 import { ask, tell, post, askState, Answer, AskInbox } from "tj:ask"
 // Waits up to an hour; then, or when answered, this.answered(answer) runs.
-ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered")
+const id = ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered")
+// No @allow on it, or ask() refuses. It runs as the server: a.from says who answered.
 answered(a: Answer) { if (a.decision === "yes") { ... } }  // "yes", "no", "abstain", "expired"
+askState(id)                                               // also "pending"; null: no such ask
 tell(["user:ana", "key:agent"], "Order ready", { link: "https://..." })   // no answer
 post("news", "Closed on Friday")                           // anyone signed in reads it
 // On the recipient's screen, once caller.id is not "": list, then answer.
@@ -290,7 +292,8 @@ AskInbox.get(caller.id).respond(item.id, "yes", "from noon", { price: 900 })
 `AnswerInbox`, `NoteInbox` (by person) and `NoteChannel` (by name) hold the latest 30 in
 `list`. A summary has at most 200 characters and `data` 4 KB of JSON: send a link to anything
 larger. Personal data (`@pii`) is refused: send an id and let the recipient read the object.
-`data` in an answer comes from outside, so check it before use. Details: [ask and tell](ask-tell.md).
+`data` in an answer comes from outside, so check it before use. Called from a screen, `ask`,
+`tell` and `post` are refused by the server. Details: [ask and tell](ask-tell.md).
 
 Inside a plugin module, `plugin(name, method, args)` calls the plugin, and
 `invoke(object, method, args)` calls an app method as the current caller, under the same

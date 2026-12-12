@@ -5,7 +5,7 @@
 Two ways for a person, an agent or a server object to reach another:
 
 - **Ask:** one question to one person or agent, who answers **yes**, **no** or **abstain**
-  before a time limit. The sender always gets a result: the answer, or `expired`.
+  before a time limit. The sender gets a result either way: the answer, or `expired`.
 - **Tell:** a one-way message. The sender moves on and never waits.
 
 **Why:** approvals, quotes, availability checks and notices are in most business apps, and
@@ -82,25 +82,39 @@ answer, a tell and a post:
    needs a signed-in caller, or the server's own timers.
 2. **Only the person asked can answer, once, in time.** An ask waits 1 second to 30 days.
    `respond` checks the clock itself, so a late timer never lets a late answer in.
-3. **Only its owner reads an inbox.** Erasing a person empties their inboxes, and answers
-   that come later do not refill them. Whoever asked them is still told `expired`. What they
-   sent to others stays there, with their id, like a letter. The record of each ask goes 90
-   days after its last change.
+3. **Only its owner reads an inbox**, in the app and over the API. Operators can too: any
+   `--ops` key, even `observe`, and the admin key read every object's state, as everywhere
+   outside `@pii`. Erasing a person empties their inboxes, and later answers do not refill
+   them or any object of theirs. An ask they were part of still ends: whoever asked them is
+   told `expired`, with an empty `from`, and an object they asked for gets its answer. What
+   they sent to others stays there, with their id, like a letter. The record of an ask names
+   nobody once it has ended, and goes 90 days later.
 4. **Personal data (`@pii`) cannot go in a message**, not even with `reveal`: the compiler
    refuses it, as export and erasure could not find it in someone else's inbox. Send an id,
    and let the recipient read the rest from an object whose `@read` rule admits them.
    Choosing who to write to from personal data needs `reveal`, as everywhere else.
-5. **`target.method` runs as the person who answered** (as the sender when it expires). It
-   decides from the answer it is given, never from `caller`. A method that does not exist or
-   is private fails the `ask` itself, not the answer.
+5. **`target.method` runs as the server** (`caller.id` is `"system"`), and `a.from` says who
+   answered. So an `ask` made there, to try the next supplier, say, is the server's: its
+   answer goes to its target only, and the recipient sees it is from `"system"`. A method
+   that does not exist, is private, or has `@allow` (callers could forge an answer) fails the
+   `ask` itself, not the answer. Keep the method's name while asks are waiting: after a
+   rename their answers reach only the inbox and the log.
 6. **Sizes are capped**, so full lists stay under the 256 KB object limit:
    - `summary` and `message`: 200 characters each; `data`: 4 KB of JSON, in bytes;
    - the latest 30 answers, notes and posts are kept in each list;
-   - an `ask` fails when the recipient has 30 asks waiting, or the sender 500.
+   - an `ask` fails when the recipient has 30 asks waiting, or the sender 500. With more than
+     30 out at once, give them a target: the inbox keeps only the latest 30 answers.
+7. **Spread out large numbers of deadlines.** Each expiry is several disk saves, one after
+   another. On Windows, 500 asks ending at the same moment held up other requests for 17
+   seconds, and 2,000 for 38; after downtime, the server opens only once overdue asks have
+   ended.
 
 ## How it is built
 
-- Inboxes are written in the sender's own turn, so a failed `ask` or `tell` changes nothing.
+- Inboxes are written in the sender's own turn, and everything that can refuse an `ask` or
+  `tell` is checked before the first change. So one that failed did not happen, even when the
+  app catches the error.
+- Time limits are the server's timers, not the sender's, so erasing the sender keeps them.
 - The call to `target.method` is a durable message, so an error there does not undo the
   answer. A saved object reference does not survive a restart, so `tj:ask` keeps the object's
   key and sends through `__callback`, a runtime function only it may call. Only a live object
@@ -135,4 +149,7 @@ In `crates/tj-core/tests/runtime.rs`, run with the size limit servers use:
    payloads over 4 KB are refused, and nothing is changed.
 7. `@pii` in a message is a compile error at the app's own call, revealed or not.
 8. Lists filled to every cap, with the characters that take most room, stay under 250 KB.
-9. Erasing a person empties their inboxes and keeps them empty.
+9. Erasing a person empties their inboxes and keeps them empty. Erasing who asked still
+   tells the waiting object, and leaves no record naming them.
+10. An `ask` made from an answer is the server's, and a caught error leaves nothing behind.
+11. Data too deeply nested to be loaded again is refused, here and in any object.

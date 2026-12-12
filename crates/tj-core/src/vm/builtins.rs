@@ -320,7 +320,8 @@ fn invoke(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
     Ok(Value::Promise(rt.invoke_as_caller(object, method, args)?))
 }
 
-/// `__callback(record, target, method, value?)`: where `tj:ask` sends an answer (docs/ask-tell.md).
+/// `__callback(record, target, method, value?)`: where `tj:ask` sends an answer, and its timer
+/// (docs/ask-tell.md).
 #[cfg(feature = "server")]
 fn callback(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
     let Value::Obj(from) = arg(a, 0) else { return Err(Exc::msg("__callback takes the asking record first")) };

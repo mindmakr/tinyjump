@@ -997,11 +997,8 @@ impl Checker {
                         let v = self.expr(a, fr);
                         if i == 0 && name != "post" {
                             self.sink(&v, a.span, &format!("`{name}`"));
-                        } else if i != 4 && !self.flatten(&v).is_empty() {
-                            self.report(
-                                Diagnostic::new(format!("personal data cannot go in `{name}`: it would be kept where export and erasure cannot find whose it is"), a.span)
-                                    .hint("send an id in data, and let the recipient read the rest from an object whose @read rule admits them"),
-                            );
+                        } else if i != 4 {
+                            self.message(&v, a.span, name);
                         }
                     }
                     clean()
@@ -1046,6 +1043,16 @@ impl Checker {
                     _ => self.unknown_call(&vals, span),
                 }
             }
+        }
+    }
+
+    /// What goes into a message of `tj:ask`, revealed or not.
+    fn message(&mut self, v: &Val, span: crate::syntax::Span, name: &str) {
+        if !self.flatten(v).is_empty() {
+            self.report(
+                Diagnostic::new(format!("personal data cannot go in `{name}`: it would be kept where export and erasure cannot find whose it is"), span)
+                    .hint("send an id in data, and let the recipient read the rest from an object whose @read rule admits them"),
+            );
         }
     }
 
@@ -1186,6 +1193,13 @@ impl Checker {
                     let v = self.expr(a, fr);
                     self.sink(&v, a.span, &what);
                     self.transfer(&v, a.span, &to);
+                }
+                return clean();
+            }
+            if &**class == "AskInbox" && name == "respond" && self.plugin_fns.get("ask").is_some_and(|m| m == "tj:ask") {
+                for a in args {
+                    let v = self.expr(a, fr);
+                    self.message(&v, a.span, name);
                 }
                 return clean();
             }

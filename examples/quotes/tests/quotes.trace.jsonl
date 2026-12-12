@@ -1,0 +1,25 @@
+# Ask and tell end to end: a quote answered once, a refused stranger, and an ask that runs
+# out across a restart. Ids repeat because the trace sets the seed.
+{"do": "boot", "now": 1800000000000, "seed": 1, "server": true, "render": false}
+{"do": "call", "object": "Order/o1", "method": "request", "args": ["Chair", 50, "key:agent"], "as": "user:eve", "expectStatus": 403}
+{"do": "call", "object": "Order/o1", "method": "request", "args": ["", 50, "key:agent"], "as": "key:ana:staff", "expectField": "item"}
+{"do": "call", "object": "Order/o1", "method": "request", "args": ["Chair", 50, "key:agent"], "as": "key:ana:staff"}
+{"do": "get", "object": "Order/o1", "as": "key:ana:staff", "expectContains": {"status": "asking"}}
+{"do": "get", "object": "AskInbox/key:agent", "as": "key:ana:staff", "expectStatus": 403}
+
+# Only the supplier can answer, and only once.
+{"do": "call", "object": "AskInbox/key:agent", "method": "respond", "args": ["72075745270afc537c1ec783c4612a82", "yes", "", {"price": 1}], "as": "key:eve", "expectStatus": 403}
+{"do": "call", "object": "AskInbox/key:eve", "method": "respond", "args": ["72075745270afc537c1ec783c4612a82", "yes", "", {"price": 1}], "as": "key:eve", "expectError": "This ask is no longer waiting for an answer"}
+{"do": "call", "object": "AskInbox/key:agent", "method": "respond", "args": ["72075745270afc537c1ec783c4612a82", "yes", "", {"price": 900}], "as": "key:agent"}
+{"do": "tick", "advance": "1s"}
+{"do": "get", "object": "Order/o1", "as": "key:ana:staff", "expectContains": {"status": "yes", "price": 900}}
+{"do": "call", "object": "AskInbox/key:agent", "method": "respond", "args": ["72075745270afc537c1ec783c4612a82", "no", "", null], "as": "key:agent", "expectError": "This ask is no longer waiting for an answer"}
+
+# Nobody answers for an hour, with a restart in between.
+{"do": "call", "object": "Order/o2", "method": "request", "args": ["Desk", 5, "key:agent"], "as": "key:ana:staff"}
+{"do": "boot", "restart": true}
+{"do": "tick", "advance": "61m"}
+{"do": "tick", "advance": "1s"}
+{"do": "get", "object": "Order/o2", "as": "key:ana:staff", "expectContains": {"status": "expired"}}
+{"do": "get", "object": "AskInbox/key:agent", "as": "key:agent", "expectContains": {"list": []}}
+{"do": "get", "object": "AnswerInbox/key:ana", "as": "key:ana", "expectContains": {"waiting": []}}
