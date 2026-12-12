@@ -124,6 +124,9 @@ pub(crate) enum TimerKind {
     /// Deliver queued cross-object server messages (`objects.rs`).
     #[cfg(feature = "server")]
     Message,
+    /// Put records right that a failed save left different (`objects.rs`).
+    #[cfg(feature = "server")]
+    Mend,
     /// The start of the next minute, for a screen that shows the time.
     Clock,
 }
@@ -301,9 +304,15 @@ pub struct Runtime {
     /// alarm handler throws or fails an `@invariant`, so a failing alarm never re-fires forever.
     pub(crate) consumed_alarms: Vec<((u16, Rc<str>), u64)>,
     /// Objects whose record on disk is not what memory holds, after a failed save: they stay
-    /// loaded until it is.
+    /// loaded until it is. Whether `mend` may write memory's over it.
     #[cfg(feature = "server")]
-    unsure: std::collections::HashSet<(u16, Rc<str>)>,
+    unsure: HashMap<(u16, Rc<str>), bool>,
+    /// A `Mend` timer is set.
+    #[cfg(feature = "server")]
+    mending: bool,
+    /// What is being saved is an erasure (`privacy.rs`).
+    #[cfg(feature = "server")]
+    erasing: bool,
     /// When `unload_idle` may look through every object again.
     #[cfg(feature = "server")]
     unload_after: f64,
@@ -423,7 +432,11 @@ impl Runtime {
             secret: None,
             consumed_alarms: Vec::new(),
             #[cfg(feature = "server")]
-            unsure: std::collections::HashSet::new(),
+            unsure: HashMap::new(),
+            #[cfg(feature = "server")]
+            mending: false,
+            #[cfg(feature = "server")]
+            erasing: false,
             #[cfg(feature = "server")]
             unload_after: 0.0,
             in_invariant: false,
@@ -879,6 +892,11 @@ impl Runtime {
     #[inline(never)]
     fn rollback_queued(&mut self, mark: TurnMark) {
         self.rollback_turn(mark.out);
+        self.drop_queued(mark);
+    }
+
+    /// Drops the calls a turn queued, which were part of the change it could not make.
+    fn drop_queued(&mut self, mark: TurnMark) {
         self.invocations.truncate(mark.inv);
         self.rollback_outbox(mark.outbox);
     }
@@ -940,9 +958,8 @@ impl Runtime {
                     self.ran(&mut f, saved);
                     #[cfg(feature = "server")]
                     if !saved {
-                        // The calls it queued were part of the change; a message queues them again.
-                        self.invocations.truncate(mark.inv);
-                        self.rollback_outbox(mark.outbox);
+                        // A message queues its calls again when it is delivered again.
+                        self.drop_queued(mark);
                         self.deliver_again(f.message.take());
                     }
                     match reply {
@@ -953,7 +970,10 @@ impl Runtime {
                 } else {
                     self.ran(&mut f, true);
                     self.reply(reply, r);
-                    self.flush_from(mark.out);
+                    let saved = self.flush_from(mark.out);
+                    if !saved && cfg!(feature = "server") {
+                        self.drop_queued(mark);
+                    }
                 }
                 None
             }
@@ -1222,6 +1242,13 @@ impl Runtime {
                 TimerKind::Retain => self.retain_step(),
                 #[cfg(feature = "server")]
                 TimerKind::Message => self.deliver_pending_messages(),
+                #[cfg(feature = "server")]
+                TimerKind::Mend => {
+                    self.mending = !self.mend();
+                    if self.mending {
+                        self.push_timer(self.now + 1000.0, TimerKind::Mend);
+                    }
+                }
             }
         }
         for t in deferred {

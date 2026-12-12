@@ -27,7 +27,9 @@ draft, and this version corrects them. The agreed build order is at the end.
   record or the new one.
 - **A failed save is a failed call.** If any object touched by a call cannot be saved, the
   call answers with an error. A call made once (with a call id) is not recorded, so its
-  retry runs again.
+  retry runs again. If the disk took the record but reported an error, the server writes the
+  old one back, again each second until it works, so a refused change does not return after
+  a restart. An erasure is the exception: what it blanked stays blank.
 - **What callers see.** Changes are saved, numbered and streamed at the end of each input,
   so other callers can see a method's state between its `await`s. The language guide says
   so: check, then write, in the same step; or mark the method `@exclusive` (section 2).

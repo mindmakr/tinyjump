@@ -306,7 +306,7 @@ impl Runtime {
         for key in erased.iter().filter(|k| !k.contains('#')) {
             self.store.forget(key).map_err(|e| (503, format!("could not destroy the key of {key}: {e}; nothing was erased; try again")))?;
         }
-        if !self.flush() {
+        if !self.save_erased(0) {
             return Err((503, "the old data can no longer be read, but the blank could not be saved; try again".into()));
         }
         for (class, key) in unreadable {
@@ -322,6 +322,15 @@ impl Runtime {
         }
         self.drop_messages_of(subject, &held).map_err(|e| (503, format!("the erasure was done, but pending durable messages could not be pruned: {e}; try again")))?;
         Ok(Erasure { erased, held, outputs: std::mem::take(&mut self.outputs) })
+    }
+
+    /// Saves what an erasure changed. If that fails, the old data is never written again by
+    /// itself over a blank that did reach the disk.
+    fn save_erased(&mut self, mark: usize) -> bool {
+        self.erasing = true;
+        let saved = self.flush_from(mark);
+        self.erasing = false;
+        saved
     }
 
     /// When the legal hold on `o` ends, if it holds now.
@@ -400,7 +409,7 @@ impl Runtime {
                 let Some(r) = self.program.objects[class as usize].retain.filter(|_| at.is_some()) else { continue };
                 match self.take_entries("", Some((class, self.now - r.ms)), true) {
                     // Reported once it is saved; if not, the entries are back for the next round.
-                    Ok(gone) if !self.flush_from(self.outputs.len()) => drop(gone),
+                    Ok(gone) if !self.save_erased(self.outputs.len()) => drop(gone),
                     Ok(gone) => {
                         for (o, field, entries) in gone {
                             self.outputs.push(Output::Erased { object: format!("{}#{field}", o.key()), reason: format!("retention: {} entries", entries.len()), forget: false });
@@ -500,7 +509,7 @@ impl Runtime {
             let o = self.instance(class, id).map_err(|e| e.message())?;
             let fresh = self.defaults(class).map_err(|e| e.message())?;
             self.reset(&o, fresh);
-            if !self.flush_from(self.outputs.len()) {
+            if !self.save_erased(self.outputs.len()) {
                 return Err("the blank could not be saved; the next round tries again".into());
             }
         } else {

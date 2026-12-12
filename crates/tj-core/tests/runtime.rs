@@ -1290,15 +1290,20 @@ fn a_legal_hold_keeps_records_until_it_ends_then_the_erasure_happens() {
     assert_eq!(rt.export_subject("user:ana").unwrap()["Invoice/user:ana"]["amount"], json!(0));
 }
 
-/// A store that notes what it was asked to forget (an encrypted store destroys those keys).
+/// A store that notes what it was asked to forget, and cannot read it until it is written again
+/// (an encrypted store destroys those keys).
 #[derive(Clone, Default)]
-struct Forgetful(Shared, Rc<RefCell<Vec<String>>>);
+struct Forgetful(Shared, Rc<RefCell<Vec<String>>>, Rc<RefCell<std::collections::HashSet<String>>>);
 
 impl Store for Forgetful {
     fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        if self.2.borrow().contains(key) {
+            return Err("cannot decrypt the record".into());
+        }
         self.0.load(key)
     }
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.2.borrow_mut().remove(key);
         self.0.save(key, value)
     }
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
@@ -1306,8 +1311,27 @@ impl Store for Forgetful {
     }
     fn forget(&mut self, key: &str) -> Result<(), String> {
         self.1.borrow_mut().push(key.to_string());
+        self.2.borrow_mut().insert(key.to_string());
         Ok(())
     }
+}
+
+#[test]
+fn someone_who_deleted_their_object_and_is_then_erased_can_come_back() {
+    let src = r#"const lawfulBasis = { account: "contract" }
+@server @read("owner") object Account {
+  @pii("contact", "account") email: string = ""
+  @allow("owner") set(e: string) { this.email = e }
+  @allow("owner") end() { this.delete() }
+}"#;
+    let store = Forgetful::default();
+    let boot = |now: f64| Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(now, 7) }).unwrap().0;
+    let ana = || who("user:ana", &[]);
+    let mut rt = boot(0.0);
+    call_as(&mut rt, 1.0, "Account/user:ana", "set", json!(["a@x.test"]), ana()).unwrap();
+    call_as(&mut rt, 2.0, "Account/user:ana", "end", json!([]), ana()).unwrap();
+    rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}"));
+    call_as(&mut boot(3.0), 4.0, "Account/user:ana", "set", json!(["b@x.test"]), ana()).unwrap();
 }
 
 /// A store with one record that cannot be read until it is written again: because its key
@@ -6110,10 +6134,10 @@ fn a_refused_change_that_reached_the_disk_does_not_come_back() {
     let mut rt = disk.boot(src, 0.0, 1);
     *disk.1.borrow_mut() = Some(("Box/a", true));
     assert_eq!(call_as(&mut rt, 1.0, "Box/a", "put", json!(["x"]), anon()).unwrap_err().0, Some(503));
-    assert!(disk.0.0.borrow().data["Box/a"].contains("\"x\""), "the disk has it");
-    // The next look for room puts the record right, so the object can be unloaded.
+    assert!(disk.1.borrow().is_none(), "the save failed");
+    assert_eq!(state(&mut disk.boot(src, 2.0, 1), 2.0, "Box/a")["got"], json!([]), "put right at once");
     rt.handle(5000.0, Input::Get { object: "Box/b".into(), reply: Some(1), caller: anon() });
-    assert_eq!(state(&mut disk.boot(src, 6000.0, 1), 6000.0, "Box/a")["got"], json!([]));
+    assert_eq!(rt.stats()["objects"]["Box"], json!(1), "and it can be unloaded");
 
     // A message of a refused call is not sent after a restart.
     let mut rt = disk.boot(src, 7000.0, 0);
@@ -6211,7 +6235,7 @@ fn a_message_tried_again_calls_another_server_once() {
 @server @read("anyone") object Order {
   paid: boolean = false
   @allow("anyone") pay(n: number) { this.deliver(Order.get("o1"), "settle", n) }
-  settle(n: number) { this.paid = true; Ledger.get("main").add(n) }
+  @allow("anyone") settle(n: number) { this.paid = true; Ledger.get("main").add(n) }
 }"#;
     let store = Flaky::default();
     let opts = Options { server: true, render: false, remote_classes: vec!["Ledger".into()], ..Options::new(0.0, 7) };
@@ -6224,10 +6248,155 @@ fn a_message_tried_again_calls_another_server_once() {
     }
     let queued = || store.0.0.borrow().data.get("tj:outbox").map_or(0, |text| text.matches("\"Ledger/main\"").count());
     assert_eq!(queued(), 0, "nothing was saved, so nothing is asked of the other server");
+    assert_eq!(call_as(&mut rt, 10_001.0, "Order/o1", "settle", json!([5]), who("", &[])).unwrap_err().0, Some(503));
+    assert_eq!(queued(), 0, "nor for a request that was refused");
     store.3.borrow_mut().clear();
     for t in [30_000.0, 30_001.0] {
         rt.handle(t, Input::Tick);
     }
     assert_eq!(state(&mut rt, 30_002.0, "Order/o1")["paid"], json!(true));
     assert_eq!(queued(), 1);
+}
+
+/// A disk that fails saves of the records whose key starts with `prefix`: after `skip` of them,
+/// `fails` in a row, before writing or after it (`written`).
+#[derive(Clone, Default)]
+struct FailsSome(Shared, Rc<RefCell<Plan>>);
+
+#[derive(Default)]
+struct Plan {
+    prefix: &'static str,
+    skip: usize,
+    fails: usize,
+    written: bool,
+    /// Only the first of them is written.
+    once: bool,
+}
+
+impl Store for FailsSome {
+    fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        self.0.load(key)
+    }
+    fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let mut plan = self.1.borrow_mut();
+        if plan.fails == 0 || !key.starts_with(plan.prefix) {
+            return self.0.save(key, value);
+        }
+        if plan.skip > 0 {
+            plan.skip -= 1;
+            return self.0.save(key, value);
+        }
+        plan.fails -= 1;
+        if plan.written {
+            self.0.save(key, value)?;
+            plan.written = !plan.once;
+        }
+        Err("disk error".into())
+    }
+    fn remove(&mut self, key: &str) -> Result<(), String> {
+        self.0.remove(key)
+    }
+    fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.keys(prefix)
+    }
+}
+
+#[test]
+fn one_failed_save_never_loses_an_approved_action_without_a_word() {
+    let mut failed = 0;
+    for (prefix, skip, written) in ["AgentAction/", "AskInbox/", "Till/", "tj:alarms", "tj:messages"].into_iter().flat_map(|p| (0..4).flat_map(move |n| [(p, n, false), (p, n, true)])) {
+        let store = FailsSome::default();
+        let opts = Options { server: true, render: false, ..Options::new(0.0, 7) };
+        let mut rt = Runtime::boot(compile(APPROVING).unwrap(), Box::new(store.clone()), opts).unwrap().0;
+        rt.handle(0.0, Input::Entropy { bytes: "ab".repeat(32) });
+        let mut a = Approving { rt, store: store.0.clone() };
+        a.agent(1.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": "A1", "amount": 40 }));
+        *store.1.borrow_mut() = Plan { prefix, skip, fails: 1, written, once: false };
+        let ask = a.asks(2.0, "user:boss")[0]["id"].clone();
+        let mut yes = |now: f64| call_as(&mut a.rt, now, "AskInbox/user:boss", "respond", json!([ask, "yes", "", null]), who("user:boss", &[]));
+        // Told that their yes was not saved, the approver answers again.
+        if yes(2.0).is_err() {
+            yes(3.0).unwrap();
+        }
+        for t in [4.0, 1500.0, 3000.0, 3.0 * DAY, 6.0 * DAY] {
+            a.rt.handle(t, Input::Tick);
+        }
+        failed += usize::from(store.1.borrow().fails == 0);
+        let case = format!("{prefix} after {skip}, written: {written}");
+        let notes = state(&mut a.rt, 7.0 * DAY, "NoteInbox/key:sam")["list"].to_string();
+        let ran = a.log(7.0 * DAY).as_array().unwrap().len();
+        assert_eq!(ran, usize::from(!notes.contains("refund failed")), "{case}: {notes}");
+        assert_eq!(a.actions_left(), 0, "{case}");
+    }
+    assert!(failed >= 10, "{failed} saves failed");
+}
+
+#[test]
+fn a_record_a_failed_save_left_wrong_is_put_right_but_never_an_erased_one() {
+    let src = r#"const lawfulBasis = { account: "contract" }
+@server @read("owner") object Account {
+  @pii("contact", "account") email: string = ""
+  @allow("owner") set(e: string) { this.email = e }
+}"#;
+    let store = FailsSome::default();
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    let disk = || store.0.0.borrow().data["Account/user:ana"].clone();
+    let set = |rt: &mut Runtime, now: f64, e: &str| call_as(rt, now, "Account/user:ana", "set", json!([e]), who("user:ana", &[]));
+    let fail = |fails: usize, written: bool| *store.1.borrow_mut() = Plan { prefix: "Account/", skip: 0, fails, written, once: false };
+    set(&mut rt, 1.0, "old@x.test").unwrap();
+
+    fail(1, true);
+    assert_eq!(set(&mut rt, 2.0, "refused@x.test").unwrap_err().0, Some(503));
+    assert!(disk().contains("old@x.test"), "at once");
+    // While the disk goes on failing, it is tried again each second.
+    fail(3, true);
+    store.1.borrow_mut().once = true;
+    assert_eq!(set(&mut rt, 3.0, "refused@x.test").unwrap_err().0, Some(503));
+    rt.handle(1003.0, Input::Tick);
+    assert!(disk().contains("refused@x.test"));
+    rt.handle(2003.0, Input::Tick);
+    assert!(disk().contains("old@x.test"), "{}", disk());
+
+    // An erasure that reached the disk but was reported as failed: the old data stays gone.
+    fail(1, true);
+    assert_eq!(rt.erase_subject("user:ana", None).err().map(|e| e.0), Some(503));
+    for t in [2010.0, 3500.0, 5000.0] {
+        rt.handle(t, Input::Tick);
+    }
+    assert!(!disk().contains("x.test"), "{}", disk());
+    // Not even when a later change fails as well.
+    fail(1, false);
+    assert_eq!(set(&mut rt, 6000.0, "refused@x.test").unwrap_err().0, Some(503));
+    rt.handle(9000.0, Input::Tick);
+    assert!(!disk().contains("x.test"), "{}", disk());
+    rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(!disk().contains("x.test"), "{}", disk());
+}
+
+#[test]
+fn a_full_disk_does_not_keep_the_server_busy() {
+    let src = r#"@server @read("anyone") object Box {
+  n: number = 0
+  @allow("anyone") later() { this.schedule(10, "add") }
+  @allow("anyone") add() { this.n += 1 }
+}"#;
+    for written in [false, true] {
+        let store = FailsSome::default();
+        let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+        call_as(&mut rt, 1.0, "Box/a", "later", json!([]), who("", &[])).unwrap();
+        *store.1.borrow_mut() = Plan { prefix: "Box/", skip: 0, fails: usize::MAX, written, once: false };
+        // As the host does: one tick each time the runtime asks for it.
+        let mut ticks = 0;
+        while let Some(at) = rt.next_wake().filter(|at| *at < 10_000.0) {
+            rt.handle(at.max(20.0), Input::Tick);
+            ticks += 1;
+            assert!(ticks < 50, "written: {written}");
+        }
+        assert!(ticks > 5, "it is tried again: {ticks}");
+        *store.1.borrow_mut() = Plan::default();
+        for t in [11_000.0, 12_000.0, 13_000.0] {
+            rt.handle(t, Input::Tick);
+        }
+        assert_eq!(state(&mut rt, 14_000.0, "Box/a")["n"], json!(1), "once");
+    }
 }
