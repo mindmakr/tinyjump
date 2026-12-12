@@ -7,7 +7,7 @@ import { Skill } from "tj:agent"
 import { ask, tell, Answer } from "tj:ask"
 
 // Characters that reorder the text after them, so that 9100 could be shown as 0019.
-const approvalReordering = ["\u202A", "\u202B", "\u202C", "\u202D", "\u202E", "\u2066", "\u2067", "\u2068", "\u2069"]
+const approvalReordering = ["\u202A", "\u202B", "\u202C", "\u202D", "\u202E", "\u2066", "\u2067", "\u2068", "\u2069", "\u200E", "\u200F", "\u061C"]
 
 /// One action waiting for a yes. No rules: only server code reaches it, and it is deleted
 /// once it ran or was turned down. The "run" timer remembers who the agent acts for, and goes
@@ -30,7 +30,8 @@ const approvalReordering = ["\u202A", "\u202B", "\u202C", "\u202D", "\u202E", "\
     this.object = tool.object
     this.method = tool.method
     this.args = args
-    // Set now, so that it runs as the caller of now; a yes brings it forward.
+    // Set now, so that it runs as the caller of now; a yes brings it forward. A day later than
+    // the ask ends, so that a yes saved just before a crash is not lost.
     this.schedule("run", ttlMs + 86400000, "run")
   }
 

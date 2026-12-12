@@ -5485,8 +5485,10 @@ fn without_a_yes_an_agents_action_never_runs() {
     // the model left out, or text written so that 9100 reads as 0019.
     let told = a.agent(90_000_008.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": "A1" }));
     assert!(told.contains("give a value for amount"), "{told}");
-    let told = a.agent(90_000_008.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": "by Ana\u{202e}", "amount": 9100 }));
-    assert!(told.contains("direction of text"), "{told}");
+    for c in "\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{200e}\u{200f}\u{61c}".chars() {
+        let told = a.agent(90_000_008.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": format!("by Ana{c}"), "amount": 9100 }));
+        assert!(told.contains("direction of text"), "{c:?} {told}");
+    }
     assert_eq!(a.asks(90_000_008.0, "user:boss").len(), 1);
     assert_eq!(a.actions_left(), 1, "only the one waiting is kept");
     assert!(call_as(&mut a.rt, 90_000_008.0, "Till/t", "twice", json!([]), who("key:sam", &[])).unwrap_err().1.contains("one person approves"));

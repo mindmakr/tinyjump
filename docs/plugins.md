@@ -145,7 +145,7 @@ is told that nothing has happened yet. `examples/refunds` shows it.
   approver needs no rights to the method.
 - **At most once.** A no, an abstention, no answer in time, or erasing the person the agent
   acts for means it never runs. It survives restarts, but a crash during the action does not
-  repeat it and sends no outcome. An app update must keep the method's parameters in order
+  repeat it and sends no outcome, nor does a server that was down for over a day. An app update must keep the method's parameters in order
   while actions wait.
 - **The outcome** (`refund: done`, or why it failed) reaches the person the agent acts for in
   `NoteInbox`. What the method returns is dropped, and the model is not told: the next turn can
@@ -158,7 +158,8 @@ is told that nothing has happened yet. `examples/refunds` shows it.
   `caller.id`.
 - **Personal data:** the compiler refuses `@pii` in the tool itself. It cannot follow what a
   model writes into its arguments, so ask for ids, not names or addresses. Arguments are
-  kept until the action is decided, or a day after a run that was cut short.
+  kept until the action is decided, or a day after a run that was cut short. A short action's
+  `summary` holds them too, and stays in the asker's `AnswerInbox` with the latest answers.
 
 ## Rollout
 
