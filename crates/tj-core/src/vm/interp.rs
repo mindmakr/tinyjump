@@ -43,6 +43,10 @@ pub struct Fiber {
     /// Server-side scope for `crypto.idempotencyKey(label)` and duplicate-label detection.
     #[cfg(feature = "server")]
     pub(crate) idempotency: Option<IdempotencyCtx>,
+    /// The durable message this call answers, until its first change is saved: if that fails,
+    /// the message is delivered again.
+    #[cfg(feature = "server")]
+    pub(crate) message: Option<Box<crate::runtime::objects::DurableMessage>>,
 }
 
 pub struct Frame {

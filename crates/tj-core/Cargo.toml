@@ -30,8 +30,8 @@ layout = ["dep:taffy"]
 # flow check (flow.rs), about 60 KB that devices, which run apps the CLI checked, leave out.
 check = ["compiler"]
 # What only `tj serve` runs: exporting and erasing people, and the retention sweep. Devices
-# leave it out.
-server = []
+# leave it out. Objects leave memory and come back there, so numbers must read back exactly.
+server = ["serde_json/float_roundtrip"]
 
 [dev-dependencies]
 # The core's own tests cover the checks and the server parts too.

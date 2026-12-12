@@ -4,7 +4,7 @@
 pub mod access;
 mod calls;
 pub(crate) mod exclusive;
-mod objects;
+pub(crate) mod objects;
 pub mod protocol;
 mod render;
 mod privacy;
@@ -300,9 +300,10 @@ pub struct Runtime {
     /// Alarms already fired and consumed during the current turn: kept removed even if the
     /// alarm handler throws or fails an `@invariant`, so a failing alarm never re-fires forever.
     pub(crate) consumed_alarms: Vec<((u16, Rc<str>), u64)>,
-    /// The durable message being delivered, until what it changed is saved.
+    /// Objects whose record on disk is not what memory holds, after a failed save: they stay
+    /// loaded until it is.
     #[cfg(feature = "server")]
-    consumed_message: Option<objects::DurableMessage>,
+    unsure: std::collections::HashSet<(u16, Rc<str>)>,
     /// When `unload_idle` may look through every object again.
     #[cfg(feature = "server")]
     unload_after: f64,
@@ -422,7 +423,7 @@ impl Runtime {
             secret: None,
             consumed_alarms: Vec::new(),
             #[cfg(feature = "server")]
-            consumed_message: None,
+            unsure: std::collections::HashSet::new(),
             #[cfg(feature = "server")]
             unload_after: 0.0,
             in_invariant: false,
@@ -924,6 +925,10 @@ impl Runtime {
                 if reply.map_or(true, |id| (INVOKE_REPLY_BASE..CALL_REPLY_BASE).contains(&id)) {
                     let saved = self.flush_from(mark.out);
                     self.ran(&mut f, saved);
+                    #[cfg(feature = "server")]
+                    if !saved {
+                        self.deliver_again(f.message.take());
+                    }
                     match reply {
                         Some(_) if !saved => self.reply_status(reply, 503, NOT_SAVED.into()),
                         Some(_) => self.reply(reply, r),
@@ -938,6 +943,8 @@ impl Runtime {
             }
             Run::Await(_) | Run::Blocked(_) if !self.flush_from(mark.out) => {
                 self.abort_turn(&mut f, mark);
+                #[cfg(feature = "server")]
+                self.deliver_again(f.message.take());
                 if reply.is_some() {
                     #[cfg(feature = "server")]
                     {
@@ -953,10 +960,18 @@ impl Runtime {
                 Some(503)
             }
             Run::Await(p) => {
+                #[cfg(feature = "server")]
+                {
+                    f.message = None;
+                }
                 self.waiting.insert(p, (f, reply));
                 None
             }
             Run::Blocked(key) => {
+                #[cfg(feature = "server")]
+                {
+                    f.message = None;
+                }
                 self.park(key, f, reply);
                 None
             }

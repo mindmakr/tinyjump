@@ -94,14 +94,16 @@ object Cart {
 - `this.delete()`, in the object's own methods, deletes it: it goes back to its defaults
   with no alarms or timers, `Class.all()` leaves it out, and devices drop their copies.
   The method still runs to its end, and a retried call is still answered once. Writing to
-  it again (`Slot.get(id).open(...)`) brings it back as new.
+  it again (`Slot.get(id).open(...)`) brings it back as new. A class without `@read` or
+  `@every` keeps no record of a deleted object, so there even reading it can list it again.
 - `this.deliver(target, "method", ...args)`, inside non-`@invariant` `@server` object
   methods, stages a durable cross-object server message that commits atomically with the
   caller's turn and runs the target `@server` object's method independently after commit,
   surviving restarts and running as the caller (`caller`). Target errors never roll back the
-  sender; if the target's change could not be saved, the message is delivered again. Use
-  `this.deliver` for fan-out or cross-object side effects when you do not need the target's
-  return value synchronously.
+  sender. If the store fails before the target's first change is saved, the message is
+  delivered again, unless the method has already waited (`await`, or a busy `@exclusive`
+  object). Use `this.deliver` for fan-out or cross-object side effects when you do not need
+  the target's return value synchronously.
 - `this.schedule(ms, "method", ...args)` calls the named method of this object after `ms`
   milliseconds (0 or more), with the arguments given. It survives restarts and runs once.
   - Pass a key first — `this.schedule("remind", ms, "method", ...args)` — to replace any
