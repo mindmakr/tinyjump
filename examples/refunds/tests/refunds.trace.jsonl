@@ -1,0 +1,21 @@
+# An agent refund waits for a manager, then runs as the person who asked. Ids repeat because
+# the trace sets the seed.
+{"do": "boot", "now": 1800000000000, "seed": 1, "server": true, "render": false}
+{"do": "plugin", "name": "ai", "file": "fake-ai.json"}
+{"do": "call", "object": "Assistant/key:bo", "method": "ask", "args": ["refund 40 on order 1"], "as": "key:bo:staff"}
+{"do": "get", "object": "Assistant/key:bo", "as": "key:bo:staff", "expectContains": {"said": "I asked a manager to approve a refund of 40. It has not happened yet."}}
+{"do": "get", "object": "Order/1", "as": "key:bo:staff", "expectContains": {"refunded": 0}}
+
+# The manager needs no staff role: the refund runs with the rights of whoever asked.
+{"do": "call", "object": "AskInbox/dev:ana", "method": "respond", "args": ["470cd1b9adc3547635882d996b8c4242", "yes", "", null], "as": "key:bo:staff", "expectStatus": 403}
+{"do": "boot", "restart": true}
+{"do": "call", "object": "AskInbox/dev:ana", "method": "respond", "args": ["470cd1b9adc3547635882d996b8c4242", "yes", "", null], "as": "dev:ana"}
+{"do": "tick", "advance": "1s"}
+{"do": "get", "object": "Order/1", "as": "key:bo:staff", "expectContains": {"refunded": 40, "by": "key:bo"}}
+
+# Without the role, the assistant cannot even ask.
+{"do": "plugin", "name": "ai", "file": "fake-ai.json"}
+{"do": "call", "object": "Assistant/key:eve", "method": "ask", "args": ["refund 40 on order 1"], "as": "key:eve"}
+{"do": "get", "object": "AskInbox/dev:ana", "as": "dev:ana", "expectContains": {"list": []}}
+{"do": "tick", "advance": "26h"}
+{"do": "get", "object": "Order/1", "as": "key:bo:staff", "expectContains": {"refunded": 40}}

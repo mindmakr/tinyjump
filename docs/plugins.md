@@ -118,14 +118,41 @@ On top of `tj:ai`, `tj:agent` is a library written in tinyjump:
   and nothing more.
 - **Each step is a server call that runs once** (Idempotency-Key). An agent resumes after a
   restart without repeating a tool call.
-- **Approval (not built yet):** a tool can be marked as needing approval. The agent then
-  waits, durably, for a person's answer, asked with `tj:ask`.
+- **Approval:** a tool wrapped in `withApproval` waits, durably, for a person's yes (see
+  [Approvals](#approvals)).
 - **One memory per person.** Whatever goes into an agent's messages (questions, tool
   results) reaches the model again on the next turn of that conversation. Keep a
   conversation per person, `AgentMemory.get(caller.id)` with `@read("owner")`, so one
   person's data never reaches another person's answer. The shop assistant in
   `examples/durable-cart` shares one conversation on purpose, as a public counter for
   anonymous shoppers; do not copy that into an app with signed-in users or `@pii` data.
+
+### Approvals
+
+`withApproval(skill, who, ttlMs)` of `tj:approve` returns the same tool, except that each use
+asks `who` first, with `tj:ask`. The action waits, not the agent: its turn ends, and the model
+is told that nothing has happened yet. `examples/refunds` shows it.
+
+- **What is approved is what runs.** The approver sees the method and every argument, with
+  those the app fixed. They are kept on the server; neither the model nor the approver can
+  change them. An action too large to show in full (4 KB) is refused. The approver's screen
+  should show `data`, as a long action's `summary` only says to read the details.
+- **A yes lends no rights.** The action runs as the person the agent acts for, under `@allow`
+  and the argument checks. What they may not do is refused before anyone is asked. The
+  approver needs no rights to the method.
+- **At most once.** A no, an abstention, no answer in time, or erasing the person the agent
+  acts for means it never runs. It survives restarts, but a crash during the action loses it
+  rather than repeating it.
+- **The outcome** (`refund: done`, or why it failed) reaches the person the agent acts for in
+  `NoteInbox`. What the method returns is dropped, and the model is not told: the next turn can
+  read the app's state.
+- **Rights are those of when the agent asked.** A role taken away while an action waits still
+  counts until it runs, so keep `ttlMs` short for what matters, or check again in the method.
+- **The app picks the approver**, not the model. It is code in `who`, so a manager can come
+  from an object. The same person may approve their own agent's action, when `who` is
+  `caller.id`.
+- **Personal data:** the compiler refuses `@pii` in the tool itself. It cannot follow what a
+  model writes into its arguments, so ask for ids, not names or addresses.
 
 ## Rollout
 
@@ -161,3 +188,7 @@ On top of `tj:ai`, `tj:agent` is a library written in tinyjump:
 9. **Done: `tj:ask`** (`plugins/ask/plugin.tj`): ask one person a question with a time limit,
    or tell people something (docs/ask-tell.md). Written in tinyjump; the runtime adds one
    function only it may call, `__callback`, which keeps where an answer goes across restarts.
+10. **Done: `tj:approve`** (`plugins/approve/plugin.tj`): agent tools that wait for a person's
+    yes. A library of its own, so that agents without approvals do not carry `tj:ask`. The
+    runtime adds two functions only it may call: `__mayCall` checks a call without making it,
+    and `__runNow` brings a timer forward, which runs as the person who set it.

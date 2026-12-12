@@ -272,6 +272,18 @@ import { act, Skill } from "tj:agent"
 const turn = await act(system, messages, skills, 6) // { text, messages, steps }
 ```
 
+`withApproval(skill, who, ttlMs = 1 hour)` makes a tool wait for a person's yes:
+
+```tsx
+import { withApproval } from "tj:approve"
+const skills = [find, withApproval(refund, "user:boss")]   // or caller.id: confirm your own agent
+```
+
+Each use asks `who` through `tj:ask`, showing the exact method and arguments, and the model is
+told it has not happened yet. On a yes it runs once, as the person the agent acts for, under
+their rights; they get the outcome in `NoteInbox.get(caller.id)`. On a no, or no answer in
+time, nothing runs. Details: [approvals](plugins.md#approvals).
+
 `tj:ask` asks one person (or agent) a yes-or-no question, or tells people something. Call it
 from `@server` methods, behind your own `@allow`:
 

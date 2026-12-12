@@ -262,6 +262,8 @@ Apps should not have to build their own delivery plumbing. Planned, in this orde
    (`docs/access-control.md`).
 5. **Ask and Tell (done, `docs/ask-tell.md`).** The `tj:ask` library: ask one person or
    agent a question with a time limit, or tell people something, on the pieces above.
+6. **Approvals (done, `docs/plugins.md`).** The `tj:approve` library: an agent's action waits
+   for a person's yes, then runs with the rights of the person the agent acts for.
 
 Deliberately not planned: a general-purpose message broker, or "exactly-once" promises.
 Those are separate products, and exactly-once cannot be honestly guaranteed over a network;

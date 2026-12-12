@@ -1,0 +1,61 @@
+// tj:approve: agent tools that wait for a person's yes (docs/plugins.md). The action waits,
+// not the agent: its turn ends, and the action runs once approved. It runs as the person the
+// agent acts for, under the access rules, with the arguments the approver was shown, so a yes
+// never lets an agent do what that person could not.
+
+import { Skill } from "tj:agent"
+import { ask, tell, Answer } from "tj:ask"
+
+/// One action waiting for a yes. No rules: only server code reaches it, and it is deleted
+/// once decided. Its timer remembers who the agent acts for, and goes when they are erased.
+@server object AgentAction {
+  tool: string = ""
+  object: string = ""
+  method: string = ""
+  args: any[] = []
+  approved: boolean = false
+
+  open(skill: Skill, args: any[], who: string, ttlMs: number): string {
+    // Nobody is asked to approve what would be refused anyway.
+    const why = __mayCall(skill.object, skill.method, args)
+    if (why !== null) { throw new Error(why) }
+    const shown: any = {}
+    skill.params.forEach((p, i) => { shown[p] = args[i] })
+    // The whole action or none of it: a cut-off summary could hide what matters.
+    const full = `${skill.name} on ${skill.object}: ${JSON.stringify(shown)}`
+    const summary = full.length <= 200 ? full : `${skill.name.slice(0, 100)}: read the details before you answer`
+    ask(who, summary, { tool: skill.name, description: skill.description, object: skill.object, method: skill.method, args: shown }, ttlMs, this, "decided")
+    this.tool = skill.name
+    this.object = skill.object
+    this.method = skill.method
+    this.args = args
+    // Set now, so that it runs as the caller of now; a yes brings it forward.
+    this.schedule("run", ttlMs + 86400000, "run")
+    return `Waiting for ${who} to approve. It has not happened yet: say so, and do not ask again.`
+  }
+
+  decided(a: Answer) {
+    this.approved = a.decision === "yes" && __runNow(this, "run")
+    if (!this.approved) { this.delete() }
+  }
+
+  private async run() {
+    if (!this.approved) { this.delete(); return }
+    this.approved = false
+    let outcome = `${this.tool}: done`
+    try {
+      await invoke(this.object, this.method, this.args)
+    } catch (e) {
+      outcome = `${this.tool} failed: ${e.message}`
+    }
+    if (caller.id !== "system") { tell([caller.id], outcome.slice(0, 200)) }
+    this.delete()
+  }
+}
+
+/// `skill`, but each use of it first asks `who` (a caller id, such as "user:ana") with tj:ask
+/// and runs on a yes within `ttlMs`. Use `caller.id` to have people confirm what their own
+/// agent does.
+export function withApproval(skill: Skill, who: string, ttlMs: number = 3600000): Skill {
+  return { ...skill, run: (args: any[]) => AgentAction.get(crypto.randomId()).open(skill, args, who, ttlMs) }
+}

@@ -20,6 +20,7 @@ When creating, editing, testing, or packaging a tinyjump app:
    - `@server` objects with `@allow(...)` must declare `@read(...)`. Use `@exclusive` on check-and-act `async` methods and `@invariant` for atomic rollback guards.
    - Mark personal data with `@pii("category", "purpose")` and `reveal(value, "purpose")` before outbound calls.
    - To ask a person or agent a question with a time limit, or notify people, use `tj:ask` (`ask`, `tell`, `post`) instead of building an inbox.
+   - To make an AI agent's tool wait for a person's yes, wrap it in `withApproval(skill, who)` from `tj:approve`.
    - Built-in UI components: `Column`, `Row`, `Scroll`, `List`, `Spacer`, `Theme`, `Text`, `Button`, `Input` (no `disabled` prop), `Toggle`, `Image`, `Time`, `Format`, `Tabs`, `Icon`, `Native`. Give interactive controls an `id` prop.
 3. **Closed verification loop (always run before finishing):**
    - `cargo tj check <app.tj> --access --privacy`

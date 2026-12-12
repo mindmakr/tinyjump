@@ -623,6 +623,18 @@ impl Runtime {
         Ok(Value::Bool(removed))
     }
 
+    /// Brings a pending keyed alarm forward to now; it still runs as whoever scheduled it.
+    /// Whether there was one.
+    pub(crate) fn hasten_alarm(&mut self, o: &Rc<ObjRef>, key: &str) -> bool {
+        let now = self.now;
+        let Some(alarm) = self.inst_mut(o).alarms.iter_mut().find(|a| a.key.as_deref() == Some(key)) else { return false };
+        alarm.at = now;
+        let id = alarm.id;
+        self.push_timer(now, TimerKind::Alarm { obj: o.clone(), alarm: id });
+        self.touch(o);
+        true
+    }
+
     /// A handle no alarm had before, not even before a restart: at least the time in
     /// microseconds, as handles are saved with their alarms.
     fn new_alarm_id(&mut self) -> u64 {

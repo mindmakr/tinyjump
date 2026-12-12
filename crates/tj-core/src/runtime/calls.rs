@@ -259,6 +259,19 @@ impl Runtime {
         Ok(promise)
     }
 
+    /// Why `who` may not `invoke` this: the access rules, then the arguments, which come from
+    /// a model and are checked like any from outside.
+    pub(crate) fn invoke_refusal(&self, object: &str, method: &str, args: &[Value], who: &Who) -> Option<(u16, String)> {
+        if let Some(why) = self.refusal(object, Some(method), who) {
+            return Some((403, why));
+        }
+        if !matches!(who, Who::Remote { .. }) {
+            return None;
+        }
+        let args = args.iter().map(Value::to_json).collect::<Result<Vec<_>, _>>();
+        args.map_or_else(Some, |args| self.bad_args(object, method, &args)).map(|why| (400, why))
+    }
+
     /// Runs queued `invoke`s, each checked against the rules for its caller, exactly as a
     /// request from them would be. Each joins its caller's chain, so it may enter objects the
     /// caller holds. Whether any ran.
@@ -272,18 +285,12 @@ impl Runtime {
                 self.reply_status(reply, 400, format!("{} lives on another server; call it there", i.object));
                 continue;
             }
-            if let Some(why) = self.refusal(&i.object, Some(&i.method), &i.who) {
-                self.count_refused(&i.object, &i.method);
-                self.reply_status(reply, 403, why);
-                continue;
-            }
-            // Arguments from a model are checked like any from outside.
-            if matches!(i.who, Who::Remote { .. }) {
-                let args = i.args.iter().map(|a| a.to_json()).collect::<Result<Vec<_>, _>>();
-                if let Some(why) = args.map_or_else(Some, |args| self.bad_args(&i.object, &i.method, &args)) {
-                    self.reply_status(reply, 400, why);
-                    continue;
+            if let Some((status, why)) = self.invoke_refusal(&i.object, &i.method, &i.args, &i.who) {
+                if status == 403 {
+                    self.count_refused(&i.object, &i.method);
                 }
+                self.reply_status(reply, status, why);
+                continue;
             }
             if !self.touched.is_empty() {
                 self.flush();

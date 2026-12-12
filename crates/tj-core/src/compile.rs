@@ -1005,8 +1005,11 @@ impl Compiler {
     fn load_var(&mut self, name: &str, span: Span) {
         if let Some(Var::Global { .. }) = self.resolve(name) {
             self.check_imported(name, span);
-            if name == "__callback" && !self.file_names.get(self.file as usize).is_some_and(|f| f == "tj:ask") {
+            let file = self.file_names.get(self.file as usize).map_or("", |f| f.as_str());
+            if name == "__callback" && file != "tj:ask" {
                 self.error(Diagnostic::new("`__callback()` is for tj:ask", span).hint("import { ask } from \"tj:ask\" and pass it the object and method its answer goes to"));
+            } else if matches!(name, "__mayCall" | "__runNow") && file != "tj:approve" {
+                self.error(Diagnostic::new(format!("`{name}()` is for tj:approve"), span).hint("import { withApproval } from \"tj:approve\" and wrap the agent's tool in it"));
             }
             if matches!(name, "plugin" | "invoke") && self.source == Source::User && !self.file_names.get(self.file as usize).is_some_and(|f| f.starts_with("tj:")) {
                 self.error(Diagnostic::new(format!("`{name}()` is for plugin modules"), span).hint("import the plugin's functions instead, e.g. import { complete } from \"tj:ai\""));

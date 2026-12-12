@@ -991,11 +991,17 @@ impl Checker {
                 }
                 // A message is kept in other people's inboxes, where export and erasure could
                 // not find whose data it holds, so personal data stays out, revealed or not.
-                // Who it is for (first) and where the answer goes (fifth) are not its content.
-                _ if self.plugin_fns.get(name).is_some_and(|m| m == "tj:ask") => {
+                // Who it is for and where the answer goes (fifth) are not its content. A tool that
+                // needs approval is shown to the approver whole, so `withApproval` is the same.
+                _ if self.plugin_fns.get(name).is_some_and(|m| m == "tj:ask" || m == "tj:approve") => {
+                    let who = match name.as_str() {
+                        "post" => None,
+                        "withApproval" => Some(1),
+                        _ => Some(0),
+                    };
                     for (i, a) in args.iter().enumerate() {
                         let v = self.expr(a, fr);
-                        if i == 0 && name != "post" {
+                        if Some(i) == who {
                             self.sink(&v, a.span, &format!("`{name}`"));
                         } else if i != 4 {
                             self.message(&v, a.span, name);

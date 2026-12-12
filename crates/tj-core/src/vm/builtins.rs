@@ -40,6 +40,9 @@ pub const GLOBALS: &[Global] = &[
     ("invoke", || native("invoke", invoke)),
     // Only tj:ask may call this one.
     ("__callback", || native("callback", callback)),
+    // And only tj:approve these.
+    ("__mayCall", || native("mayCall", may_call)),
+    ("__runNow", || native("runNow", run_now)),
     ("__sort", || native("sort", sort)),
 ];
 
@@ -310,14 +313,32 @@ fn plugin(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
 /// `invoke(object, method, args)`: calls an app method as the current caller, under the
 /// same access rules as a request from them (docs/plugins.md, `tj:agent`).
 fn invoke(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
-    let object = text(a, 0, "invoke")?.to_string();
-    let method = text(a, 1, "invoke")?.to_string();
+    let (object, method, args) = invocation(a)?;
+    Ok(Value::Promise(rt.invoke_as_caller(object, method, args)?))
+}
+
+fn invocation(a: &[Value]) -> Result<(String, String, Vec<Value>), Exc> {
     let args = match arg(a, 2) {
         Value::Arr(items) => items.borrow().clone(),
         Value::Null => Vec::new(),
         _ => return Err(Exc::msg("invoke(object, method, args) takes the arguments as an array")),
     };
-    Ok(Value::Promise(rt.invoke_as_caller(object, method, args)?))
+    Ok((text(a, 0, "invoke")?.to_string(), text(a, 1, "invoke")?.to_string(), args))
+}
+
+/// `__mayCall(object, method, args)`: why `invoke` would refuse this call, or null.
+fn may_call(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
+    let (object, method, args) = invocation(a)?;
+    let who = rt.running_caller.clone();
+    Ok(rt.invoke_refusal(&object, &method, &args, &who).map_or(Value::Null, |(_, why)| Value::str(&why)))
+}
+
+/// `__runNow(record, key)`: runs the record's pending alarm with this key now, as whoever
+/// scheduled it. False when there is none, as after that person was erased.
+fn run_now(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
+    let Value::Obj(o) = arg(a, 0) else { return Err(Exc::msg("__runNow takes the record first")) };
+    let key = text(a, 1, "alarm key")?;
+    Ok(Value::Bool(rt.hasten_alarm(o, &key)))
 }
 
 /// `__callback(record, target, method, value?)`: where `tj:ask` sends an answer, and its timer

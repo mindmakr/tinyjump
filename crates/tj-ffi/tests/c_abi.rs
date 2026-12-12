@@ -130,7 +130,7 @@ fn counter_aot_bundle() -> String {
     let builtins = [
         "console", "Math", "JSON", "Object", "Date", "Time", "reveal", "crypto", "Array",
         "String", "Number", "parseInt", "parseFloat", "encodeURIComponent", "Error", "check",
-        "t", "__fetch", "plugin", "invoke", "__callback", "__sort",
+        "t", "__fetch", "plugin", "invoke", "__callback", "__mayCall", "__runNow", "__sort",
     ];
     let mut b = Vec::new();
     let push_str = |b: &mut Vec<u8>, s: &str| {
@@ -139,7 +139,7 @@ fn counter_aot_bundle() -> String {
     };
     b.extend_from_slice(b"TJB\x03");
     b.extend_from_slice(&(builtins.len() as u16).to_le_bytes());
-    // globals: 22 builtins + Counter (slot 22)
+    // globals: 24 builtins + Counter (slot 24)
     b.extend_from_slice(&((builtins.len() + 1) as u32).to_le_bytes());
     for name in builtins {
         push_str(&mut b, name);
@@ -192,10 +192,10 @@ fn counter_aot_bundle() -> String {
     inc_ops.push(18); inc_ops.extend_from_slice(&2u32.to_le_bytes());
     inc_ops.push(52);
     write_proto(&mut b, "inc", 1, 1, &inc_ops, 10);
-    // <main>: Const(1,3), StoreGlobal(17,22), Pop(5), Null(2), Return(52)
+    // <main>: Const(1,3), StoreGlobal(17,24), Pop(5), Null(2), Return(52)
     let mut main_ops = Vec::new();
     main_ops.push(1); main_ops.extend_from_slice(&3u32.to_le_bytes());
-    main_ops.push(17); main_ops.extend_from_slice(&22u32.to_le_bytes());
+    main_ops.push(17); main_ops.extend_from_slice(&24u32.to_le_bytes());
     main_ops.push(5);
     main_ops.push(2);
     main_ops.push(52);

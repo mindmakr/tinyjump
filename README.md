@@ -52,6 +52,8 @@ Examples (`cargo tj dev examples/<name>/app.tj`):
   subscribers.
 - **quotes:** staff ask a supplier, a person or an AI agent, for a price with a time limit,
   and the answer moves the order on (`tj:ask`).
+- **refunds:** an AI assistant may refund an order only once a manager says yes
+  (`tj:approve`).
 - **chat:** realtime messages across devices.
 - **todo:** local objects, a live clock and native widgets.
 
