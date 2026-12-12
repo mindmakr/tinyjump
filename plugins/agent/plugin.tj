@@ -6,8 +6,9 @@ import { complete, Message, ToolResult } from "tj:ai"
 
 /// A method the agent may use. `params` names the method's parameters in order; the model
 /// fills them from `input`, a JSON Schema of the arguments it may choose, and `fixed`
-/// supplies the rest (e.g. `{ name: "Ana" }`), so the model cannot choose them.
-export type Skill = { name: string, object: string, method: string, description: string, params: string[], input: any, fixed: any }
+/// supplies the rest (e.g. `{ name: "Ana" }`), so the model cannot choose them. `run` is set
+/// by `withApproval` of tj:approve, to ask a person first.
+export type Skill = { name: string, object: string, method: string, description: string, params: string[], input: any, fixed: any, run?: any }
 
 /// The agent's answer for people, and the whole conversation to keep for next time.
 export type Turn = { text: string, messages: Message[], steps: number }
@@ -34,7 +35,9 @@ export async function act(system: string, messages: Message[], skills: Skill[], 
         continue
       }
       try {
-        const out = await invoke(skill.object, skill.method, skill.params.map(p => skill.fixed[p] ?? call.input[p]))
+        const out = skill.run === null
+          ? await invoke(skill.object, skill.method, skill.params.map(p => skill.fixed[p] ?? call.input[p]))
+          : skill.run(call.input)
         results.push({ id: call.id, output: out === null ? "done" : JSON.stringify(out) })
       } catch (e) {
         results.push({ id: call.id, output: e.message, error: true })

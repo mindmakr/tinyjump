@@ -1,0 +1,88 @@
+// Refunds: staff ask an assistant in plain words, and it may refund an order only once a
+// manager says yes (tj:agent, tj:approve, docs/plugins.md). The refund then runs as the
+// person who asked, under the same rules as without an assistant.
+//
+//   cargo tj dev examples/refunds/app.tj --as ana:staff --plugin ai=fake:examples/refunds/fake-ai.json
+//
+// Here the manager is `dev:ana` too, to play both sides on one screen. The fake model always
+// refunds order 1; use a real one as docs/plugins.md shows.
+
+import { act } from "tj:agent"
+import { withApproval } from "tj:approve"
+import { AskInbox, NoteInbox } from "tj:ask"
+import { Notice } from "tj:ui"
+
+const manager = "dev:ana"
+
+@server @read("staff") object Order {
+  total: number = 90
+  refunded: number = 0
+  by: string = ""
+
+  @allow("staff") refund(amount: number) {
+    check(amount > 0 && this.refunded + amount <= this.total, "amount", "More than was paid")
+    this.refunded += amount
+    this.by = caller.id
+  }
+}
+
+@server @read("owner") object Assistant {
+  said: string = ""
+
+  @allow("owner") @exclusive async ask(question: string) {
+    const refund = {
+      name: "refund",
+      object: "Order/1",
+      method: "refund",
+      description: "Refund part or all of order 1. A manager approves it first.",
+      params: ["amount"],
+      input: { type: "object", properties: { amount: { type: "number" } }, required: ["amount"] },
+      fixed: {},
+    }
+    const turn = await act("You help shop staff with refunds. Be brief.", [{ role: "user", text: question }], [withApproval(refund, manager)], 4)
+    this.said = turn.text
+  }
+}
+
+object Screen {
+  question: string = ""
+  error: string = ""
+  setQuestion(t: string) { this.question = t }
+
+  async ask() { await this.attempt(() => Assistant.get(caller.id).ask(this.question)) }
+  async answer(id: string, decision: string) { await this.attempt(() => AskInbox.get(caller.id).respond(id, decision, "", null)) }
+
+  private async attempt(action: () => any) {
+    try {
+      await action()
+      this.error = ""
+    } catch (e) { this.error = e.message }
+  }
+}
+
+function App() {
+  const screen = Screen.get("me")
+  if (caller.id === "") { return <Column padding={24}><Text>Sign in to ask or approve.</Text></Column> }
+  const order = Order.get("1")
+  return <Scroll padding={24} gap={16}>
+    <Text size={24} weight="bold">Refunds</Text>
+    <Text id="order">{`Order 1: ${order.refunded} of ${order.total} refunded${order.by === "" ? "" : ` by ${order.by}`}`}</Text>
+    {screen.error !== "" && <Notice id="error" text={screen.error} />}
+    <Row gap={8}>
+      <Input id="question" grow={1} value={screen.question} placeholder="Refund 40 on order 1" onChange={(t) => screen.setQuestion(t)} onSubmit={() => screen.ask()} />
+      <Button id="ask" disabled={screen.question.trim() === ""} onPress={() => screen.ask()}>Ask</Button>
+    </Row>
+    <Text id="said">{Assistant.get(caller.id).said}</Text>
+    <Text size={18} weight="bold">Waiting for your approval</Text>
+    {AskInbox.get(caller.id).list.length === 0 && <Text>Nothing right now.</Text>}
+    {AskInbox.get(caller.id).list.map(a => <Column key={a.id} gap={8}>
+      <Text>{`${a.from} asks: ${a.data.method} on ${a.data.object}`}</Text>
+      {Object.keys(a.data.args).map(k => <Text key={k} weight="bold">{`${k}: ${JSON.stringify(a.data.args[k])}`}</Text>)}
+      <Row gap={8}>
+        <Button id={`yes-${a.id}`} onPress={() => screen.answer(a.id, "yes")}>Approve</Button>
+        <Button id={`no-${a.id}`} onPress={() => screen.answer(a.id, "no")}>Refuse</Button>
+      </Row>
+    </Column>)}
+    {NoteInbox.get(caller.id).list.map(n => <Text key={n.id}>{n.summary}</Text>)}
+  </Scroll>
+}

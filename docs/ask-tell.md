@@ -133,7 +133,8 @@ answer, a tell and a post:
 - **Asking a group:** needs a rule (first yes, majority, everyone) that a real app should set.
 - **Live-only tells** (typing, cursors): `.tj` code cannot receive `emit` events yet.
 - **Push notifications** when the app is closed, and an **MCP endpoint** for apps.
-- **Approval in `tj:agent`:** the next step, built on `ask`.
+- **Approval of agent actions:** built on `ask` since, as `tj:approve`
+  ([plugins](plugins.md#approvals)).
 - **From the PRD, dropped:** NATS (the vision rules out a message broker), `@tinyjump/core`
   and its stub (reins does this), a signature on every message (the server already verifies
   callers), and separate consent and availability types (the question says which it is).

@@ -1,0 +1,16 @@
+{
+  "complete": [
+    {
+      "text": "",
+      "calls": [{ "id": "t1", "name": "refund", "input": { "amount": 40 } }],
+      "stop": "tool_use",
+      "raw": [{ "type": "tool_use", "id": "t1", "name": "refund", "input": { "amount": 40 } }]
+    },
+    {
+      "text": "I asked a manager to approve a refund of 40. It has not happened yet.",
+      "calls": [],
+      "stop": "end_turn",
+      "raw": [{ "type": "text", "text": "I asked a manager to approve a refund of 40. It has not happened yet." }]
+    }
+  ]
+}
