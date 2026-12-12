@@ -921,7 +921,7 @@ impl Runtime {
                 // A request's answer waits in `outputs`, where a failed save makes it an error.
                 // Code here that called `invoke` goes on at once, so the save comes first, as it
                 // does when nobody waits and only the report of the run can say it failed.
-                if reply.is_none_or(|id| (INVOKE_REPLY_BASE..CALL_REPLY_BASE).contains(&id)) {
+                if reply.map_or(true, |id| (INVOKE_REPLY_BASE..CALL_REPLY_BASE).contains(&id)) {
                     let saved = self.flush_from(mark.out);
                     self.ran(&mut f, saved);
                     match reply {
