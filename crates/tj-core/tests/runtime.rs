@@ -4887,3 +4887,244 @@ const lawfulBasis = { ops: "legitimate-interest" }
     assert_eq!(facts.transfers.len(), 1);
 }
 
+
+const ASKING: &str = r#"import { ask, askState, tell, post, Answer } from "tj:ask"
+@server @read("anyone") object Order {
+  status: string = "new"
+  price: number = 0
+  asked: string = ""
+  by: string = ""
+  link: any = { url: "https://example.com/1" }
+
+  @allow("staff") request(to: string, ttl: number, data: any) {
+    this.status = "asking"
+    this.asked = ask(to, "50 chairs by Friday?", data, ttl, this, "answered")
+  }
+  answered(a: Answer) {
+    this.status = a.decision
+    this.by = a.from
+    if (a.data !== null) { this.price = a.data.price }
+  }
+  @allow("signedIn") plain(to: string, summary: string): string { return ask(to, summary, null, 60000) }
+  @allow("staff") wrong(method: string) { this.status = "asking"; ask("user:bo", "Hm?", null, 60000, this, method) }
+  @allow("staff") noObject() { ask("user:bo", "Hm?", null, 60000, "Order/o1", "answered") }
+  @allow("staff") notify(people: string[], summary: string, data: any) { tell(people, summary, data) }
+  @allow("staff") notifyOwn() { tell(["user:bo"], "Here", this.link); this.link.url = "changed" }
+  @allow("staff") announce(summary: string) { post("news", summary) }
+  @allow("anyone") find(id: string): any { return askState(id) }
+  private hidden(a: Answer) { this.status = "leaked" }
+}
+"#;
+
+fn asking(store: &Shared, now: f64) -> Runtime {
+    // The size cap servers run with.
+    let mut rt = Runtime::boot(compile(ASKING).unwrap(), Box::new(store.clone()), Options { server: true, render: false, max_object_bytes: 262_144, ..Options::new(now, 7) }).unwrap().0;
+    rt.handle(now, Input::Entropy { bytes: "ab".repeat(32) });
+    rt
+}
+
+#[test]
+fn an_ask_is_answered_once_by_the_person_asked_and_survives_restarts() {
+    let (sam, bo, eve) = (who("key:sam", &["staff"]), who("user:bo", &[]), who("user:eve", &[]));
+    let store = Shared::default();
+    let mut rt = asking(&store, 0.0);
+    call_as(&mut rt, 1.0, "Order/o1", "request", json!(["user:bo", 60000, { "qty": 50 }]), sam.clone()).unwrap();
+    let id = state(&mut rt, 2.0, "Order/o1")["asked"].as_str().unwrap().to_string();
+    assert_eq!(call_as(&mut rt, 2.0, "Order/o1", "find", json!([id]), who("", &[])).unwrap(), json!("pending"));
+    assert_eq!(state(&mut rt, 2.0, "AskInbox/user:bo")["list"], json!([{ "id": id, "from": "key:sam", "summary": "50 chairs by Friday?", "data": { "qty": 50 }, "at": 1, "until": 60001 }]));
+
+    // The answer reaches an object it was saved by name for, in a runtime that never saw the ask.
+    let mut rt = asking(&store, 3.0);
+    let answer = json!([id, "yes", " from noon ", { "price": 900 }]);
+    assert_eq!(call_as(&mut rt, 4.0, "AskInbox/user:bo", "respond", answer.clone(), eve.clone()).unwrap_err().0, Some(403));
+    assert!(call_as(&mut rt, 4.0, "AskInbox/user:eve", "respond", answer.clone(), eve.clone()).unwrap_err().1.contains("no longer waiting"));
+    assert!(call_as(&mut rt, 4.0, "AskInbox/user:bo", "respond", json!([id, "maybe", "", null]), bo.clone()).unwrap_err().1.contains("yes, no or abstain"));
+    call_as(&mut rt, 5.0, "AskInbox/user:bo", "respond", answer.clone(), bo.clone()).unwrap();
+    let order = state(&mut rt, 6.0, "Order/o1");
+    assert_eq!((&order["status"], &order["price"], &order["by"]), (&json!("yes"), &json!(900), &json!("user:bo")));
+    let answers = state(&mut rt, 6.0, "AnswerInbox/key:sam");
+    assert_eq!(answers["list"], json!([{ "ask": id, "from": "user:bo", "summary": "50 chairs by Friday?", "decision": "yes", "message": "from noon", "data": { "price": 900 }, "at": 5 }]));
+    assert_eq!(answers["waiting"], json!([]));
+    assert_eq!(state(&mut rt, 6.0, "AskInbox/user:bo")["list"], json!([]));
+    assert_eq!(call_as(&mut rt, 6.0, "Order/o1", "find", json!([id]), who("", &[])).unwrap(), json!("yes"));
+
+    // Once only, and the timer is gone.
+    assert!(call_as(&mut rt, 7.0, "AskInbox/user:bo", "respond", json!([id, "no", "", null]), bo.clone()).unwrap_err().1.contains("no longer waiting"));
+    rt.handle(70_000.0, Input::Tick);
+    assert_eq!(state(&mut rt, 70_001.0, "Order/o1")["status"], json!("yes"));
+
+    for decision in ["no", "abstain"] {
+        let id = call_as(&mut rt, 71_000.0, "Order/o2", "plain", json!(["user:bo", "Van free?"]), eve.clone()).unwrap();
+        call_as(&mut rt, 71_001.0, "AskInbox/user:bo", "respond", json!([id, decision, null, null]), bo.clone()).unwrap();
+        assert_eq!(call_as(&mut rt, 71_002.0, "Order/o2", "find", json!([id]), who("", &[])).unwrap(), json!(decision));
+    }
+    assert_eq!(state(&mut rt, 71_003.0, "AnswerInbox/user:eve")["list"].as_array().unwrap().len(), 2);
+    assert_eq!(call_as(&mut rt, 71_004.0, "Order/o1", "find", json!(["nothing"]), who("", &[])).unwrap(), Json::Null);
+}
+
+#[test]
+fn an_ask_left_alone_expires_and_refuses_a_late_answer() {
+    let (sam, bo) = (who("key:sam", &["staff"]), who("user:bo", &[]));
+    let store = Shared::default();
+    let mut rt = asking(&store, 0.0);
+    call_as(&mut rt, 1.0, "Order/o1", "request", json!(["user:bo", 60000, null]), sam.clone()).unwrap();
+    let id = state(&mut rt, 2.0, "Order/o1")["asked"].clone();
+
+    // Late by the clock, before the timer has run: the server was down.
+    let mut late = asking(&Shared(Rc::new(RefCell::new(store.0.borrow().clone()))), 60_001.0);
+    assert!(call_as(&mut late, 60_001.0, "AskInbox/user:bo", "respond", json!([id, "yes", "", null]), bo.clone()).unwrap_err().1.contains("no longer waiting"));
+
+    let mut rt = asking(&store, 3.0);
+    rt.handle(60_002.0, Input::Tick);
+    rt.handle(60_003.0, Input::Tick);
+    assert_eq!(state(&mut rt, 60_004.0, "Order/o1")["status"], json!("expired"));
+    let answers = state(&mut rt, 60_004.0, "AnswerInbox/key:sam")["list"].clone();
+    assert_eq!((&answers[0]["decision"], &answers[0]["from"], &answers[0]["summary"]), (&json!("expired"), &json!("user:bo"), &json!("50 chairs by Friday?")));
+    assert_eq!(state(&mut rt, 60_004.0, "AskInbox/user:bo")["list"], json!([]));
+    assert_eq!(call_as(&mut rt, 60_005.0, "Order/o1", "find", json!([id]), who("", &[])).unwrap(), json!("expired"));
+}
+
+#[test]
+fn tells_reach_everyone_listed_and_posts_wait_for_late_joiners() {
+    let (sam, bo) = (who("key:sam", &["staff"]), who("user:bo", &[]));
+    let mut rt = asking(&Shared::default(), 0.0);
+    call_as(&mut rt, 1.0, "Order/o1", "notify", json!([["user:bo", "user:ana"], "Ready", { "link": "https://example.com" }]), sam.clone()).unwrap();
+    for person in ["user:bo", "user:ana"] {
+        let list = state(&mut rt, 2.0, &format!("NoteInbox/{person}"))["list"].clone();
+        assert_eq!((&list[0]["from"], &list[0]["summary"], &list[0]["data"]), (&json!("key:sam"), &json!("Ready"), &json!({ "link": "https://example.com" })));
+    }
+    // What was sent is a copy: the sender's own record can change afterwards.
+    call_as(&mut rt, 2.0, "Order/o1", "notifyOwn", json!([]), sam.clone()).unwrap();
+    assert_eq!(state(&mut rt, 3.0, "NoteInbox/user:bo")["list"][1]["data"]["url"], json!("https://example.com/1"));
+    call_as(&mut rt, 3.0, "Order/o1", "announce", json!(["Closed on Friday"]), sam.clone()).unwrap();
+    let get = |rt: &mut Runtime, object: &str, caller| reply(&rt.handle(4.0, Input::Get { object: object.into(), reply: Some(1), caller }));
+    assert_eq!(get(&mut rt, "NoteChannel/news", who("user:new", &[])).unwrap()["list"][0]["summary"], json!("Closed on Friday"));
+
+    // Nobody else reads an inbox, and nothing but `respond` is open to the outside.
+    assert!(get(&mut rt, "NoteChannel/news", who("", &[])).is_err());
+    for inbox in ["AskInbox", "AnswerInbox", "NoteInbox"] {
+        assert!(get(&mut rt, &format!("{inbox}/user:bo"), sam.clone()).is_err(), "{inbox}");
+        assert!(get(&mut rt, &format!("{inbox}/user:bo"), bo.clone()).is_ok(), "{inbox}");
+    }
+    let item = json!([{ "id": "x", "from": "key:sam", "summary": "Pay me", "data": null, "at": 1 }]);
+    for (object, method, args) in [
+        ("NoteInbox/user:bo", "add", item.clone()),
+        ("NoteChannel/news", "add", item.clone()),
+        ("AnswerInbox/user:bo", "expect", json!(["x"])),
+        ("AskInbox/user:bo", "take", json!(["x"])),
+        ("AskRecord/x", "open", json!(["user:bo", "Pay me", null, 1000, null, ""])),
+        ("AskRecord/x", "finish", json!(["user:bo", "user:bo", "yes", "", null])),
+    ] {
+        assert_eq!(call_as(&mut rt, 5.0, object, method, args, bo.clone()).unwrap_err().0, Some(403), "{object}.{method}");
+    }
+    assert!(get(&mut rt, "AskRecord/x", bo.clone()).is_err());
+}
+
+#[test]
+fn asks_refuse_what_cannot_work_and_change_nothing() {
+    let sam = who("key:sam", &["staff"]);
+    let mut rt = asking(&Shared::default(), 0.0);
+    // A callback that could never run fails the ask, not the answer.
+    for (args, why) in [(json!(["nothing"]), "Order has no method 'nothing'"), (json!(["hidden"]), "'hidden' is private to Order")] {
+        assert!(call_as(&mut rt, 1.0, "Order/o1", "wrong", args, sam.clone()).unwrap_err().1.contains(why));
+    }
+    // Only a live object: a name that came from data opens nothing.
+    assert!(call_as(&mut rt, 1.0, "Order/o1", "noObject", json!([]), sam.clone()).unwrap_err().1.contains("goes to an @server object"));
+    assert!(call_as(&mut rt, 1.0, "Order/o1", "request", json!(["user:bo", 10, null]), sam.clone()).unwrap_err().1.contains("1 second to 30 days"));
+    assert!(call_as(&mut rt, 1.0, "Order/o1", "plain", json!(["user:bo", " "]), sam.clone()).unwrap_err().1.contains("Give a summary"));
+    assert!(call_as(&mut rt, 1.0, "Order/o1", "plain", json!(["user:bo", "x".repeat(201)]), sam.clone()).unwrap_err().1.contains("at most 200"));
+    // 4 KB counts bytes, not characters.
+    for data in [json!("x".repeat(4095)), json!("\u{1F600}".repeat(1024))] {
+        assert!(call_as(&mut rt, 1.0, "Order/o1", "notify", json!([["user:bo"], "Big", data]), sam.clone()).unwrap_err().1.contains("send a link"));
+    }
+    call_as(&mut rt, 1.0, "Order/o1", "notify", json!([["user:cy"], "Fits", "x".repeat(4094)]), sam.clone()).unwrap();
+    assert_eq!(state(&mut rt, 2.0, "Order/o1")["status"], json!("new"));
+    assert_eq!(state(&mut rt, 2.0, "AskInbox/user:bo")["list"], json!([]));
+    assert_eq!(state(&mut rt, 2.0, "NoteInbox/user:bo")["list"], json!([]));
+
+    let msg = |src: &str| errors(&format!("import {{ ask, tell, post }} from \"tj:ask\"\nconst lawfulBasis = {{ account: \"contract\" }}\n@server @read(\"owner\") object A {{\n  @pii(\"contact\", \"account\") email: string = \"\"\n  @allow(\"owner\") f() {{ {src} }}\n}}\n"));
+    for use_of in ["ask(\"user:bo\", this.email, null, 60000)", "ask(\"user:bo\", \"Hi\", { e: this.email }, 60000)", "tell([\"user:bo\"], this.email)", "tell([\"user:bo\"], \"Hi\", this.email)", "post(\"news\", this.email)", "post(\"news\", \"Hi\", [this.email])"] {
+        let revealed = use_of.replace("this.email", "reveal(this.email, \"account\")");
+        for src in [use_of, &revealed] {
+            let e = msg(src);
+            // The error is at the app's own call, not inside the library.
+            assert!(e.contains("demo/app.tj:5:") && e.contains("personal data cannot go in") && e.matches("error:").count() == 1, "{src}: {e}");
+        }
+    }
+    // Choosing who to ask, and the object that gets the answer, is not sending its data.
+    assert_eq!(msg("ask(\"user:bo\", \"Hi\", { id: this.id }, 60000, this, \"got\")\n }\n got(a: any) {"), "");
+    assert!(msg("tell([this.email], \"Hi\")").contains("write reveal"));
+    assert_eq!(msg("tell([reveal(this.email, \"account\")], \"Hi\")"), "");
+    assert!(errors("@server object A { f() { __callback(this, \"A/x\", \"f\") } }").contains("is for tj:ask"));
+}
+
+/// Lists filled to every limit, with the characters that take most room, fit the size an
+/// object may have.
+#[test]
+fn full_inboxes_stay_under_the_object_size_limit() {
+    let store = Shared::default();
+    let mut rt = asking(&store, 0.0);
+    let wide = "\u{1F600}".repeat(200);
+    let escaped = "a".to_string() + &"\u{1}".repeat(198) + "a";
+    let data = json!("\u{1F600}".repeat(1023));
+    let person = |n: usize| format!("user:{}{n:03}", "\"".repeat(120));
+    let bo = person(0);
+    for n in 0..40 {
+        let summary = if n % 2 == 0 { &wide } else { &escaped };
+        call_as(&mut rt, 1.0, "Order/o1", "notify", json!([[bo], summary, data]), who(&person(n), &["staff"])).unwrap();
+    }
+    for n in 0..30 {
+        call_as(&mut rt, 1.0, "Order/o1", "request", json!([bo, 2_592_000_000u64, data]), who(&person(n + 1), &["staff"])).unwrap();
+    }
+    let full = call_as(&mut rt, 1.0, "Order/o1", "plain", json!([bo, "One more?"]), who("user:eve", &[])).unwrap_err();
+    assert!(full.1.contains("already has 30 asks waiting"), "{full:?}");
+    // One person with 500 asks out, and the largest answers back.
+    let ana = who(&person(999), &["staff"]);
+    let ids: Vec<Json> = (0..500).map(|n| call_as(&mut rt, 2.0, "Order/o2", "plain", json!([format!("user:s{n}"), escaped]), ana.clone()).unwrap()).collect();
+    for (n, id) in ids.iter().take(40).enumerate() {
+        call_as(&mut rt, 2.0, &format!("AskInbox/user:s{n}"), "respond", json!([id, "abstain", escaped, data]), who(&format!("user:s{n}"), &[])).unwrap();
+    }
+    for n in 0..40 {
+        call_as(&mut rt, 2.0, "Order/o2", "plain", json!([format!("user:t{n}"), "More?"]), ana.clone()).unwrap();
+    }
+    assert!(call_as(&mut rt, 2.0, "Order/o2", "plain", json!(["user:u", "More?"]), ana.clone()).unwrap_err().1.contains("500 asks waiting"));
+    let counts = |rt: &mut Runtime, key: &str| state(rt, 3.0, key)["list"].as_array().unwrap().len();
+    assert_eq!((counts(&mut rt, &format!("NoteInbox/{bo}")), counts(&mut rt, &format!("AskInbox/{bo}")), counts(&mut rt, &format!("AnswerInbox/{}", person(999)))), (30, 30, 30));
+    for (key, value) in &store.0.borrow().data {
+        if key.contains("Inbox/") {
+            assert!(value.len() < 250_000, "{key}: {} bytes", value.len());
+        }
+    }
+}
+
+#[test]
+fn erasing_a_person_empties_their_inboxes_and_keeps_them_empty() {
+    let (sam, ana, bo) = (who("key:sam", &["staff"]), who("user:ana", &[]), who("user:bo", &[]));
+    let store = Shared::default();
+    let mut rt = asking(&store, 0.0);
+    // Ana asks Bo; staff ask Ana and tell her something.
+    let asked = call_as(&mut rt, 1.0, "Order/o2", "plain", json!(["user:bo", "Lunch?"]), ana.clone()).unwrap();
+    call_as(&mut rt, 1.0, "Order/o1", "request", json!(["user:ana", 60000, null]), sam.clone()).unwrap();
+    call_as(&mut rt, 1.0, "Order/o1", "notify", json!([["user:ana"], "Ready", null]), sam.clone()).unwrap();
+    rt.erase_subject("user:ana", None).unwrap();
+    for inbox in ["AskInbox", "AnswerInbox", "NoteInbox"] {
+        assert_eq!(state(&mut rt, 2.0, &format!("{inbox}/user:ana"))["list"], json!([]), "{inbox}");
+    }
+    // Bo's answer to her does not bring her inbox back.
+    call_as(&mut rt, 3.0, "AskInbox/user:bo", "respond", json!([asked, "yes", "", null]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 4.0, "AnswerInbox/user:ana")["list"], json!([]));
+    // Whoever asked her is still told that no answer came.
+    rt.handle(60_002.0, Input::Tick);
+    rt.handle(60_003.0, Input::Tick);
+    assert_eq!(state(&mut rt, 60_004.0, "Order/o1")["status"], json!("expired"));
+    assert_eq!(state(&mut rt, 60_004.0, "AnswerInbox/key:sam")["list"][0]["decision"], json!("expired"));
+    // The records of finished asks go after 90 days.
+    let left = |store: &Shared| store.0.borrow().data.iter().filter(|(k, v)| k.starts_with("AskRecord/") && v.contains("\"status\":\"")).count();
+    assert!(left(&store) > 0);
+    let mut later = asking(&store, 91.0 * 86_400_000.0);
+    for n in 0..20 {
+        later.handle(91.0 * 86_400_000.0 + f64::from(n) * 5000.0, Input::Tick);
+    }
+    let gone = call_as(&mut later, 91.0 * 86_400_000.0 + 200_000.0, "Order/o1", "find", json!([asked]), who("", &[])).unwrap();
+    assert_eq!(gone, Json::Null);
+}

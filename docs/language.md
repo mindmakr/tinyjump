@@ -272,6 +272,26 @@ import { act, Skill } from "tj:agent"
 const turn = await act(system, messages, skills, 6) // { text, messages, steps }
 ```
 
+`tj:ask` asks one person (or agent) a yes-or-no question, or tells people something. Call it
+from `@server` methods, behind your own `@allow`:
+
+```tsx
+import { ask, tell, post, askState, Answer, AskInbox } from "tj:ask"
+// Waits up to an hour; then, or when answered, this.answered(answer) runs.
+ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered")
+answered(a: Answer) { if (a.decision === "yes") { ... } }  // "yes", "no", "abstain", "expired"
+tell(["user:ana", "key:agent"], "Order ready", { link: "https://..." })   // no answer
+post("news", "Closed on Friday")                           // anyone signed in reads it
+// On the recipient's screen, once caller.id is not "": list, then answer.
+AskInbox.get(caller.id).list                               // { id, from, summary, data, at, until }
+AskInbox.get(caller.id).respond(item.id, "yes", "from noon", { price: 900 })
+```
+
+`AnswerInbox`, `NoteInbox` (by person) and `NoteChannel` (by name) hold the latest 30 in
+`list`. A summary has at most 200 characters and `data` 4 KB of JSON: send a link to anything
+larger. Personal data (`@pii`) is refused: send an id and let the recipient read the object.
+`data` in an answer comes from outside, so check it before use. Details: [ask and tell](ask-tell.md).
+
 Inside a plugin module, `plugin(name, method, args)` calls the plugin, and
 `invoke(object, method, args)` calls an app method as the current caller, under the same
 rules as a request from them. App code imports the plugin's functions instead. The server

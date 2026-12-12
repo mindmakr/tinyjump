@@ -668,6 +668,14 @@ impl Runtime {
         let (Some(Value::Obj(target)), Some(Value::Str(method))) = (args.first(), args.get(1)) else {
             return Err(Exc::msg("deliver(target, \"method\", ...args) needs a target object and a method name"));
         };
+        self.check_deliverable(o, target, method)?;
+        self.stage_message(o.key(), target, method, &args[2..], who)
+    }
+
+    /// Whether a durable message from `o` (or from `tj:ask`, whose own object it never is) may
+    /// run `method` on `target`.
+    #[cfg(feature = "server")]
+    fn check_deliverable(&self, o: &ObjRef, target: &ObjRef, method: &str) -> Result<(), Exc> {
         if self.is_remote(target) {
             return Err(Exc::msg(format!("cannot deliver() to remote replica {}; use await target.{method}(...) instead", target.key())));
         }
@@ -675,20 +683,45 @@ impl Runtime {
             return Err(Exc::msg(format!("deliver() target {} must be an @server object", target.key())));
         }
         let (_, private) = self.method(target.class, method)?;
-        if private && target.as_ref() != o.as_ref() {
+        if private && target != o {
             return Err(Exc::msg(format!("'{method}' is private to {}", target.class_name)));
         }
+        Ok(())
+    }
+
+    /// `tj:ask` only: the object an answer goes to is kept as its key, `"Order/o1"`, until the
+    /// answer comes, as a handle does not outlive a restart. Without a `value`, checks that
+    /// `method` can be delivered to the handle `target` and returns its key; with one, sends
+    /// the value to the object that key names, as a durable message. Only a handle starts one,
+    /// so a name that came from data never becomes a target.
+    #[cfg(feature = "server")]
+    pub(crate) fn callback(&mut self, from: &Rc<ObjRef>, target: &Value, method: &str, value: Option<&Value>) -> Result<Value, Exc> {
+        let to = match (target, value) {
+            (Value::Obj(o), None) => o.clone(),
+            (Value::Str(key), Some(_)) => self.resolve_object(key).map_err(Exc::msg)?,
+            (other, _) => return Err(Exc::msg(format!("an answer goes to an @server object, such as `this`, not {}", other.type_name()))),
+        };
+        self.check_deliverable(from, &to, method)?;
+        if let Some(value) = value {
+            let who = self.running_caller.clone();
+            self.stage_message(from.key(), &to, method, std::slice::from_ref(value), &who)?;
+        }
+        Ok(Value::str(&to.key()))
+    }
+
+    #[cfg(feature = "server")]
+    fn stage_message(&mut self, from: String, target: &ObjRef, method: &str, args: &[Value], who: &Who) -> Result<(), Exc> {
         if self.messages.len() + self.staged_messages.len() >= MAX_PENDING_MESSAGES {
             return Err(Exc::msg("too many pending durable messages; try again shortly"));
         }
-        let json_args = args[2..]
+        let json_args = args
             .iter()
             .map(Value::to_json)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Exc::msg(format!("deliver arguments: {e}")))?;
         let msg = DurableMessage {
             id: self.new_message_id(),
-            from: o.key(),
+            from,
             to: target.key(),
             method: method.to_string(),
             args: json_args,

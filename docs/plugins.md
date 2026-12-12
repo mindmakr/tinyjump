@@ -118,8 +118,8 @@ On top of `tj:ai`, `tj:agent` is a library written in tinyjump:
   and nothing more.
 - **Each step is a server call that runs once** (Idempotency-Key). An agent resumes after a
   restart without repeating a tool call.
-- **Approval:** a tool can be marked as needing approval. The agent then waits, durably, for
-  an `approve()` call from a person.
+- **Approval (not built yet):** a tool can be marked as needing approval. The agent then
+  waits, durably, for a person's answer, asked with `tj:ask`.
 - **One memory per person.** Whatever goes into an agent's messages (questions, tool
   results) reaches the model again on the next turn of that conversation. Keep a
   conversation per person, `AgentMemory.get(caller.id)` with `@read("owner")`, so one
@@ -158,3 +158,6 @@ On top of `tj:ai`, `tj:agent` is a library written in tinyjump:
 8. **Done: `tj:ui`** (`plugins/ui/plugin.tj`): `Field` and `Notice`, written in tinyjump
    from the catalog's components, so no host changes. Found missing in Milestone 1:
    labels vanished once a field was filled, and good news was shown in red.
+9. **Done: `tj:ask`** (`plugins/ask/plugin.tj`): ask one person a question with a time limit,
+   or tell people something (docs/ask-tell.md). Written in tinyjump; the runtime adds one
+   function only it may call, `__callback`, which keeps where an answer goes across restarts.

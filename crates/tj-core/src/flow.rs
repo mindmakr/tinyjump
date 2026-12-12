@@ -313,6 +313,11 @@ fn analyze(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destinatio
             }
         }
     }
+    if files.iter().any(|(name, _)| *name == "tj:ask") {
+        for f in ["ask", "tell", "post"] {
+            c.plugin_fns.insert(f.into(), "tj:ask".into());
+        }
+    }
     for p in &user {
         for item in &p.items {
             match item {
@@ -980,6 +985,23 @@ impl Checker {
                         self.sink(&v, a.span, &format!("`{name}`"));
                         if let Some(to) = &to {
                             self.transfer(&v, a.span, to);
+                        }
+                    }
+                    clean()
+                }
+                // A message is kept in other people's inboxes, where export and erasure could
+                // not find whose data it holds, so personal data stays out, revealed or not.
+                // Who it is for (first) and where the answer goes (fifth) are not its content.
+                _ if self.plugin_fns.get(name).is_some_and(|m| m == "tj:ask") => {
+                    for (i, a) in args.iter().enumerate() {
+                        let v = self.expr(a, fr);
+                        if i == 0 && name != "post" {
+                            self.sink(&v, a.span, &format!("`{name}`"));
+                        } else if i != 4 && !self.flatten(&v).is_empty() {
+                            self.report(
+                                Diagnostic::new(format!("personal data cannot go in `{name}`: it would be kept where export and erasure cannot find whose it is"), a.span)
+                                    .hint("send an id in data, and let the recipient read the rest from an object whose @read rule admits them"),
+                            );
                         }
                     }
                     clean()

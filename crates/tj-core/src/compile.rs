@@ -1004,6 +1004,9 @@ impl Compiler {
     fn load_var(&mut self, name: &str, span: Span) {
         if let Some(Var::Global { .. }) = self.resolve(name) {
             self.check_imported(name, span);
+            if name == "__callback" && !self.file_names.get(self.file as usize).is_some_and(|f| f == "tj:ask") {
+                self.error(Diagnostic::new("`__callback()` is for tj:ask", span).hint("import { ask } from \"tj:ask\" and pass it the object and method its answer goes to"));
+            }
             if matches!(name, "plugin" | "invoke") && self.source == Source::User && !self.file_names.get(self.file as usize).is_some_and(|f| f.starts_with("tj:")) {
                 self.error(Diagnostic::new(format!("`{name}()` is for plugin modules"), span).hint("import the plugin's functions instead, e.g. import { complete } from \"tj:ai\""));
             }

@@ -1,0 +1,138 @@
+# Ask and Tell (`tj:ask`)
+
+**Status:** built (2026-12-12). Replaces the "Ask/Tell Modular Plugin & Ecosystem (v2)" PRD.
+
+Two ways for a person, an agent or a server object to reach another:
+
+- **Ask:** one question to one person or agent, who answers **yes**, **no** or **abstain**
+  before a time limit. The sender always gets a result: the answer, or `expired`.
+- **Tell:** a one-way message. The sender moves on and never waits.
+
+**Why:** approvals, quotes, availability checks and notices are in most business apps, and
+each app now writes its own inbox, time limit and "only they may answer" check.
+
+**Where it lives:** an opt-in library, `plugins/ask/plugin.tj`, written in tinyjump like
+`tj:consent`. An app that does not import it does no extra work and stores nothing. Builds
+that include the compiler carry its source text (about 8 KB), like every built-in library;
+compiler-free builds (`tj build --aot`) do not.
+
+## What an app writes
+
+```ts
+import { ask, tell, post, Answer } from "tj:ask"
+
+@server @read("staff") object Order {
+  status: string = "new"
+  price: number = 0
+
+  @allow("staff") request(supplier: string) {
+    this.status = "asking"
+    ask(supplier, "50 chairs by Friday?", { sku: "chair-oak", qty: 50 }, 3600000, this, "answered")
+  }
+  answered(a: Answer) {                     // no @allow: only server code can call it
+    this.status = a.decision                // "yes", "no", "abstain" or "expired"
+    if (a.decision === "yes" && a.data !== null) { this.price = a.data.price }
+  }
+  @allow("staff") ready(customer: string) { tell([customer], "Your order is ready", { link: "https://example.com/orders/7" }) }
+  @allow("staff") closed() { post("news", "Closed on Friday") }
+}
+```
+
+| Function | What it does |
+|---|---|
+| `ask(to, summary, data, ttlMs, target?, method?)` | Asks one person and returns the ask's id. The result goes to the sender's inbox and, when given, to `target.method(answer)`. |
+| `askState(id)` | `"pending"`, `"yes"`, `"no"`, `"abstain"` or `"expired"`; `null` when there is no such ask, or it ended over 90 days ago. |
+| `tell(people, summary, data?)` | Puts a note in the inbox of each person listed (up to 100). The app owns its groups and passes their members. |
+| `post(channel, summary, data?)` | Adds a note to a channel, saved once. Anyone signed in can read every channel, so use `tell` for anything private. |
+
+`Answer` is `{ ask, from, decision, message, data }`.
+
+**The recipient** reads `AskInbox.get(caller.id).list` and answers with
+`AskInbox.get(caller.id).respond(id, decision, message, data)`. Both work offline. Notes are
+in `NoteInbox.get(caller.id).list`, the sender's answers (each with its question, `summary`)
+in `AnswerInbox.get(caller.id).list`, and posts in `NoteChannel.get(channel).list`. Read an
+inbox only once `caller.id` is not `""`: before sign-in there is none. Outside agents make
+the same calls over the HTTP API with their own key, for example
+`POST /api/AskInbox/key:agent/respond`.
+
+## Payloads
+
+`summary` is the plain text everyone sees. `data` is an optional payload on an ask, an
+answer, a tell and a post:
+
+| Content | How to send it |
+|---|---|
+| Text, numbers, JSON | In `data`, up to 4 KB |
+| URLs | In `data`, as strings |
+| Small binary (an icon, a signature, a short token) | In `data` as base64, up to about 3 KB of original bytes |
+| Anything larger (photos, PDFs, audio) | Upload it to object storage such as S3, then send `{ url, name, mime, size }` in `data` |
+
+- Large files stay out of messages because every copy would be saved per person and synced
+  to their devices, and an object holds 256 KB at most. Base64 also adds a third to the size.
+- A link to a private file should expire, and not before the ask does. Anyone holding
+  the link can open the file until then.
+- TinyJump has no file store yet, so version 1 needs the app's own storage for uploads.
+- `data` comes from outside. The app checks its shape before using it, and the library never
+  opens or fetches a link in it.
+
+## Rules
+
+1. **Who may ask or tell is the app's decision.** The functions run only in server code,
+   behind the app's own `@allow`. `respond` is the only method the library opens. `ask`
+   needs a signed-in caller, or the server's own timers.
+2. **Only the person asked can answer, once, in time.** An ask waits 1 second to 30 days.
+   `respond` checks the clock itself, so a late timer never lets a late answer in.
+3. **Only its owner reads an inbox.** Erasing a person empties their inboxes, and answers
+   that come later do not refill them. Whoever asked them is still told `expired`. What they
+   sent to others stays there, with their id, like a letter. The record of each ask goes 90
+   days after its last change.
+4. **Personal data (`@pii`) cannot go in a message**, not even with `reveal`: the compiler
+   refuses it, as export and erasure could not find it in someone else's inbox. Send an id,
+   and let the recipient read the rest from an object whose `@read` rule admits them.
+   Choosing who to write to from personal data needs `reveal`, as everywhere else.
+5. **`target.method` runs as the person who answered** (as the sender when it expires). It
+   decides from the answer it is given, never from `caller`. A method that does not exist or
+   is private fails the `ask` itself, not the answer.
+6. **Sizes are capped**, so full lists stay under the 256 KB object limit:
+   - `summary` and `message`: 200 characters each; `data`: 4 KB of JSON, in bytes;
+   - the latest 30 answers, notes and posts are kept in each list;
+   - an `ask` fails when the recipient has 30 asks waiting, or the sender 500.
+
+## How it is built
+
+- Inboxes are written in the sender's own turn, so a failed `ask` or `tell` changes nothing.
+- The call to `target.method` is a durable message, so an error there does not undo the
+  answer. A saved object reference does not survive a restart, so `tj:ask` keeps the object's
+  key and sends through `__callback`, a runtime function only it may call. Only a live object
+  can become a target, never a name that came from data.
+- **Known limit:** a durable message is removed from disk just before it runs, so a crash at
+  that instant loses the call to `target.method`. The answer is still in the sender's inbox
+  and in `askState(id)`.
+
+## Not in version 1
+
+- **A file store** with uploads, access rules and expiring links, so apps can send binary
+  without their own storage. Useful well beyond this library, so it gets its own spec.
+- **Asking a group:** needs a rule (first yes, majority, everyone) that a real app should set.
+- **Live-only tells** (typing, cursors): `.tj` code cannot receive `emit` events yet.
+- **Push notifications** when the app is closed, and an **MCP endpoint** for apps.
+- **Approval in `tj:agent`:** the next step, built on `ask`.
+- **From the PRD, dropped:** NATS (the vision rules out a message broker), `@tinyjump/core`
+  and its stub (reins does this), a signature on every message (the server already verifies
+  callers), and separate consent and availability types (the question says which it is).
+
+## Tests
+
+In `crates/tj-core/tests/runtime.rs`, run with the size limit servers use:
+
+1. Yes, no and abstain reach the sender's inbox and `target.method`, with message and data,
+   after a restart midway.
+2. The wrong person, a second answer, an unknown decision and a late answer are refused.
+3. An ask left alone becomes `expired`, and the sender and target are told.
+4. A tell reaches everyone listed. A post is there for someone who signs in later.
+5. Nobody else reads an inbox, and no method but `respond` can be called from outside.
+6. Callbacks that could never run, names passed as targets, bad times, long summaries and
+   payloads over 4 KB are refused, and nothing is changed.
+7. `@pii` in a message is a compile error at the app's own call, revealed or not.
+8. Lists filled to every cap, with the characters that take most room, stay under 250 KB.
+9. Erasing a person empties their inboxes and keeps them empty.

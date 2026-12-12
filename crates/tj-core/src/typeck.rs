@@ -162,6 +162,7 @@ fn builtin(name: &str) -> Option<Ty> {
         "caller" => rec(&[("id", Ty::Str), ("roles", Ty::Arr(Box::new(Ty::Str)))]),
         "plugin" => func(&[("name", Ty::Str, false), ("method", Ty::Str, false), ("args", Ty::Any, true)], None, Ty::Any),
         "invoke" => func(&[("object", Ty::Str, false), ("method", Ty::Str, false), ("args", Ty::Arr(Box::new(Ty::Any)), true)], None, Ty::Any),
+        "__callback" => func(&[("record", Ty::Any, false), ("target", Ty::Any, false), ("method", Ty::Str, false), ("value", Ty::Any, true)], None, Ty::Str),
         _ => return None,
     })
 }

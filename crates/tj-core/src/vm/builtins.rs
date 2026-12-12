@@ -38,6 +38,8 @@ pub const GLOBALS: &[Global] = &[
     // Only plugin modules (`tj:<name>`) may call these; apps import their typed functions.
     ("plugin", || native("plugin", plugin)),
     ("invoke", || native("invoke", invoke)),
+    // Only tj:ask may call this one.
+    ("__callback", || native("callback", callback)),
     ("__sort", || native("sort", sort)),
 ];
 
@@ -316,6 +318,19 @@ fn invoke(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
         _ => return Err(Exc::msg("invoke(object, method, args) takes the arguments as an array")),
     };
     Ok(Value::Promise(rt.invoke_as_caller(object, method, args)?))
+}
+
+/// `__callback(record, target, method, value?)`: where `tj:ask` sends an answer (docs/ask-tell.md).
+#[cfg(feature = "server")]
+fn callback(rt: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
+    let Value::Obj(from) = arg(a, 0) else { return Err(Exc::msg("__callback takes the asking record first")) };
+    let method = text(a, 2, "ask method")?;
+    rt.callback(from, arg(a, 1), &method, a.get(3))
+}
+
+#[cfg(not(feature = "server"))]
+fn callback(_: &mut Runtime, _: &[Value]) -> Result<Value, Exc> {
+    Err(Exc::msg("ask() runs on the server"))
 }
 
 fn sort(_: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
