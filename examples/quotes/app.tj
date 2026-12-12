@@ -1,0 +1,114 @@
+// Quotes: staff ask a supplier for a price, and the supplier, a person on their phone or an
+// AI agent over the HTTP API, answers before the time runs out (tj:ask, docs/ask-tell.md).
+//
+//   cargo tj dev examples/quotes/app.tj --as ana:staff
+//
+// Then order from `dev:ana` (yourself) to play both sides on one screen.
+
+import { ask, tell, Answer, AskInbox, NoteInbox } from "tj:ask"
+import { Notice } from "tj:ui"
+
+@server @read("staff") object Order {
+  item: string = ""
+  quantity: number = 0
+  supplier: string = ""
+  status: string = "new"
+  price: number = 0
+
+  @allow("staff") request(item: string, quantity: number, supplier: string) {
+    check(this.status === "new", "item", "This order was already sent")
+    check(item.trim() !== "", "item", "Say what you need")
+    check(quantity >= 1, "quantity", "Order at least one")
+    check(supplier.trim() !== "", "supplier", "Say who to ask")
+    this.item = item.trim()
+    this.quantity = quantity
+    this.supplier = supplier.trim()
+    this.status = "asking"
+    ask(this.supplier, `Can you supply ${quantity} × ${this.item}?`, { item: this.item, quantity }, 3600000, this, "answered")
+  }
+
+  // Server only: the supplier's answer, or "expired" after an hour. What they send is checked
+  // like any input from outside.
+  answered(a: Answer) {
+    this.status = a.decision
+    if (a.decision !== "yes") { return }
+    const price = Number(a.data?.price)
+    if (!(price > 0)) { this.status = "no price"; return }
+    this.price = price
+    tell([a.from], `Thank you: ${this.quantity} × ${this.item} ordered`)
+  }
+}
+
+object Draft {
+  item: string = ""
+  quantity: string = "50"
+  supplier: string = ""
+  prices: any = {}   // what is typed for each ask, by its id
+  error: string = ""
+
+  setItem(t: string) { this.item = t }
+  setQuantity(t: string) { this.quantity = t }
+  setSupplier(t: string) { this.supplier = t }
+  setPrice(id: string, t: string) { this.prices[id] = t }
+
+  async send() {
+    try {
+      await Order.get(crypto.randomId()).request(this.item, parseInt(this.quantity), this.supplier)
+      this.item = ""
+      this.error = ""
+    } catch (e) { this.error = e.message }
+  }
+
+  async answer(id: string, decision: string) {
+    try {
+      const price = parseFloat(this.prices[id] ?? "")
+      if (decision === "yes") { check(price > 0, "price", "Give a price") }
+      await AskInbox.get(caller.id).respond(id, decision, "", decision === "yes" ? { price } : null)
+      this.prices[id] = ""
+      this.error = ""
+    } catch (e) { this.error = e.message }
+  }
+}
+
+function Buying() {
+  const draft = Draft.get("me")
+  return <Column gap={8}>
+    <Text size={18} weight="bold">Ask for a quote</Text>
+    <Input id="item" value={draft.item} placeholder="Item" onChange={(t) => draft.setItem(t)} />
+    <Input id="quantity" value={draft.quantity} placeholder="Quantity" type="number" onChange={(t) => draft.setQuantity(t)} />
+    <Input id="supplier" value={draft.supplier} placeholder="Supplier id, such as key:agent" onChange={(t) => draft.setSupplier(t)} />
+    <Button id="send" onPress={() => draft.send()}>Ask</Button>
+    {Order.all().filter(o => o.status !== "new").map(o => <Row key={o.id} gap={8}>
+      <Text grow={1}>{`${o.quantity} × ${o.item}`}</Text>
+      <Text weight="bold">{o.status === "yes" ? `yes, for ${o.price}` : o.status}</Text>
+    </Row>)}
+  </Column>
+}
+
+function Selling() {
+  const draft = Draft.get("me")
+  return <Column gap={8}>
+    <Text size={18} weight="bold">Waiting for your answer</Text>
+    {AskInbox.get(caller.id).list.length === 0 && <Text>Nothing right now.</Text>}
+    {AskInbox.get(caller.id).list.map(a => <Column key={a.id} gap={8}>
+      <Text>{a.summary}</Text>
+      <Row gap={8}>
+        <Input id={`price-${a.id}`} grow={1} value={draft.prices[a.id] ?? ""} placeholder="Price" type="number" onChange={(t) => draft.setPrice(a.id, t)} />
+        <Button id={`yes-${a.id}`} onPress={() => draft.answer(a.id, "yes")}>Yes</Button>
+        <Button id={`no-${a.id}`} onPress={() => draft.answer(a.id, "no")}>No</Button>
+      </Row>
+    </Column>)}
+    {NoteInbox.get(caller.id).list.map(n => <Text key={n.id}>{n.summary}</Text>)}
+  </Column>
+}
+
+function App() {
+  const draft = Draft.get("me")
+  if (caller.id === "") { return <Column padding={24}><Text>Sign in to ask or answer.</Text></Column> }
+  return <Scroll padding={24} gap={24}>
+    <Text size={24} weight="bold">Quotes</Text>
+    {draft.error !== "" && <Notice id="error" text={draft.error} />}
+    {caller.roles.includes("staff") && <Buying />}
+    <Selling />
+  </Scroll>
+}

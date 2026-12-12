@@ -313,6 +313,11 @@ fn analyze(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destinatio
             }
         }
     }
+    if files.iter().any(|(name, _)| *name == "tj:ask") {
+        for f in ["ask", "tell", "post"] {
+            c.plugin_fns.insert(f.into(), "tj:ask".into());
+        }
+    }
     for p in &user {
         for item in &p.items {
             match item {
@@ -984,6 +989,20 @@ impl Checker {
                     }
                     clean()
                 }
+                // A message is kept in other people's inboxes, where export and erasure could
+                // not find whose data it holds, so personal data stays out, revealed or not.
+                // Who it is for (first) and where the answer goes (fifth) are not its content.
+                _ if self.plugin_fns.get(name).is_some_and(|m| m == "tj:ask") => {
+                    for (i, a) in args.iter().enumerate() {
+                        let v = self.expr(a, fr);
+                        if i == 0 && name != "post" {
+                            self.sink(&v, a.span, &format!("`{name}`"));
+                        } else if i != 4 {
+                            self.message(&v, a.span, name);
+                        }
+                    }
+                    clean()
+                }
                 _ if self.plugin_fns.contains_key(name) => {
                     let module = self.plugin_fns[name].clone();
                     for a in args {
@@ -1024,6 +1043,16 @@ impl Checker {
                     _ => self.unknown_call(&vals, span),
                 }
             }
+        }
+    }
+
+    /// What goes into a message of `tj:ask`, revealed or not.
+    fn message(&mut self, v: &Val, span: crate::syntax::Span, name: &str) {
+        if !self.flatten(v).is_empty() {
+            self.report(
+                Diagnostic::new(format!("personal data cannot go in `{name}`: it would be kept where export and erasure cannot find whose it is"), span)
+                    .hint("send an id in data, and let the recipient read the rest from an object whose @read rule admits them"),
+            );
         }
     }
 
@@ -1164,6 +1193,13 @@ impl Checker {
                     let v = self.expr(a, fr);
                     self.sink(&v, a.span, &what);
                     self.transfer(&v, a.span, &to);
+                }
+                return clean();
+            }
+            if &**class == "AskInbox" && name == "respond" && self.plugin_fns.get("ask").is_some_and(|m| m == "tj:ask") {
+                for a in args {
+                    let v = self.expr(a, fr);
+                    self.message(&v, a.span, name);
                 }
                 return clean();
             }

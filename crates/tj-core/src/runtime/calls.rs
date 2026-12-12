@@ -279,8 +279,8 @@ impl Runtime {
             }
             // Arguments from a model are checked like any from outside.
             if matches!(i.who, Who::Remote { .. }) {
-                let args: Vec<Json> = i.args.iter().map(|a| a.to_json().unwrap_or(Json::Null)).collect();
-                if let Some(why) = self.bad_args(&i.object, &i.method, &args) {
+                let args = i.args.iter().map(|a| a.to_json()).collect::<Result<Vec<_>, _>>();
+                if let Some(why) = args.map_or_else(Some, |args| self.bad_args(&i.object, &i.method, &args)) {
                     self.reply_status(reply, 400, why);
                     continue;
                 }

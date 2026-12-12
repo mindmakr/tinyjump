@@ -109,7 +109,7 @@ mod tests {
             missing.extend(std::iter::once(k.name).chain(k.props.iter().copied()).chain(k.events.iter().copied()).filter(|n| !mentioned(n)));
         }
         missing.extend(COMMON_PROPS.iter().copied().filter(|n| !mentioned(n)));
-        missing.extend(crate::vm::builtins::GLOBALS.iter().map(|(n, _)| n.trim_start_matches("__")).filter(|n| *n != "sort" && !mentioned(n)));
+        missing.extend(crate::vm::builtins::GLOBALS.iter().map(|(n, _)| n.trim_start_matches("__")).filter(|n| !["sort", "callback"].contains(n) && !mentioned(n)));
         assert!(missing.is_empty(), "docs/language.md does not mention: {missing:?}");
     }
 }

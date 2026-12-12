@@ -260,6 +260,8 @@ Apps should not have to build their own delivery plumbing. Planned, in this orde
 4. **Backpressure and access control (done, with sign-in tokens).** Slow subscribers
    are coalesced to the latest state, and each object declares who may read and call it
    (`docs/access-control.md`).
+5. **Ask and Tell (done, `docs/ask-tell.md`).** The `tj:ask` library: ask one person or
+   agent a question with a time limit, or tell people something, on the pieces above.
 
 Deliberately not planned: a general-purpose message broker, or "exactly-once" promises.
 Those are separate products, and exactly-once cannot be honestly guaranteed over a network;
@@ -385,9 +387,9 @@ built on demand when packaging precompiled `.tjb` apps:
 
 | Build | Default (compiler + VM) | AOT-only (`--no-default-features`) | Savings |
 |---|---|---|---|
-| Web WASM (`tj_wasm.wasm`) | 860 KB (323 KB gz) | 555 KB / 220 KB gz (`cargo web-aot`) | -305 KB (-35%) |
-| Android `arm64-v8a` (`libtj_android.so`) | 1108 KB | 852 KB | -256 KB (-23%) |
-| Android `armeabi-v7a` (`libtj_android.so`) | 788 KB | 610 KB | -178 KB (-23%) |
+| Web WASM (`tj_wasm.wasm`) | 869 KB (327 KB gz) | 556 KB / 221 KB gz (`cargo web-aot`) | -313 KB (-36%) |
+| Android `arm64-v8a` (`libtj_android.so`) | 1118 KB | 853 KB | -265 KB (-24%) |
+| Android `armeabi-v7a` (`libtj_android.so`) | 797 KB | 611 KB | -186 KB (-23%) |
 
 Splitting `server` privacy/retention out of device builds is already done (`check` and
 `server` features in `crates/tj-core/Cargo.toml`); the remaining server access/call-record

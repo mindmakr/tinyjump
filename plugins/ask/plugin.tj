@@ -1,0 +1,192 @@
+// tj:ask: ask one person a yes-or-no question and get an answer or "expired", or tell people
+// something and move on (docs/ask-tell.md). ask, tell and post run in server code, behind the
+// app's own @allow rules; AskInbox.respond is the only method open to the outside.
+// An inbox's id is its person's, so only they read it, and export and erase cover it.
+
+/// A question waiting for this person's answer.
+export type AskItem = { id: string, from: string, summary: string, data: any, at: number, until: number }
+
+/// What the asking object's method is given. `decision` is "yes", "no", "abstain" or "expired".
+export type Answer = { ask: string, from: string, decision: string, message: string, data: any }
+
+/// An answer in the inbox of the person who asked. `summary` is their question.
+export type AnswerItem = { ask: string, from: string, summary: string, decision: string, message: string, data: any, at: number }
+
+export type NoteItem = { id: string, from: string, summary: string, data: any, at: number }
+export type PostItem = { id: string, summary: string, data: any, at: number }
+
+// Every list keeps at most this many entries, so that full ones stay under the size an
+// object may have (256 KB by default).
+const askKeep = 30
+
+function askText(text: string, field: string): string {
+  const t = text === null ? "" : text.trim()
+  check(t.length <= 200, field, `A ${field} has at most 200 characters; put the rest in data`)
+  return t
+}
+
+function askSummary(summary: string): string {
+  const t = askText(summary, "summary")
+  check(t !== "", "summary", "Give a summary")
+  return t
+}
+
+/// A copy of a payload, at most 4 KB as JSON.
+function askData(data: any): any {
+  if (data === null) { return null }
+  const json = JSON.stringify(data)
+  let bytes = json.length
+  if (bytes <= 4096) {
+    // Each byte that is not plain text is written %XX.
+    const encoded = encodeURIComponent(json)
+    bytes = encoded.length - 2 * (encoded.split("%").length - 1)
+  }
+  check(bytes <= 4096, "data", "data holds at most 4 KB of JSON; upload anything larger and send a link to it")
+  return JSON.parse(json)
+}
+
+/// The state of one ask. "owner" lets nobody read it, as no person has its random id; it is
+/// what @retain needs. "self" makes erasing a person clear the fields that name them, so
+/// nothing is sent to them, or to an object of theirs, afterwards.
+@server @read("owner") @retain("90d") object AskRecord {
+  status: string = ""
+  until: number = 0
+  @read("self") from: string = ""
+  @read("self") to: string = ""
+  @read("self") targetId: string = ""
+  targetClass: string = ""
+  method: string = ""
+
+  open(to: string, summary: string, data: any, ttlMs: number, target: any, method: string) {
+    // Everything that can refuse the ask comes before the first change: an app that catches
+    // the error must not have asked.
+    const key = target === null ? "" : __callback(this, target, method)
+    const inbox = AskInbox.get(to)
+    inbox.checkRoom()
+    // Nobody signs in as the server's own timers, so nobody would read that inbox.
+    const from = caller.id === "system" ? "" : caller.id
+    if (from !== "") { AnswerInbox.get(from).expect(this.id) }
+    this.status = "pending"
+    this.until = Date.now() + ttlMs
+    this.from = from
+    this.to = to
+    if (key !== "") {
+      this.targetId = target.id
+      this.targetClass = key.slice(0, key.indexOf("/"))
+      this.method = method
+    }
+    __callback(this, null, "expire", ttlMs)
+    inbox.add({ id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until })
+  }
+
+  finish(decision: string, message: string, data: any) {
+    this.status = decision
+    this.unschedule("expire")
+    const item = this.to === "" ? null : AskInbox.get(this.to).take(this.id)
+    if (this.from !== "") {
+      AnswerInbox.get(this.from).add({ ask: this.id, from: this.to, summary: item === null ? "" : item.summary, decision, message, data, at: Date.now() })
+    }
+    if (this.targetId !== "") {
+      // An app updated since may have lost the method: the answer still counts.
+      try {
+        __callback(this, `${this.targetClass}/${this.targetId}`, this.method, { ask: this.id, from: this.to, decision, message, data })
+      } catch (e) {
+        console.error(`the answer to ask ${this.id} did not reach ${this.targetClass}.${this.method}: ${e.message}`)
+      }
+    }
+    this.from = ""
+    this.to = ""
+    this.targetId = ""
+  }
+
+  private expire() {
+    if (this.status === "pending") { this.finish("expired", "", null) }
+  }
+}
+
+/// The questions waiting for one person.
+export @server @read("owner") object AskInbox {
+  list: AskItem[] = []
+
+  @allow("owner") respond(id: string, decision: string, message: string | null, data: any) {
+    const item = this.list.find(a => a.id === id)
+    if (item === null || item.until <= Date.now()) { throw new Error("This ask is no longer waiting for an answer") }
+    check(["yes", "no", "abstain"].includes(decision), "decision", "Answer yes, no or abstain")
+    AskRecord.get(id).finish(decision, askText(message, "message"), askData(data))
+  }
+
+  checkRoom() {
+    if (this.list.length >= askKeep) { throw new Error(`This person already has ${askKeep} asks waiting; try again later`) }
+  }
+
+  add(item: AskItem) { this.list.push(item) }
+
+  take(id: string): AskItem | null {
+    const item = this.list.find(a => a.id === id)
+    this.list = this.list.filter(a => a.id !== id)
+    return item
+  }
+}
+
+/// The latest answers to one person's asks.
+export @server @read("owner") object AnswerInbox {
+  waiting: string[] = []
+  list: AnswerItem[] = []
+
+  expect(id: string) {
+    if (this.waiting.length >= 500) { throw new Error("You already have 500 asks waiting for an answer") }
+    this.waiting.push(id)
+  }
+
+  add(item: AnswerItem) {
+    this.waiting = this.waiting.filter(id => id !== item.ask)
+    this.list = [...this.list, item].slice(-askKeep)
+  }
+}
+
+/// The latest notes sent to one person.
+export @server @read("owner") object NoteInbox {
+  list: NoteItem[] = []
+  add(item: NoteItem) { this.list = [...this.list, item].slice(-askKeep) }
+}
+
+/// The latest posts of one channel, for anyone signed in.
+export @server @read("signedIn") object NoteChannel {
+  list: PostItem[] = []
+  add(item: PostItem) { this.list = [...this.list, item].slice(-askKeep) }
+}
+
+/// Asks `to` (a caller id, such as "user:ana" or "key:agent") a question and returns the ask's
+/// id. The answer, or "expired" after `ttlMs`, goes to the inbox of the person asking and,
+/// when given, to `target`'s `method`.
+export function ask(to: string, summary: string, data: any, ttlMs: number, target: any = null, method: string = ""): string {
+  if (caller.id === "") { throw new Error("Sign in to ask") }
+  check(ttlMs !== null && ttlMs >= 1000 && ttlMs <= 2592000000, "ttlMs", "An ask waits 1 second to 30 days")
+  const id = crypto.randomId()
+  AskRecord.get(id).open(to, askSummary(summary), askData(data), ttlMs, target, method)
+  return id
+}
+
+/// "pending", "yes", "no", "abstain" or "expired"; null for an ask that does not exist, or
+/// was finished more than 90 days ago.
+export function askState(id: string): string | null {
+  const record = AskRecord.get(id)
+  if (record.status === "") { return null }
+  return record.status === "pending" && record.until <= Date.now() ? "expired" : record.status
+}
+
+/// Puts a note in the inbox of each person listed.
+export function tell(people: string[], summary: string, data: any = null) {
+  check(people.length <= 100, "people", "Tell at most 100 people at once, or post to a channel")
+  const text = askSummary(summary)
+  // Every name is checked before the first note is sent.
+  const inboxes = people.map(person => NoteInbox.get(person))
+  for (const inbox of inboxes) {
+    inbox.add({ id: crypto.randomId(), from: caller.id, summary: text, data: askData(data), at: Date.now() })
+  }
+}
+
+/// Adds a post to a channel. Anyone signed in can read every channel.
+export function post(channel: string, summary: string, data: any = null) {
+  NoteChannel.get(channel).add({ id: crypto.randomId(), summary: askSummary(summary), data: askData(data), at: Date.now() })
+}

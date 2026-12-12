@@ -1092,7 +1092,7 @@
   }
 }</pre>
             <div class="code-foot">
-              <span>Web: <strong>215 KB gz</strong></span>
+              <span>Web: <strong>221 KB gz</strong></span>
               <span>Android APK: <strong>531 KB</strong></span>
               <span>iOS: <strong>UIKit .app</strong></span>
               <span>Boot: <strong>&lt;0.2 ms</strong></span>
@@ -1103,8 +1103,8 @@
 
         <div class="proof-strip" aria-label="Measured runtime benchmarks">
           <div class="proof-item">
-            <b>220 KB</b>
-            <span>AOT Web WASM gzipped (555 KB raw, compiler-free)</span>
+            <b>221 KB</b>
+            <span>AOT Web WASM gzipped (556 KB raw, compiler-free)</span>
           </div>
           <div class="proof-item">
             <b>531 KB</b>
@@ -1290,7 +1290,7 @@
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">03</span> What it has</div>
           <h2>Everything shipped and verified today — measured, not claimed.</h2>
-          <p class="sec-sub">No vaporware. Every capability below is built, tested by 249+ automated tests and live multi-platform runs, and guarded on every commit by <code>scripts/budget.sh</code>.</p>
+          <p class="sec-sub">No vaporware. Every capability below is built, tested by 270+ automated tests and live multi-platform runs, and guarded on every commit by <code>scripts/budget.sh</code>.</p>
         </div>
 
         <div class="grid-3">
@@ -1315,6 +1315,7 @@
               <li><code>@server</code> authority with live offline-cached device replicas</li>
               <li>Ordered resumable change streams &amp; idempotent outbox</li>
               <li><code>@exclusive</code> actor turns, <code>@every</code> timers &amp; keyed alarms</li>
+              <li><code>tj:ask</code>: ask a person or agent with a time limit, or tell people something</li>
             </ul>
           </div>
 
@@ -1369,8 +1370,8 @@
 
         <div class="numbers-grid" aria-label="Detailed runtime measurements">
           <div class="num-card">
-            <b>220 KB gz</b>
-            <span>Compiler-free AOT web runtime (<code>555 KB</code> raw via <code>cargo web-aot</code>; <code>860 KB</code> / <code>323 KB</code> gz with compiler).</span>
+            <b>221 KB gz</b>
+            <span>Compiler-free AOT web runtime (<code>556 KB</code> raw via <code>cargo web-aot</code>; <code>869 KB</code> / <code>327 KB</code> gz with compiler).</span>
           </div>
           <div class="num-card">
             <b>531 KB APK</b>
@@ -1425,7 +1426,7 @@
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">04</span> What it can</div>
           <h2>Real systems in the agentic world — humans and AI acting on the same truth.</h2>
-          <p class="sec-sub">Explore four runnable applications from the repository. In every one, humans, HTTP callers, and AI agents share the exact same durable objects, rules, and audit trail.</p>
+          <p class="sec-sub">Explore five runnable applications from the repository. In every one, humans, HTTP callers, and AI agents share the exact same durable objects, rules, and audit trail.</p>
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Agentic runtime examples">
@@ -1433,6 +1434,7 @@
           <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-booking" id="tab-booking" type="button">2. 4-Platform Booking App</button>
           <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-privacy" id="tab-privacy" type="button">3. Privacy &amp; Consent (GDPR/PDPL)</button>
           <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-meter" id="tab-meter" type="button">4. Event-Driven Smart Meter</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-ask" id="tab-ask" type="button">5. Ask &amp; Tell Quotes (tj:ask)</button>
         </div>
 
         <!-- Example 1 -->
@@ -1622,6 +1624,51 @@
           </div>
         </div>
 
+        <!-- Example 5 -->
+        <div class="tab-panel" role="tabpanel" id="ex-ask" aria-labelledby="tab-ask" hidden>
+          <div class="example-meta">
+            <h3>Ask a person or an agent, and hear back either way</h3>
+            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/quotes</code>, staff ask a supplier for a price. The supplier can be a person tapping Yes on a phone or an AI agent calling the HTTP API, under the same rules. Only they can answer, only once, and only in time. The answer moves the order on, and no answer comes back as <code>"expired"</code>.</p>
+            <div class="tag-row">
+              <span class="mini-tag">tj:ask</span>
+              <span class="mini-tag">ask · tell · post</span>
+              <span class="mini-tag">Time limits</span>
+              <span class="mini-tag">Answers from offline</span>
+              <span class="mini-tag">No message broker</span>
+            </div>
+            <p style="color:var(--muted);font-size:13.5px;margin:0;">Play both sides on one screen by ordering from yourself (<code>dev:ana</code>):</p>
+            <div class="cmd-box">cargo tj dev examples/quotes/app.tj --as ana:staff</div>
+          </div>
+          <div class="code-win">
+            <div class="code-bar">
+              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span>examples/quotes/app.tj (shortened)</span>
+              <span class="code-tag">Ask &amp; Tell</span>
+            </div>
+<pre><span class="a">@server</span> <span class="a">@read</span>(<span class="s">"staff"</span>) <span class="k">object</span> <span class="t">Order</span> {
+  status: <span class="t">string</span> = <span class="s">"new"</span>
+  price: <span class="t">number</span> = 0
+
+  <span class="a">@allow</span>(<span class="s">"staff"</span>) request(
+    item: <span class="t">string</span>, quantity: <span class="t">number</span>, supplier: <span class="t">string</span>
+  ) {
+    <span class="k">this</span>.status = <span class="s">"asking"</span>
+    <span class="c">// One question, one hour. Survives restarts.</span>
+    ask(supplier, `Can you supply ${quantity} × ${item}?`,
+        { item, quantity }, 3600000, <span class="k">this</span>, <span class="s">"answered"</span>)
+  }
+
+  <span class="c">// "yes", "no", "abstain", or "expired" when nobody answered</span>
+  answered(a: <span class="t">Answer</span>) {
+    <span class="k">this</span>.status = a.decision
+    <span class="k">if</span> (a.decision !== <span class="s">"yes"</span>) { <span class="k">return</span> }
+    <span class="k">this</span>.price = Number(a.data?.price)
+    tell([a.from], <span class="s">"Thank you, ordered"</span>)
+  }
+}</pre>
+          </div>
+        </div>
+
         <!-- The Agentic Loop -->
         <div style="margin-top:42px;">
           <div class="kicker" style="margin-bottom:8px;">The Closed Agentic Loop</div>
@@ -1655,7 +1702,7 @@
             <div class="loop-step">
               <span class="step-n">06 · SHIP</span>
               <b>tj build</b>
-              <span>215 KB Web, 531 KB Android APK, UIKit iOS .app &amp; Linux binary.</span>
+              <span>221 KB Web, 531 KB Android APK, UIKit iOS .app &amp; Linux binary.</span>
             </div>
           </div>
         </div>
@@ -1795,6 +1842,23 @@
             </div>
           </article>
 
+          <article class="tl-item done">
+            <div class="tl-head">
+              <h3>Phase 8 · Ask &amp; Tell (<code>tj:ask</code>)</h3>
+              <div class="tl-badges">
+                <span class="badge date">Dec 12, 2026</span>
+                <span class="badge done">Shipped</span>
+              </div>
+            </div>
+            <p>Shipped <code>tj:ask</code>, a built-in library for people, agents and server objects to reach each other: <code>ask</code> gets a yes, no, abstain or <code>"expired"</code> back within a time limit, with a small payload each way; <code>tell</code> and <code>post</code> are one-way. Only the person asked can answer, inboxes are private, and the compiler keeps personal data out of messages. The <code>examples/quotes</code> app shows it.</p>
+            <div class="tl-pills">
+              <span class="mini-tag">tj:ask</span>
+              <span class="mini-tag">Private inboxes</span>
+              <span class="mini-tag">Survives restarts</span>
+              <span class="mini-tag">examples/quotes</span>
+            </div>
+          </article>
+
           <article class="tl-item active">
             <div class="tl-head">
               <h3>Next · UI Craft &amp; Ecosystem Polish</h3>
@@ -1803,7 +1867,7 @@
                 <span class="badge doing">Next milestone</span>
               </div>
             </div>
-            <p>Sealed OCI app units (<code>tj build --oci</code>) and React/TS porting (<code>tj migrate</code> + <code>compare</code>) are shipped; next up is polishing <code>tj:ui</code> components and starter apps (<code>examples/booking</code>) from real mobile design patterns, plus Sigstore provenance.</p>
+            <p>Sealed OCI app units (<code>tj build --oci</code>) and React/TS porting (<code>tj migrate</code> + <code>compare</code>) are shipped; next up is polishing <code>tj:ui</code> components and starter apps (<code>examples/booking</code>) from real mobile design patterns, agent actions that wait for a person's approval (on <code>tj:ask</code>), plus Sigstore provenance.</p>
             <div class="tl-pills">
               <span class="mini-tag">tj:ui polish</span>
               <span class="mini-tag">examples/booking</span>

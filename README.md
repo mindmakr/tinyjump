@@ -50,6 +50,8 @@ Examples (`cargo tj dev examples/<name>/app.tj`):
 - **smart-meter:** an event-driven workflow. Timer readings, API readings, actions and
   durable alarms move it between normal, high and alert, and every step notifies
   subscribers.
+- **quotes:** staff ask a supplier, a person or an AI agent, for a price with a time limit,
+  and the answer moves the order on (`tj:ask`).
 - **chat:** realtime messages across devices.
 - **todo:** local objects, a live clock and native widgets.
 
@@ -132,7 +134,7 @@ docs/            vision, language, host protocol
 - [Vision and guardrails](docs/vision.md)
 - [Language](docs/language.md), written for people and AI agents
 - [Access control](docs/access-control.md), [Personal data](docs/privacy.md), [Compliance](docs/compliance.md), [Trust](docs/trust.md) and [Retried external effects](docs/retried-effects.md)
-- [Registry](docs/registry.md) ([mindmakr/tj-plugins](https://github.com/mindmakr/tj-plugins)), [Plugins](docs/plugins.md) and [Host protocol](docs/host-protocol.md), for building a host on a new platform
+- [Registry](docs/registry.md) ([mindmakr/tj-plugins](https://github.com/mindmakr/tj-plugins)), [Plugins](docs/plugins.md), [Ask and Tell](docs/ask-tell.md) and [Host protocol](docs/host-protocol.md), for building a host on a new platform
 
 ## Develop
 

@@ -8,6 +8,10 @@ use std::rc::Rc;
 
 pub type Record = IndexMap<Rc<str>, Value>;
 
+/// How deep data may nest. What is saved is read back as JSON, which stops at 127 levels, so
+/// deeper state would save and then never load. The rest is room for what records wrap it in.
+const MAX_DATA_DEPTH: usize = 120;
+
 /// An array or record, shared by everything that holds it. `readonly` when it was reached
 /// from outside the object whose field it is: only that object's own methods may change
 /// it. Reading is never restricted, and costs nothing extra.
@@ -307,6 +311,13 @@ impl Value {
 
     /// Converts data to JSON. Fails on functions and other non-data values.
     pub fn to_json(&self) -> Result<Json, String> {
+        self.to_json_within(MAX_DATA_DEPTH)
+    }
+
+    fn to_json_within(&self, levels: usize) -> Result<Json, String> {
+        if levels == 0 {
+            return Err(format!("nested more than {MAX_DATA_DEPTH} levels deep"));
+        }
         Ok(match self {
             Value::Null => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
@@ -315,11 +326,11 @@ impl Value {
                 if n.fract() == 0.0 && n.abs() < 9.0e15 { Json::from(*n as i64) } else { Json::Number(num) }
             }),
             Value::Str(s) => Json::String(s.to_string()),
-            Value::Arr(a) => Json::Array(a.borrow().iter().map(Value::to_json).collect::<Result<_, _>>()?),
+            Value::Arr(a) => Json::Array(a.borrow().iter().map(|v| v.to_json_within(levels - 1)).collect::<Result<_, _>>()?),
             Value::Rec(r) => {
                 let mut m = Map::new();
                 for (k, v) in r.borrow().iter() {
-                    m.insert(k.to_string(), v.to_json()?);
+                    m.insert(k.to_string(), v.to_json_within(levels - 1)?);
                 }
                 Json::Object(m)
             }

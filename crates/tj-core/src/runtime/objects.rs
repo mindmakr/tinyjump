@@ -668,6 +668,14 @@ impl Runtime {
         let (Some(Value::Obj(target)), Some(Value::Str(method))) = (args.first(), args.get(1)) else {
             return Err(Exc::msg("deliver(target, \"method\", ...args) needs a target object and a method name"));
         };
+        self.check_deliverable(o, target, method)?;
+        self.stage_message(o.key(), target, method, &args[2..], who)
+    }
+
+    /// Whether a durable message from `o` (or from `tj:ask`, whose own object it never is) may
+    /// run `method` on `target`.
+    #[cfg(feature = "server")]
+    fn check_deliverable(&self, o: &ObjRef, target: &ObjRef, method: &str) -> Result<(), Exc> {
         if self.is_remote(target) {
             return Err(Exc::msg(format!("cannot deliver() to remote replica {}; use await target.{method}(...) instead", target.key())));
         }
@@ -675,20 +683,60 @@ impl Runtime {
             return Err(Exc::msg(format!("deliver() target {} must be an @server object", target.key())));
         }
         let (_, private) = self.method(target.class, method)?;
-        if private && target.as_ref() != o.as_ref() {
+        if private && target != o {
             return Err(Exc::msg(format!("'{method}' is private to {}", target.class_name)));
         }
+        Ok(())
+    }
+
+    /// `tj:ask` only: the object an answer goes to is kept as its key, `"Order/o1"`, until the
+    /// answer comes, as a handle does not outlive a restart. Without a `value`, checks that
+    /// `method` can be delivered to the handle `target` and returns its key; with one, sends
+    /// the value to the object that key names, as a durable message. Only a handle starts one,
+    /// so a name that came from data never becomes a target. With `null` and a number, runs
+    /// `method` on the asking record itself after that many milliseconds.
+    ///
+    /// Neither runs as a person: an `ask` made for an answer would be the answerer's, and a
+    /// timer of whoever asked would go when they are erased. An answer comes from outside, so
+    /// what it starts is the server's without its rights: `invoke`, and so an agent, may do
+    /// there only what the rules let any caller do.
+    #[cfg(feature = "server")]
+    pub(crate) fn callback(&mut self, from: &Rc<ObjRef>, target: &Value, method: &str, value: Option<&Value>) -> Result<Value, Exc> {
+        let to = match (target, value) {
+            (Value::Null, Some(delay)) => {
+                let name = Value::str(method);
+                return self.schedule_alarm(from, &[name.clone(), delay.clone(), name], &Who::System);
+            }
+            (Value::Obj(o), None) => {
+                let def = &self.program.objects[o.class as usize];
+                if def.methods.get(method).is_some_and(|m| m.allow.is_some()) {
+                    return Err(Exc::msg(format!("{}.{method} has @allow, so callers could forge an answer; give answers a method without it", def.name)));
+                }
+                o.clone()
+            }
+            (Value::Str(key), Some(_)) => self.resolve_object(key).map_err(Exc::msg)?,
+            (other, _) => return Err(Exc::msg(format!("an answer goes to an @server object, such as `this`, not {}", other.type_name()))),
+        };
+        self.check_deliverable(from, &to, method)?;
+        if let Some(value) = value {
+            self.stage_message(from.key(), &to, method, std::slice::from_ref(value), &Who::Remote { id: "system".into(), roles: Rc::from([]) })?;
+        }
+        Ok(Value::str(&to.key()))
+    }
+
+    #[cfg(feature = "server")]
+    fn stage_message(&mut self, from: String, target: &ObjRef, method: &str, args: &[Value], who: &Who) -> Result<(), Exc> {
         if self.messages.len() + self.staged_messages.len() >= MAX_PENDING_MESSAGES {
             return Err(Exc::msg("too many pending durable messages; try again shortly"));
         }
-        let json_args = args[2..]
+        let json_args = args
             .iter()
             .map(Value::to_json)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| Exc::msg(format!("deliver arguments: {e}")))?;
         let msg = DurableMessage {
             id: self.new_message_id(),
-            from: o.key(),
+            from,
             to: target.key(),
             method: method.to_string(),
             args: json_args,
@@ -1099,12 +1147,13 @@ impl Runtime {
         }
     }
 
-    /// Checks every modified, owned object in `self.touched` against `self.max_object_bytes`.
+    /// Checks that every modified, owned object in `self.touched` can be saved, and its size
+    /// against `self.max_object_bytes`.
     /// Shrinking or erasing an already-oversized object (even when a device `Idempotency-Key`
     /// `CallRecord` makes the wrapper slightly larger while `state` strictly shrinks) is always allowed.
     #[cfg(feature = "server")]
     pub(crate) fn check_touched_object_sizes(&self) -> Result<(), String> {
-        if self.max_object_bytes == 0 {
+        if self.max_object_bytes == 0 && !self.server {
             return Ok(());
         }
         for key in &self.touched {
@@ -1112,7 +1161,11 @@ impl Runtime {
             if inst.remote {
                 continue;
             }
-            let Ok(state_val) = Value::Rec(inst.state.clone().into()).to_json() else { continue };
+            // State that cannot be saved fails the call, so nobody is told it worked.
+            let state_val = Value::Rec(inst.state.clone().into()).to_json().map_err(|e| format!("{}: object state must be data ({e})", inst.handle.key()))?;
+            if self.max_object_bytes == 0 {
+                continue;
+            }
             let state_len = state_val.to_string().len();
             let Json::Object(state) = state_val else { continue };
             let record = Stored { state, alarms: inst.alarms.clone(), seq: inst.seq, calls: inst.calls.clone(), created: inst.created, changed: inst.changed };

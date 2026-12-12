@@ -455,7 +455,8 @@ impl Compiler {
                 self.error(Diagnostic::new(format!("\"self\" is the person whose id {} holds, so it needs a `string`", f.name), a.span).hint(format!("declare it as `{}: string = \"\"`, set to caller.id", f.name)));
             } else if &**w == "anyone" && pii {
                 self.error(Diagnostic::new(format!("{} is personal data and cannot be read by anyone", f.name), a.span).hint("name who may read it, e.g. @read(\"owner\", \"staff\")"));
-            } else if !reaches {
+            // tj:ask names people in records nobody reads, so that erasing them clears the names.
+            } else if !reaches && !self.file_names.get(self.file as usize).is_some_and(|f| f == "tj:ask") {
                 let who = if &**w == "self" { "the person it names".to_string() } else { format!("\"{w}\"") };
                 self.error(Diagnostic::new(format!("{who} cannot read {} at all, so this rule never shows them {}", o.name, f.name), a.span).hint(format!("add {} to {}'s @read, or leave it out here", if &**w == "self" { "\"signedIn\"" } else { w }, o.name)));
             }
@@ -1004,6 +1005,9 @@ impl Compiler {
     fn load_var(&mut self, name: &str, span: Span) {
         if let Some(Var::Global { .. }) = self.resolve(name) {
             self.check_imported(name, span);
+            if name == "__callback" && !self.file_names.get(self.file as usize).is_some_and(|f| f == "tj:ask") {
+                self.error(Diagnostic::new("`__callback()` is for tj:ask", span).hint("import { ask } from \"tj:ask\" and pass it the object and method its answer goes to"));
+            }
             if matches!(name, "plugin" | "invoke") && self.source == Source::User && !self.file_names.get(self.file as usize).is_some_and(|f| f.starts_with("tj:")) {
                 self.error(Diagnostic::new(format!("`{name}()` is for plugin modules"), span).hint("import the plugin's functions instead, e.g. import { complete } from \"tj:ai\""));
             }
