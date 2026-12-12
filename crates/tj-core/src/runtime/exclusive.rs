@@ -252,7 +252,7 @@ impl Runtime {
             let r = self.ready.remove(0);
             let mut f = r.fiber;
             let chain = f.chain;
-            let mark = self.turn_mark();
+            let mark = self.goes_on(&f);
             self.ran_code = true;
             let result = self.run(&mut f);
             self.settle(f, r.reply, result, mark);
@@ -287,7 +287,7 @@ impl Runtime {
                     self.flush();
                 }
                 let mut f = w.fiber;
-                let mark = self.turn_mark();
+                let mark = self.goes_on(&f);
                 self.ran_code = true;
                 let r = self.unwind(&mut f, Exc::busy(why)).and_then(|()| self.run(&mut f));
                 self.settle(f, w.reply, r, mark);

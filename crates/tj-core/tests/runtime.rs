@@ -5706,6 +5706,7 @@ const BUSY: &str = r#"
   @allow("anyone") turn(to: string, t: string) { this.deliver(Box.get(to), "putTurn", t) }
   @exclusive putTurn(t: string) { this.got.push(t) }
   @allow("anyone") @exclusive async hold() { await fetch("https://x.test/"); this.total += 1 }
+  @allow("anyone") async after(t: string) { const list = this.got; await fetch("https://x.test/"); list.push(t) }
   @allow("anyone") later(t: string) { this.schedule(3000, "put", t) }
   @allow("anyone") end() { if (this.got.length > 0) { this.delete() } }
 }"#;
@@ -5759,13 +5760,14 @@ fn busy_server(seed: u64, max_objects: usize, restarts: bool) -> (Vec<String>, V
         now += 400.0;
         disk.1.set(if roll(3) == 0 { seed * 1000 + step } else { 0 });
         let (from, to, text) = (format!("Box/{}", roll(9)), roll(9).to_string(), format!("m{step}"));
-        let (method, args) = match roll(10) {
+        let (method, args) = match roll(12) {
             0 | 1 => ("put", json!([text])),
             2 => ("both", json!([to, text])),
             3 | 4 => ("send", json!([to, text])),
             5 | 6 => ("turn", json!([to, text])),
             7 => ("hold", json!([])),
             8 => ("later", json!([text])),
+            9 | 10 => ("after", json!([text])),
             _ => ("end", json!([])),
         };
         // A stranger's new id makes a full server unload what is idle. The calls compared are
@@ -6145,4 +6147,87 @@ fn old_entries_of_a_shared_list_are_reported_erased_only_once_that_is_saved() {
     let out = rt.handle(1.6 * DAY, Input::Tick);
     assert_eq!(erased_outputs(&out), [("Day/mon#bookers".into(), "retention: 1 entries".into())]);
     assert!(!disk.0.0.borrow().data["Day/mon"].contains("user:ana"));
+}
+
+#[test]
+fn a_change_made_after_a_wait_is_saved() {
+    let src = r#"@server @read("anyone") object Cart {
+  items: string[] = []
+  @allow("anyone") add(t: string) { this.items.push(t) }
+  @allow("anyone") async check(t: string) {
+    const list = this.items
+    await fetch("https://x.test/")
+    list.push(t)
+  }
+  @allow("anyone") async turn(t: string) {
+    const list = this.items
+    Cart.get("busy").wait()
+    list.push(t)
+  }
+  @exclusive wait() { }
+  @allow("anyone") @exclusive async hold() { await fetch("https://x.test/") }
+}
+@server object Job {
+  n: number = 1
+  async end() { this.delete(); await fetch("https://x.test/") }
+}"#;
+    let store = Shared::default();
+    let boot = |now: f64| boot_as(src, store.clone(), now, true).0;
+    let mut rt = boot(0.0);
+    let call = |id: &str, method: &str, args: Json| Input::Call { object: format!("Cart/{id}"), method: method.into(), args: args.as_array().unwrap().clone(), reply: Some(1), call: None, caller: who("", &[]) };
+    let ok = || json!({ "status": 200, "headers": {}, "body": "" });
+    let items = |rt: &mut Runtime, id: &str| state(rt, 9.0, &format!("Cart/{id}"))["items"].clone();
+
+    let id = fetches(&rt.handle(1.0, call("a", "check", json!(["x"]))))[0];
+    rt.handle(2.0, answered(id, ok()));
+    let held = fetches(&rt.handle(3.0, call("busy", "hold", json!([]))))[0];
+    rt.handle(4.0, call("b", "turn", json!(["y"])));
+    rt.handle(5.0, answered(held, ok()));
+    // A call that failed after its wait changed nothing, so it does not disturb one still waiting.
+    rt.handle(6.0, call("c", "add", json!(["first"])));
+    let one = fetches(&rt.handle(6.0, call("c", "check", json!(["z"]))))[0];
+    let two = fetches(&rt.handle(6.0, call("c", "check", json!(["lost"]))))[0];
+    rt.handle(7.0, Input::EffectDone { id: two, ok: None, error: Some("offline".into()), field: None, unreachable: false });
+    rt.handle(8.0, answered(one, ok()));
+    // One deleted before the wait stays deleted.
+    let end = Input::Call { object: "Job/d".into(), method: "end".into(), args: vec![], reply: Some(1), call: None, caller: Some(Caller::trusted()) };
+    let id = fetches(&rt.handle(8.0, end))[0];
+    rt.handle(8.0, answered(id, ok()));
+    assert!(!store.0.borrow().data.contains_key("Job/d"));
+
+    let mut again = boot(9.0);
+    for (id, want) in [("a", json!(["x"])), ("b", json!(["y"])), ("c", json!(["first", "z"]))] {
+        assert_eq!(items(&mut rt, id), want, "{id}");
+        assert_eq!(items(&mut again, id), want, "{id} after a restart");
+    }
+}
+
+#[test]
+fn a_message_tried_again_calls_another_server_once() {
+    let src = r#"@server @read("anyone") object Ledger {
+  sum: number = 0
+  @allow("anyone") add(n: number) { this.sum += n }
+}
+@server @read("anyone") object Order {
+  paid: boolean = false
+  @allow("anyone") pay(n: number) { this.deliver(Order.get("o1"), "settle", n) }
+  settle(n: number) { this.paid = true; Ledger.get("main").add(n) }
+}"#;
+    let store = Flaky::default();
+    let opts = Options { server: true, render: false, remote_classes: vec!["Ledger".into()], ..Options::new(0.0, 7) };
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), opts).unwrap().0;
+    rt.handle(0.0, Input::Entropy { bytes: "aa".repeat(32) });
+    *store.3.borrow_mut() = "Order/o1".into();
+    call_as(&mut rt, 1.0, "Order/from", "pay", json!([5]), who("", &[])).unwrap();
+    for t in [2000.0, 5000.0, 10_000.0] {
+        rt.handle(t, Input::Tick);
+    }
+    let queued = || store.0.0.borrow().data.get("tj:outbox").map_or(0, |text| text.matches("\"Ledger/main\"").count());
+    assert_eq!(queued(), 0, "nothing was saved, so nothing is asked of the other server");
+    store.3.borrow_mut().clear();
+    for t in [30_000.0, 30_001.0] {
+        rt.handle(t, Input::Tick);
+    }
+    assert_eq!(state(&mut rt, 30_002.0, "Order/o1")["paid"], json!(true));
+    assert_eq!(queued(), 1);
 }

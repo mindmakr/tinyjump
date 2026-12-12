@@ -1554,8 +1554,12 @@ impl Runtime {
             .map(|s| (s.calls, s.alarms, s.created, s.changed))
             .unwrap_or_default();
         let Some(inst) = self.instances.get_mut(key) else { return };
-        let restored = fresh.borrow().clone();
-        *inst.state.borrow_mut() = restored;
+        // Unchanged, it keeps its lists and records: another call that waits may hold one.
+        let json = |s: &Rc<RefCell<Record>>| Value::Rec(s.clone().into()).to_json().ok();
+        if json(&inst.state) != json(&fresh) {
+            let restored = fresh.borrow().clone();
+            *inst.state.borrow_mut() = restored;
+        }
         inst.calls = calls;
         inst.created = created;
         inst.changed = changed;

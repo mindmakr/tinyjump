@@ -863,6 +863,19 @@ impl Runtime {
         self.settle(f, reply, r, mark);
     }
 
+    /// Starts the next turn of a call that waited. It may change a list it took from its object
+    /// before (`this.items.push(await ...)`) without reading the field again, so those objects
+    /// are checked for changes when the turn ends. One without a record was deleted before the
+    /// call waited, and stays so.
+    pub(crate) fn goes_on(&mut self, f: &Fiber) -> TurnMark {
+        for o in f.frames.iter().filter_map(|fr| fr.this.as_ref()) {
+            if !self.inst(o).saved.is_empty() {
+                self.touch(o);
+            }
+        }
+        self.turn_mark()
+    }
+
     #[inline(never)]
     fn rollback_queued(&mut self, mark: TurnMark) {
         self.rollback_turn(mark.out);
@@ -927,6 +940,9 @@ impl Runtime {
                     self.ran(&mut f, saved);
                     #[cfg(feature = "server")]
                     if !saved {
+                        // The calls it queued were part of the change; a message queues them again.
+                        self.invocations.truncate(mark.inv);
+                        self.rollback_outbox(mark.outbox);
                         self.deliver_again(f.message.take());
                     }
                     match reply {
@@ -1034,7 +1050,7 @@ impl Runtime {
             if !self.touched.is_empty() {
                 self.flush();
             }
-            let mark = self.turn_mark();
+            let mark = self.goes_on(&f);
             self.ran_code = true;
             let r = match error {
                 Some(e) => {
