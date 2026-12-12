@@ -4,7 +4,7 @@
 pub mod access;
 mod calls;
 pub(crate) mod exclusive;
-mod objects;
+pub(crate) mod objects;
 pub mod protocol;
 mod render;
 mod privacy;
@@ -201,6 +201,9 @@ impl Ord for Timer {
     }
 }
 
+/// What a caller is told when the disk refused the change; nothing happened.
+pub(crate) const NOT_SAVED: &str = "the change could not be saved; try again";
+
 pub struct Runtime {
     pub(crate) program: Rc<Program>,
     pub(crate) globals: Vec<Value>,
@@ -261,6 +264,7 @@ pub struct Runtime {
     #[cfg(feature = "server")]
     pub(crate) remote_classes: std::collections::HashSet<u16>,
     explain: bool,
+    #[cfg(feature = "server")]
     max_objects: usize,
     #[cfg(feature = "server")]
     max_object_bytes: usize,
@@ -296,6 +300,13 @@ pub struct Runtime {
     /// Alarms already fired and consumed during the current turn: kept removed even if the
     /// alarm handler throws or fails an `@invariant`, so a failing alarm never re-fires forever.
     pub(crate) consumed_alarms: Vec<((u16, Rc<str>), u64)>,
+    /// Objects whose record on disk is not what memory holds, after a failed save: they stay
+    /// loaded until it is.
+    #[cfg(feature = "server")]
+    unsure: std::collections::HashSet<(u16, Rc<str>)>,
+    /// When `unload_idle` may look through every object again.
+    #[cfg(feature = "server")]
+    unload_after: f64,
     /// True while evaluating an `@invariant` method (forbids state mutation and I/O).
     pub(crate) in_invariant: bool,
     /// Active BCP-47 locale tag for `t()` translations (default `"en"`, or `"pseudo"`).
@@ -387,6 +398,7 @@ impl Runtime {
             #[cfg(feature = "server")]
             remote_classes,
             explain: opts.explain,
+            #[cfg(feature = "server")]
             max_objects: opts.max_objects,
             #[cfg(feature = "server")]
             max_object_bytes: opts.max_object_bytes,
@@ -410,6 +422,10 @@ impl Runtime {
             next_message_id: 0,
             secret: None,
             consumed_alarms: Vec::new(),
+            #[cfg(feature = "server")]
+            unsure: std::collections::HashSet::new(),
+            #[cfg(feature = "server")]
+            unload_after: 0.0,
             in_invariant: false,
             locale: Rc::from("en"),
             outputs: Vec::new(),
@@ -792,7 +808,7 @@ impl Runtime {
 
     /// Who a `call` or `get` comes from, after the access rules and the object cap; or the
     /// refusal. Checked before anything is loaded.
-    fn admit(&self, object: &str, method: Option<&str>, caller: Option<protocol::Caller>) -> Result<Who, (u16, String)> {
+    fn admit(&mut self, object: &str, method: Option<&str>, caller: Option<protocol::Caller>) -> Result<Who, (u16, String)> {
         let who = match caller.map(|c| Who::from_caller(&c, self.server)) {
             Some(Who::Local { .. }) | None if !self.server => self.local(),
             Some(who) => who,
@@ -801,7 +817,8 @@ impl Runtime {
         if let Some(why) = self.refusal(object, method, &who) {
             return refused(403, why).map(|_| Who::System);
         }
-        if matches!(who, Who::Remote { .. }) && self.max_objects > 0 && self.instances.len() >= self.max_objects && !self.is_loaded(object) {
+        #[cfg(feature = "server")]
+        if matches!(who, Who::Remote { .. }) && self.max_objects > 0 && self.instances.len() >= self.max_objects && !self.is_loaded(object) && !self.unload_idle() {
             return refused(503, "too many objects are loaded; try again later").map(|_| Who::System);
         }
         Ok(who)
@@ -844,6 +861,19 @@ impl Runtime {
         self.ran_code = true;
         let r = self.run(&mut f);
         self.settle(f, reply, r, mark);
+    }
+
+    /// Starts the next turn of a call that waited. It may change a list it took from its object
+    /// before (`this.items.push(await ...)`) without reading the field again, so those objects
+    /// are checked for changes when the turn ends. One without a record was deleted before the
+    /// call waited, and stays so.
+    pub(crate) fn goes_on(&mut self, f: &Fiber) -> TurnMark {
+        for o in f.frames.iter().filter_map(|fr| fr.this.as_ref()) {
+            if !self.inst(o).saved.is_empty() {
+                self.touch(o);
+            }
+        }
+        self.turn_mark()
     }
 
     #[inline(never)]
@@ -901,15 +931,36 @@ impl Runtime {
         }
         match ok {
             Run::Done(v) => {
-                self.ran(&mut f, true);
-                if reply.is_some() {
-                    self.reply(reply, v.to_json().map_err(|e| (e, None)));
+                let r = v.to_json().map_err(|e| (e, None));
+                // A request's answer waits in `outputs`, where a failed save makes it an error.
+                // Code here that called `invoke` goes on at once, so the save comes first, as it
+                // does when nobody waits and only the report of the run can say it failed.
+                if reply.map_or(true, |id| (INVOKE_REPLY_BASE..CALL_REPLY_BASE).contains(&id)) {
+                    let saved = self.flush_from(mark.out);
+                    self.ran(&mut f, saved);
+                    #[cfg(feature = "server")]
+                    if !saved {
+                        // The calls it queued were part of the change; a message queues them again.
+                        self.invocations.truncate(mark.inv);
+                        self.rollback_outbox(mark.outbox);
+                        self.deliver_again(f.message.take());
+                    }
+                    match reply {
+                        Some(_) if !saved => self.reply_status(reply, 503, NOT_SAVED.into()),
+                        Some(_) => self.reply(reply, r),
+                        None => {}
+                    }
+                } else {
+                    self.ran(&mut f, true);
+                    self.reply(reply, r);
+                    self.flush_from(mark.out);
                 }
-                self.flush_from(mark.out);
                 None
             }
             Run::Await(_) | Run::Blocked(_) if !self.flush_from(mark.out) => {
                 self.abort_turn(&mut f, mark);
+                #[cfg(feature = "server")]
+                self.deliver_again(f.message.take());
                 if reply.is_some() {
                     #[cfg(feature = "server")]
                     {
@@ -920,15 +971,23 @@ impl Runtime {
                             keep
                         });
                     }
-                    self.refuse_start(reply, 503, "the change could not be saved; try again".into());
+                    self.refuse_start(reply, 503, NOT_SAVED.into());
                 }
                 Some(503)
             }
             Run::Await(p) => {
+                #[cfg(feature = "server")]
+                {
+                    f.message = None;
+                }
                 self.waiting.insert(p, (f, reply));
                 None
             }
             Run::Blocked(key) => {
+                #[cfg(feature = "server")]
+                {
+                    f.message = None;
+                }
                 self.park(key, f, reply);
                 None
             }
@@ -991,7 +1050,7 @@ impl Runtime {
             if !self.touched.is_empty() {
                 self.flush();
             }
-            let mark = self.turn_mark();
+            let mark = self.goes_on(&f);
             self.ran_code = true;
             let r = match error {
                 Some(e) => {

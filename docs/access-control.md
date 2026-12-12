@@ -250,9 +250,13 @@ method and a hash of the arguments.
 - **Streams:** at most 8 open per caller (per IP address when anonymous; behind a proxy
   set `TJ_TRUST_PROXY=1` to use `X-Forwarded-For`).
 - **Stream tickets:** at most 1000 pending.
-- **Objects:** at most `TJ_MAX_OBJECTS` loaded at once (default 100,000). Beyond that,
-  remote requests that would create or load another object get `503`, so anonymous
-  callers cannot exhaust memory by inventing ids.
+- **Objects:** at most `TJ_MAX_OBJECTS` loaded at once (default 100,000). A remote request
+  beyond that first unloads the idle ones, which load again when next used. It gets `503`
+  only when the rest are busy: objects with `@every` timers or alarms, in a call, kept in a
+  variable or another object, or holding a list or record that something else also holds (a
+  field set to a module constant, say). So anonymous callers cannot exhaust memory by
+  inventing ids. They can still fill the disk if an `@allow("anyone")` method writes to
+  whatever id it is called on: check the id there, or ask for sign-in.
 - **Read events:** `read` events are coalesced per object for slow clients, and denied
   reads emit nothing.
 

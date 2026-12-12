@@ -280,6 +280,8 @@ Corrections made while building:
   devices: a deleted record would come back with change number 0, and a device that
   reconnects with a higher number would keep its stale copy. A real tombstone protocol is
   not needed for this.
+  Since 2026-12 a full server does unload objects, but only those nothing refers to, and a
+  class that no device can read (no `@read`) and that has no `@every` keeps no blank.
 - **Erase refuses while a call is part way through the object** (409): an awaiting call
   could otherwise write personal data back after the erasure.
 - **The special categories** are health to sexual (article 9) and criminal (article 10);

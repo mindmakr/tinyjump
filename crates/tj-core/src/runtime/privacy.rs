@@ -367,8 +367,7 @@ impl Runtime {
         let before = self.messages.len();
         self.messages.retain(|m| !should_drop(m));
         if self.messages.len() < before {
-            let text = serde_json::to_string(&self.messages).expect("messages serialize");
-            self.store.save(super::objects::MESSAGES_KEY, &text)?;
+            self.save_messages()?;
         }
         Ok(())
     }
@@ -386,7 +385,7 @@ impl Runtime {
         if let Some(text) = self.store.load(ERASURES_KEY)? {
             self.erasures = serde_json::from_str(&text).map_err(|e| format!("{ERASURES_KEY} is damaged ({e}); restore it from a backup"))?;
         }
-        let needed = !self.erasures.is_empty() || self.program.objects.iter().any(|d| d.retain.is_some());
+        let needed = !self.erasures.is_empty() || self.program.objects.iter().any(|d| d.retain.is_some() || d.hold.is_some());
         if needed {
             self.push_timer(self.now, TimerKind::Retain);
         }
@@ -400,15 +399,19 @@ impl Runtime {
             for (class, _, _, at) in self.shared_lists() {
                 let Some(r) = self.program.objects[class as usize].retain.filter(|_| at.is_some()) else { continue };
                 match self.take_entries("", Some((class, self.now - r.ms)), true) {
+                    // Reported once it is saved; if not, the entries are back for the next round.
+                    Ok(gone) if !self.flush_from(self.outputs.len()) => drop(gone),
                     Ok(gone) => {
                         for (o, field, entries) in gone {
                             self.outputs.push(Output::Erased { object: format!("{}#{field}", o.key()), reason: format!("retention: {} entries", entries.len()), forget: false });
                         }
                     }
-                    Err(e) => self.outputs.push(Output::Error { message: format!("retention could not check {}: {e}", self.program.objects[class as usize].name), trace: Vec::new() }),
+                    Err(e) => {
+                        self.flush();
+                        self.outputs.push(Output::Error { message: format!("retention could not check {}: {e}", self.program.objects[class as usize].name), trace: Vec::new() });
+                    }
                 }
             }
-            self.flush();
         }
         if self.retain_queue.is_empty() {
             // Whole objects that are one person's; lists of several people's are swept above.
@@ -497,19 +500,22 @@ impl Runtime {
             let o = self.instance(class, id).map_err(|e| e.message())?;
             let fresh = self.defaults(class).map_err(|e| e.message())?;
             self.reset(&o, fresh);
+            if !self.flush_from(self.outputs.len()) {
+                return Err("the blank could not be saved; the next round tries again".into());
+            }
         } else {
             self.write_blank(class, key)?;
         }
         let reason = if waiting.is_some() { "erase after hold" } else { "retain" };
         if waiting.is_some() {
             self.erasures.remove(key);
-            self.save_erasures()?;
         }
         // The person was erased earlier; when nothing of theirs is held any more, the audit
         // log forgets them too. Retention alone does not: the person may still be active.
         let forget = waiting.is_some() && !self.erasures.keys().any(|k| k.split_once('/').is_some_and(|(_, i)| i == id));
         self.outputs.push(Output::Erased { object: key.to_string(), reason: reason.into(), forget });
-        Ok(())
+        // If the list is not saved, a restart finds the object blank and drops it from the list.
+        if waiting.is_some() { self.save_erasures() } else { Ok(()) }
     }
 
     /// Writes a blank record for an object that is not loaded, with a new change number so
@@ -519,8 +525,12 @@ impl Runtime {
         let Json::Object(state) = Value::Rec(self.defaults(class).map_err(|e| e.message())?.into()).to_json()? else { unreachable!("state is a record") };
         self.change_seq += 1;
         let seq = self.change_seq;
-        let record = serde_json::json!({ "state": state, "seq": seq });
-        self.store.save(key, &record.to_string())?;
+        if self.forgets_deleted(class) {
+            self.store.remove(key)?;
+        } else {
+            let record = serde_json::json!({ "state": state, "seq": seq });
+            self.store.save(key, &record.to_string())?;
+        }
         self.store.save("tj:seq", &seq.to_string())?;
         // Replicas hear of it as a deletion, like any erasure.
         self.outputs.push(Output::Changed { object: key.to_string(), state: Json::Null, seq });
