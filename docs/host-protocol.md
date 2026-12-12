@@ -282,6 +282,9 @@ Every snapshot also carries `stats`, the runtime statistics:
 `tj serve` (and `tj dev`, except `TJ_RATE_LIMIT` which defaults to `0` / off in `tj dev`)
 also enforces configurable operational guardrails:
 
+- **Nesting limits:** arguments from a remote caller, or from a model through `invoke`, may
+  nest 64 levels; deeper ones return `400` before the method runs. A server object's state
+  may nest 120; a call that would save more returns `413` and changes nothing.
 - **Per-object size cap (`TJ_MAX_OBJECT_BYTES`, default `262144` / 256 KB; `0` disables):**
   checked atomically before committing a turn; growth past the cap rolls back the turn and
   returns `413`, while shrinking or erasing an already-oversized object is always allowed.

@@ -96,7 +96,7 @@ answer, a tell and a post:
 5. **`target.method` runs as the server, without its rights.** `caller` is
    `{ id: "system", roles: [] }`, and `a.from` says who answered. As an answer comes from
    outside, an agent (`tj:agent`) started there can only call methods open to anyone signed
-   in. Also, an `ask` made there, to try the next supplier, say, is the server's: its
+   in (or to the owner of an object whose id is `system`, so use no such id). Also, an `ask` made there, to try the next supplier, say, is the server's: its
    answer goes to its target only, and the recipient sees it is from `"system"`. A method
    that does not exist, is private, or has `@allow` (callers could forge an answer) fails the
    `ask` itself, not the answer. Keep the method's name while asks are waiting: after a
