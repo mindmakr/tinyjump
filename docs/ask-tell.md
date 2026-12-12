@@ -93,8 +93,10 @@ answer, a tell and a post:
    refuses it, as export and erasure could not find it in someone else's inbox. Send an id,
    and let the recipient read the rest from an object whose `@read` rule admits them.
    Choosing who to write to from personal data needs `reveal`, as everywhere else.
-5. **`target.method` runs as the server** (`caller.id` is `"system"`), and `a.from` says who
-   answered. So an `ask` made there, to try the next supplier, say, is the server's: its
+5. **`target.method` runs as the server, without its rights.** `caller` is
+   `{ id: "system", roles: [] }`, and `a.from` says who answered. As an answer comes from
+   outside, an agent (`tj:agent`) started there can only call methods open to anyone signed
+   in. Also, an `ask` made there, to try the next supplier, say, is the server's: its
    answer goes to its target only, and the recipient sees it is from `"system"`. A method
    that does not exist, is private, or has `@allow` (callers could forge an answer) fails the
    `ask` itself, not the answer. Keep the method's name while asks are waiting: after a
@@ -107,7 +109,8 @@ answer, a tell and a post:
 7. **Spread out large numbers of deadlines.** Each expiry is several disk saves, one after
    another. On Windows, 500 asks ending at the same moment held up other requests for 17
    seconds, and 2,000 for 38; after downtime, the server opens only once overdue asks have
-   ended.
+   ended. Exporting or erasing a person reads every ask record of the last 90 days: 21 to 48
+   ms with 5,000 of them.
 
 ## How it is built
 
@@ -152,4 +155,6 @@ In `crates/tj-core/tests/runtime.rs`, run with the size limit servers use:
 9. Erasing a person empties their inboxes and keeps them empty. Erasing who asked still
    tells the waiting object, and leaves no record naming them.
 10. An `ask` made from an answer is the server's, and a caught error leaves nothing behind.
-11. Data too deeply nested to be loaded again is refused, here and in any object.
+    An agent started from an answer has no more rights than any caller.
+11. Data too deeply nested to be loaded again is refused, here and in any object, and an
+    answer that was accepted can be wrapped by its target and exported.

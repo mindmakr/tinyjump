@@ -305,6 +305,18 @@ pub struct Runtime {
     stats: stats::Table,
 }
 
+/// How deep arguments from outside may nest: about half of what state may, so that an app can
+/// wrap what it was sent in records of its own and still save it.
+const MAX_ARG_DEPTH: usize = 64;
+
+fn nests_within(v: &Json, levels: usize) -> bool {
+    match v {
+        Json::Array(a) => levels > 0 && a.iter().all(|v| nests_within(v, levels - 1)),
+        Json::Object(m) => levels > 0 && m.values().all(|v| nests_within(v, levels - 1)),
+        _ => true,
+    }
+}
+
 impl Runtime {
     /// Runs the program's top-level code, restores objects with timers, and renders.
     pub fn boot(program: Program, store: Box<dyn Store>, opts: Options) -> Result<(Runtime, Vec<Output>), BootError> {
@@ -800,6 +812,9 @@ impl Runtime {
         let class = object.split_once('/').and_then(|(c, _)| self.program.object(c))?;
         let m = self.program.objects[class as usize].methods.get(method)?;
         let def = &self.program.objects[class as usize];
+        if !args.iter().all(|a| nests_within(a, MAX_ARG_DEPTH)) {
+            return Some(format!("{}.{method}: arguments are nested more than {MAX_ARG_DEPTH} levels deep", def.name));
+        }
         crate::vm::program::check_args(&m.params, args).err().map(|e| format!("{}.{method}: {e}", def.name))
     }
 

@@ -279,7 +279,7 @@ from `@server` methods, behind your own `@allow`:
 import { ask, tell, post, askState, Answer, AskInbox } from "tj:ask"
 // Waits up to an hour; then, or when answered, this.answered(answer) runs.
 const id = ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered")
-// No @allow on it, or ask() refuses. It runs as the server: a.from says who answered.
+// No @allow on it, or ask() refuses. a.from says who answered; caller is "system", no roles.
 answered(a: Answer) { if (a.decision === "yes") { ... } }  // "yes", "no", "abstain", "expired"
 askState(id)                                               // also "pending"; null: no such ask
 tell(["user:ana", "key:agent"], "Order ready", { link: "https://..." })   // no answer

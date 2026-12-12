@@ -693,17 +693,19 @@ impl Runtime {
     /// answer comes, as a handle does not outlive a restart. Without a `value`, checks that
     /// `method` can be delivered to the handle `target` and returns its key; with one, sends
     /// the value to the object that key names, as a durable message. Only a handle starts one,
-    /// so a name that came from data never becomes a target. A number instead of a target runs
+    /// so a name that came from data never becomes a target. With `null` and a number, runs
     /// `method` on the asking record itself after that many milliseconds.
     ///
-    /// Both run as the server: as the person who answered, an `ask` made there would be
-    /// theirs, and a timer of the person who asked would go when they are erased.
+    /// Neither runs as a person: an `ask` made for an answer would be the answerer's, and a
+    /// timer of whoever asked would go when they are erased. An answer comes from outside, so
+    /// what it starts is the server's without its rights: `invoke`, and so an agent, may do
+    /// there only what the rules let any caller do.
     #[cfg(feature = "server")]
     pub(crate) fn callback(&mut self, from: &Rc<ObjRef>, target: &Value, method: &str, value: Option<&Value>) -> Result<Value, Exc> {
         let to = match (target, value) {
-            (Value::Num(_), None) => {
+            (Value::Null, Some(delay)) => {
                 let name = Value::str(method);
-                return self.schedule_alarm(from, &[name.clone(), target.clone(), name], &Who::System);
+                return self.schedule_alarm(from, &[name.clone(), delay.clone(), name], &Who::System);
             }
             (Value::Obj(o), None) => {
                 let def = &self.program.objects[o.class as usize];
@@ -717,7 +719,7 @@ impl Runtime {
         };
         self.check_deliverable(from, &to, method)?;
         if let Some(value) = value {
-            self.stage_message(from.key(), &to, method, std::slice::from_ref(value), &Who::System)?;
+            self.stage_message(from.key(), &to, method, std::slice::from_ref(value), &Who::Remote { id: "system".into(), roles: Rc::from([]) })?;
         }
         Ok(Value::str(&to.key()))
     }

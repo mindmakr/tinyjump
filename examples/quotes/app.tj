@@ -43,14 +43,13 @@ object Draft {
   item: string = ""
   quantity: string = "50"
   supplier: string = ""
-  price: string = ""
-  message: string = ""
+  prices: any = {}   // what is typed for each ask, by its id
   error: string = ""
 
   setItem(t: string) { this.item = t }
   setQuantity(t: string) { this.quantity = t }
   setSupplier(t: string) { this.supplier = t }
-  setPrice(t: string) { this.price = t }
+  setPrice(id: string, t: string) { this.prices[id] = t }
 
   async send() {
     try {
@@ -62,10 +61,10 @@ object Draft {
 
   async answer(id: string, decision: string) {
     try {
-      const price = parseFloat(this.price)
+      const price = parseFloat(this.prices[id] ?? "")
       if (decision === "yes") { check(price > 0, "price", "Give a price") }
       await AskInbox.get(caller.id).respond(id, decision, "", decision === "yes" ? { price } : null)
-      this.price = ""
+      this.prices[id] = ""
       this.error = ""
     } catch (e) { this.error = e.message }
   }
@@ -94,7 +93,7 @@ function Selling() {
     {AskInbox.get(caller.id).list.map(a => <Column key={a.id} gap={8}>
       <Text>{a.summary}</Text>
       <Row gap={8}>
-        <Input id={`price-${a.id}`} grow={1} value={draft.price} placeholder="Price" type="number" onChange={(t) => draft.setPrice(t)} />
+        <Input id={`price-${a.id}`} grow={1} value={draft.prices[a.id] ?? ""} placeholder="Price" type="number" onChange={(t) => draft.setPrice(a.id, t)} />
         <Button id={`yes-${a.id}`} onPress={() => draft.answer(a.id, "yes")}>Yes</Button>
         <Button id={`no-${a.id}`} onPress={() => draft.answer(a.id, "no")}>No</Button>
       </Row>

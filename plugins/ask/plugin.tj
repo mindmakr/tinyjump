@@ -75,7 +75,7 @@ function askData(data: any): any {
       this.targetClass = key.slice(0, key.indexOf("/"))
       this.method = method
     }
-    __callback(this, ttlMs, "expire")
+    __callback(this, null, "expire", ttlMs)
     inbox.add({ id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until })
   }
 
