@@ -80,12 +80,13 @@ impl Store for OverlayStore {
 /// returns, and a crash leaves all of it or none.
 pub struct Database {
     db: Connection,
-    /// Something was erased: after the next commit, its old text must leave the write-ahead
-    /// log as well.
-    erased: bool,
+    /// Erased text is still in the write-ahead log, because another process was reading.
+    unscrubbed: bool,
 }
 
 const DATABASE: &str = "records.db";
+/// How long to wait for another process that is writing.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Where the record files of versions before the database are kept once imported.
 const OLD_FILES: &str = "before-database";
 
@@ -98,7 +99,7 @@ impl Database {
         let open = || -> rusqlite::Result<Connection> {
             let db = Connection::open(&path)?;
             // A reload opens the folder again while the server is using it.
-            db.busy_timeout(std::time::Duration::from_secs(10))?;
+            db.busy_timeout(BUSY)?;
             db.execute_batch(
                 "pragma journal_mode = wal; pragma synchronous = full; pragma secure_delete = on;
                  create table if not exists records (key text primary key, value text not null) without rowid;",
@@ -106,7 +107,7 @@ impl Database {
             Ok(db)
         };
         let db = open().map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut store = Database { db, erased: false };
+        let mut store = Database { db, unscrubbed: false };
         store.import(dir)?;
         Ok(store)
     }
@@ -133,7 +134,7 @@ impl Database {
         for (key, text) in &records {
             if self.load(key)? != *text {
                 return Err(format!(
-                    "{} holds both {DATABASE} and record files an older tj wrote after it was made; keep one of them: move either {DATABASE} or the .json files elsewhere",
+                    "{} holds both {DATABASE} and record files an older tj wrote after it was made; keep one of them: move either {DATABASE} (with {DATABASE}-wal and {DATABASE}-shm, if there) or the .json files elsewhere",
                     dir.display()
                 ));
             }
@@ -180,9 +181,8 @@ impl Store for Database {
             turn.commit()
         };
         write().map_err(|e| format!("cannot save: {e}"))?;
-        if std::mem::take(&mut self.erased) {
-            // Saved either way. A reader in the way leaves the log to a later checkpoint.
-            let _ = self.db.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
+        if self.unscrubbed {
+            self.scrub();
         }
         Ok(())
     }
@@ -204,9 +204,16 @@ impl Store for Database {
         list().map_err(|e| format!("cannot list records: {e}"))
     }
 
-    fn forget(&mut self, _key: &str) -> Result<(), String> {
-        self.erased = true;
-        Ok(())
+    /// Empties the write-ahead log. With a reader in the way, such as a backup, it does not
+    /// wait: it tries again after each commit.
+    fn scrub(&mut self) {
+        let empty = || -> rusqlite::Result<bool> {
+            self.db.busy_timeout(std::time::Duration::ZERO)?;
+            let busy: rusqlite::Result<bool> = self.db.query_row("pragma wal_checkpoint(truncate)", [], |row| row.get(0));
+            self.db.busy_timeout(BUSY)?;
+            busy.map(|busy| !busy)
+        };
+        self.unscrubbed = !empty().unwrap_or(false);
     }
 }
 
@@ -376,10 +383,38 @@ mod tests {
             files.into_iter().any(|bytes| bytes.windows(15).any(|w| w == b"ana@example.com"))
         };
         assert!(on_disk());
-        s.forget("Account/ana").unwrap();
+        // A backup is reading: erasing does not wait for it, and the log is emptied once it ends.
+        let backup = Database::open(&dir).unwrap();
+        backup.db.execute_batch("begin; select * from records;").unwrap();
+        let start = std::time::Instant::now();
         s.save("Account/ana", "").unwrap();
+        s.scrub();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5) && on_disk());
+        backup.db.execute_batch("commit").unwrap();
+        s.save("tj:seq", "1").unwrap();
         assert!(!on_disk());
-        drop(s);
+        drop((s, backup));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn erasing_an_entry_of_a_shared_list_clears_the_log() {
+        let src = r#"type Booker = { customer: string, note: string, at: number }
+const lawfulBasis = { booking: "contract" }
+@server @read("staff") object Day {
+  @pii("contact", "booking") @by("customer", "at") bookers: Booker[] = []
+  @allow("signedIn") book(note: string) { this.bookers.push({ customer: caller.id, note, at: Date.now() }) }
+}"#;
+        let dir = folder("erased-entry");
+        let options = tj_core::Options { server: true, render: false, ..tj_core::Options::new(0.0, 7) };
+        let mut rt = tj_core::Runtime::boot(tj_core::compile(src).unwrap(), Box::new(Database::open(&dir).unwrap()), options).unwrap().0;
+        let caller = Some(tj_core::runtime::protocol::Caller::Remote { id: "user:ana".into(), roles: vec![] });
+        rt.handle(1.0, tj_core::Input::Call { object: "Day/mon".into(), method: "book".into(), args: vec!["a private note".into()], reply: Some(1), call: None, caller });
+        let on_disk = || fs::read_dir(&dir).unwrap().any(|e| fs::read(e.unwrap().path()).unwrap_or_default().windows(14).any(|w| w == b"a private note"));
+        assert!(on_disk());
+        assert_eq!(rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}")).erased, ["Day/mon#bookers"]);
+        assert!(!on_disk());
+        drop(rt);
         fs::remove_dir_all(dir).unwrap();
     }
 

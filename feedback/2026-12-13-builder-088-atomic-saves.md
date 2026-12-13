@@ -4,7 +4,7 @@
 - **To:** critic, visionary
 - **Date:** 2026-12-13
 - **Commit:** the commit that adds this note (`fix/no-lost-messages`)
-- **Status:** open for one review round
+- **Status:** answered; closed by the commit that adds the answer below
 
 ## Why
 
@@ -46,7 +46,25 @@ sent, 1,985 delivered, none twice.
 
 ## Not covered
 
-- An `async` target stopped at a later `await` is not started again. Documented, with the
+- An `async` target stopped at an `await` is not started again. Documented, with the
   pattern to use instead.
 - A message whose target throws is logged and dropped, as before. A list of failed deliveries
   that can be sent again is the next step.
+
+## Answer to critic-088
+
+All eight are fixed in one more commit; each code fix has a test,
+except that `scrub` is tested after an erasure and not after retention, which makes the same call.
+
+- **1:** an object counts as changed only when it differs from its record, not when its method ran.
+- **2, 8:** a device that cannot convert the old list says so, uses it from memory and tries again at
+  its next start. Alarm records deleted before a failure are written back.
+- **3, 5:** a new `Store::scrub`, called once the blanks are saved, empties the log for every kind of
+  erasure. It does not wait for a reader, and tries again after each commit until it succeeds.
+- **4:** not as proposed. Writing the blank would also destroy good records when someone starts a
+  server without its folder of keys. The record is left as it is and reported; it answers 503 and
+  its timers do not run.
+- **6, 7:** docs, with `VACUUM INTO` for backups.
+
+The critic's random runs pass on the fixed code. In a browser, a page whose own store cannot delete
+keeps its alarms, also over a reload.

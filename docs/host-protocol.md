@@ -139,11 +139,12 @@ server's user only; the web host uses `localStorage`.
 
 - **Keep the data folder on a local disk.** SQLite's write-ahead log does not work over
   network shares.
-- **To back up a running server,** use `sqlite3 <data>/records.db ".backup copy.db"`. Copying
+- **To back up a running server,** use `sqlite3 <data>/records.db "VACUUM INTO 'copy.db'"`. Copying
   the folder is safe only while the server is stopped.
 - **Coming from a version that kept one file per record,** the first start imports the files
   and moves them to `<data>/before-database/`. To go back, stop the server, move them back
-  into `<data>` and move `records.db` away; changes made since are not in them. Delete the
+  into `<data>` and move `records.db`, `records.db-wal` and `records.db-shm` away together
+  (recent changes may be only in the second); changes made since are not in them. Delete the
   folder when you no longer need it: erasing a person does not reach it (`docs/privacy.md`).
 
 A record that exists but cannot be read is an error, never "not found": an object that

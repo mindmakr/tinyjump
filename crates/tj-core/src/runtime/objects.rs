@@ -126,6 +126,18 @@ impl CallRecord {
     }
 }
 
+#[cfg(feature = "server")]
+impl Instance {
+    /// Whether it differs from its stored record. Running one of its methods is no change.
+    pub(crate) fn unsaved(&self) -> bool {
+        let stored: Option<Stored> = serde_json::from_str(&self.saved).ok();
+        let (alarms, calls) = stored.map(|s| (s.alarms, s.calls)).unwrap_or_default();
+        let same = |a, b| serde_json::to_string(&a).ok() == serde_json::to_string(&b).ok();
+        let state = Value::Rec(self.state.clone().into()).to_json().map(|j| j.to_string());
+        self.cleared || state.ok().as_ref() != Some(&self.state_text) || !same((&self.alarms, &self.calls), (&alarms, &calls))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Alarm {
     /// The handle `this.schedule` returned, kept across restarts so `this.unschedule` finds
@@ -1402,6 +1414,12 @@ impl Runtime {
         writes.extend(left.iter().map(|o| (format!("{ALARM_PREFIX}{o}"), None)));
         if let Err(e) = if writes.is_empty() { Ok(()) } else { self.store.commit(&writes) } {
             self.outputs.push(Output::Error { message: format!("could not save {}: {e}", saves.iter().map(|s| self.object_key(&s.key)).collect::<Vec<_>>().join(", ")), trace: Vec::new() });
+            if !self.server {
+                // A device's store deletes one after another: some are gone already.
+                for o in &left {
+                    let _ = self.store.save(&format!("{ALARM_PREFIX}{o}"), "1");
+                }
+            }
             self.undo_turn(mark, &touched, &consumed, &saves);
             return false;
         }
@@ -1542,19 +1560,38 @@ impl Runtime {
             let old: Vec<String> = serde_json::from_str(&text).map_err(|e| read(format!("{OLD_ALARMS_KEY} is damaged ({e}); restore it from a backup")))?;
             let mut writes: Vec<_> = old.iter().map(|o| (format!("{ALARM_PREFIX}{o}"), Some("1".to_string()))).collect();
             writes.push((OLD_ALARMS_KEY.into(), None));
-            self.store.commit(&writes).map_err(read)?;
+            if let Err(e) = self.store.commit(&writes) {
+                if self.server {
+                    return Err(read(e));
+                }
+                // A device with a full store must start all the same: the list stays for the
+                // next start.
+                self.outputs.push(Output::Error { message: format!("could not save the list of alarms: {e}"), trace: Vec::new() });
+                self.alarm_index.extend(old);
+            }
         }
-        self.alarm_index = self.store.keys(ALARM_PREFIX).map_err(read)?.iter().filter_map(|k| k.strip_prefix(ALARM_PREFIX).map(str::to_string)).collect();
+        let listed = self.store.keys(ALARM_PREFIX).map_err(read)?;
+        self.alarm_index.extend(listed.iter().filter_map(|k| k.strip_prefix(ALARM_PREFIX).map(str::to_string)));
         let mut keys: Vec<String> = self.alarm_index.iter().cloned().collect();
         let program = self.program.clone();
         for def in program.objects.iter().filter(|d| d.methods.values().any(|m| m.every.is_some())) {
             keys.extend(self.store.keys(&format!("{}/", def.name)).map_err(read)?);
         }
+        let mut erased = 0;
         for key in keys {
             let Some((class, id)) = key.split_once('/') else { continue };
             if let Some(c) = program.object(class) {
-                self.instance(c, id).map_err(boot_err)?;
+                if let Err(e) = self.instance(c, id) {
+                    // One erased person's record, back from a backup, must not stop the server.
+                    if !self.store.is_erased(&key).map_err(read)? {
+                        return Err(boot_err(e));
+                    }
+                    erased += 1;
+                }
             }
+        }
+        if erased > 0 {
+            self.outputs.push(Output::Error { message: format!("the keys of {erased} stored objects with timers were destroyed, as erasing a person does: they cannot be read and their timers do not run; if nobody was erased, restore the folder of keys"), trace: Vec::new() });
         }
         #[cfg(feature = "server")]
         if self.server {

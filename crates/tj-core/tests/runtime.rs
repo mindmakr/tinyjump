@@ -6562,3 +6562,136 @@ fn the_alarm_and_message_lists_of_an_older_version_are_taken_over() {
     }
     assert_eq!((&state(&mut rt, 2002.0, "Box/a")["got"], &state(&mut rt, 2002.0, "Box/b")["got"]), (&json!(["alarm"]), &json!(["message"])));
 }
+
+#[test]
+fn a_message_whose_method_waits_for_a_busy_object_is_kept_until_it_saves() {
+    let src = r#"@server @read("anyone") object Box {
+  got: string[] = []
+  @allow("anyone") start() { this.deliver(Box.get("b"), "pass") }
+  pass() { Box.get("busy").turn("x") }
+  @exclusive turn(t: string) { this.got.push(t) }
+  @allow("anyone") @exclusive async hold() { await fetch("https://x.test/") }
+}"#;
+    for crash in [true, false] {
+        let store = Flaky::default();
+        let boot = |now: f64| Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(now, 7) }).unwrap().0;
+        let mut rt = boot(0.0);
+        let hold = Input::Call { object: "Box/busy".into(), method: "hold".into(), args: vec![], reply: Some(1), call: None, caller: who("", &[]) };
+        let held = fetches(&rt.handle(1.0, hold))[0];
+        call_as(&mut rt, 2.0, "Box/a", "start", json!([]), who("", &[])).unwrap();
+        rt.handle(3.0, Input::Tick);
+        if crash {
+            rt = boot(10.0);
+        } else {
+            store.1.set(true);
+            rt.handle(4.0, Input::EffectDone { id: held, ok: Some(json!({ "status": 200, "headers": {}, "body": "" })), error: None, field: None, unreachable: false });
+            store.1.set(false);
+        }
+        for now in [11.0, 5000.0, 100_000.0] {
+            rt.handle(now, Input::Tick);
+        }
+        assert_eq!(state(&mut rt, 200_000.0, "Box/busy")["got"], json!(["x"]), "crash: {crash}");
+    }
+}
+
+/// A device's store: one record after another, no room for new ones, or one it cannot delete.
+#[derive(Clone, Default)]
+struct Phone(Shared, Rc<std::cell::Cell<bool>>, Rc<RefCell<String>>);
+
+impl Store for Phone {
+    fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        self.0.load(key)
+    }
+    fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if self.1.get() && !self.0.0.borrow().data.contains_key(key) {
+            return Err("quota".into());
+        }
+        self.0.save(key, value)
+    }
+    fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.keys(prefix)
+    }
+    fn remove(&mut self, key: &str) -> Result<(), String> {
+        if *self.2.borrow() == key {
+            return Err("busy".into());
+        }
+        self.0.remove(key)
+    }
+}
+
+#[test]
+fn a_device_whose_store_fails_starts_and_keeps_its_alarms() {
+    let src = r#"object Box {
+  n: number = 0
+  start() { this.schedule(1000, "put") }
+  put() { this.n += 1 }
+  both() { Box.get("a").delete(); Box.get("b").delete() }
+}"#;
+    let boot = |store: &Phone, now: f64| Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { render: false, ..Options::new(now, 7) });
+    let store = Phone::default();
+    let mut rt = boot(&store, 0.0).unwrap().0;
+    for id in ["a", "b"] {
+        call(&mut rt, 1.0, &format!("Box/{id}"), "start", json!([])).unwrap();
+    }
+    // The second of two alarm records cannot be deleted: neither object is.
+    *store.2.borrow_mut() = "tj:alarm/Box/b".into();
+    assert!(call(&mut rt, 2.0, "Box/c", "both", json!([])).is_err());
+    store.2.borrow_mut().clear();
+
+    // Full, and with the list of an older version.
+    for id in ["a", "b"] {
+        store.0.0.borrow_mut().data.remove(&format!("tj:alarm/Box/{id}")).expect("kept");
+    }
+    store.0.0.borrow_mut().data.insert("tj:alarms".into(), r#"["Box/a","Box/b"]"#.into());
+    store.1.set(true);
+    let (mut rt, out) = boot(&store, 10.0).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(out.iter().any(|o| matches!(o, Output::Error { message, .. } if message.contains("quota"))));
+    store.1.set(false);
+    rt.handle(5000.0, Input::Tick);
+    assert_eq!((state(&mut rt, 5001.0, "Box/a")["n"].clone(), state(&mut rt, 5001.0, "Box/b")["n"].clone()), (json!(1), json!(1)));
+    boot(&store, 6000.0).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(!store.0.0.borrow().data.contains_key("tj:alarms"), "taken over once there is room");
+}
+
+/// A store whose record `Account/ana` is sealed with a key that was destroyed.
+struct Shredded(Shared);
+
+impl Store for Shredded {
+    fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        if key == "Account/ana" { Err("its key was destroyed".into()) } else { self.0.load(key) }
+    }
+    fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.0.save(key, value)
+    }
+    fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.keys(prefix)
+    }
+    fn remove(&mut self, key: &str) -> Result<(), String> {
+        self.0.remove(key)
+    }
+    fn is_erased(&mut self, key: &str) -> Result<bool, String> {
+        Ok(key == "Account/ana")
+    }
+}
+
+#[test]
+fn an_erased_record_back_from_a_backup_does_not_stop_the_server() {
+    let src = r#"const lawfulBasis = { account: "contract" }
+@server @read("owner") object Account {
+  @pii("contact", "account") email: string = ""
+  @allow("owner") set() { this.email = "x"; this.schedule(100000, "put") }
+  put() { this.email = "y" }
+}"#;
+    let store = Shared::default();
+    let mut rt = boot_as(src, store.clone(), 0.0, true).0;
+    for id in ["ana", "bo"] {
+        call_as(&mut rt, 1.0, &format!("Account/{id}"), "set", json!([]), who(id, &[])).unwrap();
+    }
+    let before = store.0.borrow().data.clone();
+    let (mut rt, out) = Runtime::boot(compile(src).unwrap(), Box::new(Shredded(store.clone())), Options { server: true, render: false, ..Options::new(10.0, 7) }).unwrap_or_else(|e| panic!("{}", e.message));
+    assert!(out.iter().any(|o| matches!(o, Output::Error { message, .. } if message.contains("keys of 1 stored"))));
+    assert_eq!(store.0.borrow().data["Account/ana"], before["Account/ana"], "left as it is, in case its key comes back");
+    assert_eq!(call_as(&mut rt, 11.0, "Account/ana", "set", json!([]), who("ana", &[])).unwrap_err().0, Some(503));
+    rt.handle(200_000.0, Input::Tick);
+    assert!(store.0.borrow().data["Account/bo"].contains(r#""email":"y""#), "others' timers run");
+}

@@ -31,6 +31,9 @@ pub trait Store {
     fn forget(&mut self, _key: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Clears erased text out of the store's own working files, such as a database's log.
+    /// Called once the blanks are saved. A store that cannot do it yet does it later.
+    fn scrub(&mut self) {}
     /// Whether the record of `key` cannot be read because its key was destroyed (`forget`):
     /// an erasure that could not finish, or a copy restored from a backup. Any other failure
     /// to read is an error, never this.

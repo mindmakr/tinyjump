@@ -78,6 +78,9 @@ impl Store for SharedStore {
     fn forget(&mut self, key: &str) -> Result<(), String> {
         self.0.borrow_mut().forget(key)
     }
+    fn scrub(&mut self) {
+        self.0.borrow_mut().scrub();
+    }
     fn is_erased(&mut self, key: &str) -> Result<bool, String> {
         self.0.borrow_mut().is_erased(key)
     }

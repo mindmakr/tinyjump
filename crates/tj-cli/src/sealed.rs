@@ -334,6 +334,10 @@ impl<S: Store> Store for Sealed<S> {
         }
     }
 
+    fn scrub(&mut self) {
+        self.inner.scrub();
+    }
+
     fn is_erased(&mut self, key: &str) -> Result<bool, String> {
         let Some(text) = self.inner.load(&self.keys.name(key))? else { return Ok(false) };
         match serde_json::from_str::<Json>(&text).ok().and_then(|e| e["own"].as_str().map(str::to_string)) {

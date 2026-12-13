@@ -267,6 +267,7 @@ impl Runtime {
             // It stopped part way: what is blank already is saved as an erasure.
             self.flush_from(self.outputs.len());
         }
+        self.store.scrub();
         r
     }
 
@@ -298,6 +299,7 @@ impl Runtime {
             self.reset(&o, fresh);
             erased.push(key);
         }
+        let own = erased.len();
         // Their entries in lists of several people's go too. These lists live under the
         // store's own key, not the person's, so backups keep them until those backups expire.
         for (o, field, _) in self.take_entries(subject, None, true).map_err(|e| (503, e))? {
@@ -313,7 +315,7 @@ impl Runtime {
         // blank, under a new key.
         // Entries taken out of shared lists and fields naming them (`Class/id#field`) have no
         // key of their own.
-        for key in erased.iter().filter(|k| !k.contains('#')) {
+        for key in &erased[..own] {
             self.store.forget(key).map_err(|e| (503, format!("could not destroy the key of {key}: {e}; the erasure is not complete; try again")))?;
         }
         if !self.flush_from(0) {
@@ -399,6 +401,7 @@ impl Runtime {
 
     /// One step of the sweep: up to `SWEEP_BATCH` objects; a new round every hour.
     pub(crate) fn retain_step(&mut self) {
+        let before = self.outputs.len();
         // Entries of lists of several people's whose own time ran out, checked once a round.
         if self.retain_queue.is_empty() {
             for (class, _, _, at) in self.shared_lists() {
@@ -450,6 +453,9 @@ impl Runtime {
             if let Err(e) = self.retain_check(&key) {
                 self.outputs.push(Output::Error { message: format!("retention could not erase {key}: {e}"), trace: Vec::new() });
             }
+        }
+        if self.outputs[before..].iter().any(|o| matches!(o, Output::Erased { .. })) {
+            self.store.scrub();
         }
         // The next batch waits for the next tick, so requests are answered in between.
         let next = if self.retain_queue.is_empty() { self.now + SWEEP_EVERY } else { self.now + 1.0 };

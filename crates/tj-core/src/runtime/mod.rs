@@ -1020,7 +1020,7 @@ impl Runtime {
     /// Whether the turn that began at `mark` has anything to save, send or run.
     #[cfg(feature = "server")]
     fn changed_since_mark(&self, mark: TurnMark) -> bool {
-        !self.touched.is_empty() || !self.staged_messages.is_empty() || self.outputs.len() > mark.out || self.invocations.len() > mark.inv || self.outbox_len() > mark.outbox
+        self.touched.iter().any(|k| self.instances.get(k).is_some_and(objects::Instance::unsaved)) || !self.staged_messages.is_empty() || self.outputs.len() > mark.out || self.invocations.len() > mark.inv || self.outbox_len() > mark.outbox
     }
 
     /// Forgets the message of a call that goes on waiting, once the store has let it go.
