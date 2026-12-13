@@ -6695,3 +6695,153 @@ fn an_erased_record_back_from_a_backup_does_not_stop_the_server() {
     rt.handle(200_000.0, Input::Tick);
     assert!(store.0.borrow().data["Account/bo"].contains(r#""email":"y""#), "others' timers run");
 }
+
+const ROOMS: &str = r#"@server @read("member", "staff") object Room {
+  members: string[] = []
+  log: string[] = []
+  @allow("signedIn") open() { check(this.members.length === 0, "members", "taken"); this.members.push(caller.id) }
+  @allow("member") add(who: string) { this.members.push(who) }
+  @allow("member") leave() { this.members = this.members.filter(m => m !== caller.id) }
+  @allow("member") say(text: string) { this.log.push(text) }
+}
+@server @read("signedIn") object Party {
+  members: string[] = []
+  title: string = "Party"
+  @read("member") address: string = ""
+  @allow("signedIn") host(at: string) { this.address = at; this.members.push(caller.id) }
+}"#;
+
+#[test]
+fn only_members_read_and_call() {
+    let store = Flaky::default();
+    let opts = || Options { server: true, render: false, explain: false, ..Options::new(0.0, 7) };
+    let mut rt = Runtime::boot(compile(ROOMS).unwrap(), Box::new(store.clone()), opts()).unwrap().0;
+    let (ana, bo, anon) = (who("user:ana", &[]), who("user:bo", &[]), who("", &[]));
+    let get = |rt: &mut Runtime, key: &str, caller: Option<Caller>| reply(&rt.handle(2.0, Input::Get { object: key.into(), reply: Some(1), caller }));
+    call_as(&mut rt, 1.0, "Room/r", "open", json!([]), ana.clone()).unwrap();
+    call_as(&mut rt, 1.0, "Room/r", "say", json!(["hi"]), ana.clone()).unwrap();
+    assert!(call_as(&mut rt, 1.0, "Room/r", "open", json!([]), bo.clone()).is_err());
+
+    // Loaded or not, the answer is the same, and no room looks like another's.
+    for restarted in [false, true] {
+        if restarted {
+            rt = Runtime::boot(compile(ROOMS).unwrap(), Box::new(store.clone()), opts()).unwrap().0;
+        }
+        let refusal = get(&mut rt, "Room/r", bo.clone()).unwrap_err();
+        assert_eq!(refusal, get(&mut rt, "Room/none", bo.clone()).unwrap_err());
+        assert!(refusal.contains("not allowed"));
+        assert!(get(&mut rt, "Room/r", anon.clone()).is_err());
+        assert_eq!(call_as(&mut rt, 2.0, "Room/r", "say", json!(["x"]), bo.clone()).unwrap_err().0, Some(403));
+        assert_eq!(call_as(&mut rt, 2.0, "Room/r", "say", json!(["x"]), who("key:s", &["staff"])).unwrap_err().0, Some(403), "a reader by role is no member");
+        assert_eq!(rt.stats()["objects"].get("Room").and_then(Json::as_u64).unwrap_or(0), u64::from(!restarted), "asking loads nothing");
+    }
+    assert_eq!(get(&mut rt, "Room/r", who("key:s", &["staff"])).unwrap()["log"], json!(["hi"]));
+    assert_eq!(get(&mut rt, "Room/r", ana.clone()).unwrap()["log"], json!(["hi"]));
+    call_as(&mut rt, 3.0, "Room/r", "add", json!(["user:bo"]), ana.clone()).unwrap();
+    assert!(get(&mut rt, "Room/r", bo.clone()).is_ok());
+    call_as(&mut rt, 4.0, "Room/r", "leave", json!([]), bo.clone()).unwrap();
+    assert!(get(&mut rt, "Room/r", bo.clone()).is_err());
+
+    // When the store cannot say who is a member, the caller is told to try again.
+    let mut rt = Runtime::boot(compile(ROOMS).unwrap(), Box::new(store.clone()), opts()).unwrap().0;
+    store.2.set(true);
+    assert_eq!(call_as(&mut rt, 5.0, "Room/r", "say", json!(["x"]), ana.clone()).unwrap_err().0, Some(503));
+    store.2.set(false);
+
+    // On a field, it narrows what the object's readers see.
+    call_as(&mut rt, 6.0, "Party/p", "host", json!(["1 Main St"]), ana.clone()).unwrap();
+    assert_eq!(get(&mut rt, "Party/p", ana).unwrap()["address"], json!("1 Main St"));
+    assert_eq!(get(&mut rt, "Party/p", bo).unwrap()["address"], json!(""));
+}
+
+#[test]
+fn erasing_a_person_takes_them_off_every_members_list() {
+    let store = Shared::default();
+    let mut rt = boot_as(ROOMS, store.clone(), 0.0, true).0;
+    for room in ["Room/a", "Room/b"] {
+        call_as(&mut rt, 1.0, room, "open", json!([]), who("user:ana", &[])).unwrap();
+        call_as(&mut rt, 1.0, room, "add", json!(["user:bo"]), who("user:ana", &[])).unwrap();
+    }
+    assert_eq!(rt.export_subject("user:bo").unwrap(), json!({ "Room/a#members": "user:bo", "Room/b#members": "user:bo" }));
+    let done = rt.erase_subject("user:bo", None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(done.erased, ["Room/a#members", "Room/b#members"]);
+    assert!(store.0.borrow().data.iter().filter(|(k, _)| k.starts_with("Room/")).all(|(_, v)| v.contains("user:ana") && !v.contains("user:bo")));
+}
+
+#[test]
+fn rooms_never_share_their_members() {
+    let src = r#"@server @read("member") object Room {
+  members: string[] = []
+  @allow("signedIn") open() { this.members = [caller.id, "user:bo"] }
+  @allow("member") fork(id: string) { Room.get(id).start(this.members) }
+  @allow("member") copy(id: string) { Room.get(id).follow(this) }
+  @allow("member") add(who: string) { this.members.push(who) }
+  start(who: string[]) { this.members = who }
+  follow(from: Room) { this.members = from.members }
+}"#;
+    let store = Shared::default();
+    let mut rt = boot_as(src, store.clone(), 0.0, true).0;
+    let ana = who("user:ana", &[]);
+    for (method, args) in [("open", json!([])), ("fork", json!(["b"])), ("copy", json!(["c"])), ("add", json!(["user:eve"]))] {
+        call_as(&mut rt, 1.0, "Room/a", method, args, ana.clone()).unwrap();
+    }
+    for room in ["Room/b", "Room/c"] {
+        assert!(call_as(&mut rt, 2.0, room, "add", json!(["x"]), who("user:eve", &[])).is_err(), "{room}");
+        call_as(&mut rt, 2.0, room, "add", json!(["user:cy"]), ana.clone()).unwrap();
+    }
+    let done = rt.erase_subject("user:bo", None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(done.erased, ["Room/a#members", "Room/b#members", "Room/c#members"]);
+    assert!(store.0.borrow().data.values().all(|v| !v.contains("user:bo")));
+}
+
+#[test]
+fn a_device_asks_about_the_rooms_it_keeps_once_someone_signs_in() {
+    let src = format!("{ROOMS}\nobject App {{ render() {{ return <Text>hi</Text> }} }}");
+    let store = Shared::default();
+    let rooms = |store: &Shared| store.0.borrow().data.keys().filter(|k| k.starts_with("Room/")).cloned().collect::<Vec<_>>();
+    let sign_in = |rt: &mut Runtime, now: f64, user: &str| {
+        let out = rt.handle(now, Input::Identity { user: Some(user.into()), roles: vec![] });
+        out.iter().filter_map(|o| if let Output::Subscribe { object, seq } = o { Some((object.clone(), *seq)) } else { None }).collect::<Vec<_>>()
+    };
+    let mut rt = boot_with(&src, store.clone(), 0.0).0;
+    sign_in(&mut rt, 0.5, "user:ana");
+    for n in 10..40 {
+        rt.handle(1.0, Input::Sync { object: format!("Room/{n}"), state: json!({ "members": ["user:ana"], "log": [] }), seq: Some(n) });
+    }
+    // No screen shows them now. Asking before the sign-in would be refused. A few are asked
+    // about each time, whatever the clock says, also where a number has 32 bits.
+    let mut asked = std::collections::BTreeSet::new();
+    for start in 0..300 {
+        let now = 1.8e12 + f64::from(start) * 7_654_321.0;
+        let (mut rt, out) = boot_with(&src, store.clone(), now);
+        assert!(!out.iter().any(|o| matches!(o, Output::Subscribe { .. })));
+        let some = sign_in(&mut rt, now, "user:ana");
+        assert_eq!(some.len(), 10);
+        assert!(some.iter().all(|(room, seq)| *room == format!("Room/{seq}")), "{some:?}");
+        asked.extend(some);
+    }
+    assert_eq!(asked.len(), 30);
+    let mut rt = boot_with(&src, store.clone(), 5.0).0;
+    sign_in(&mut rt, 5.0, "user:ana");
+    rt.handle(6.0, Input::Sync { object: "Room/10".into(), state: Json::Null, seq: Some(50) });
+    assert_eq!(rooms(&store).len(), 29);
+    // A room on the screen is asked about again as well: the host starts a new stream.
+    rt.handle(7.0, Input::Sync { object: "Room/11".into(), state: json!({ "members": ["user:ana"], "log": ["x"] }), seq: Some(60) });
+    assert!(sign_in(&mut rt, 8.0, "user:ana").contains(&("Room/11".into(), 60)));
+    // Someone else signs in: nothing of hers stays, loaded or not.
+    sign_in(&mut rt, 9.0, "user:bo");
+    assert!(store.0.borrow().data.values().all(|v| !v.contains("user:ana")), "{:?}", store.0.borrow().data);
+}
+
+#[test]
+fn a_member_rule_needs_the_list_it_goes_by() {
+    for src in [
+        r#"@server @read("member") object Room { log: string[] = [] }"#,
+        r#"@server @read("member") object Room { members: number[] = [] }"#,
+        r#"@server @read("signedIn") object Room { n: number = 0
+  @allow("member") go() { this.n += 1 } }"#,
+    ] {
+        let e = compile(src).err().unwrap();
+        assert!(e.iter().any(|d| d.message.contains("lists in `members`") && d.hint.as_deref().is_some_and(|h| h.contains("members: string[] = []"))), "{e:?}");
+    }
+}

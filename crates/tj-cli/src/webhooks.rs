@@ -420,7 +420,8 @@ pub fn sign_payload(secret: &[u8], timestamp: i64, raw_body: &[u8]) -> String {
 fn rule_allows_webhook(rule: &[std::rc::Rc<str>], caller: &str, roles: &[String]) -> bool {
     rule.iter().any(|w| match &**w {
         "anyone" => true,
-        "signedIn" => !caller.is_empty(),
+        // A member once an object lists the hook's id, which nothing here can rule out.
+        "signedIn" | "member" => !caller.is_empty(),
         "owner" | "self" | "none" => false,
         role => roles.iter().any(|r| r == role),
     })

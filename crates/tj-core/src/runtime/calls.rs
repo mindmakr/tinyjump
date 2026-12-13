@@ -214,6 +214,11 @@ impl Runtime {
             // calls stay, as the server checks each one again.
             if new_roles {
                 self.clear_replicas();
+            } else {
+                self.follow_replicas();
+            }
+            if self.outbox.user.is_some() {
+                self.check_copies();
             }
             self.release_outbox();
             return;
@@ -242,6 +247,7 @@ impl Runtime {
             self.clear_device_objects();
         }
         self.save_outbox();
+        self.clear_copies();
         self.clear_replicas();
         self.release_outbox();
     }
@@ -261,9 +267,9 @@ impl Runtime {
 
     /// Why `who` may not `invoke` this: the access rules, then the arguments, which come from
     /// a model and are checked like any from outside.
-    pub(crate) fn invoke_refusal(&self, object: &str, method: &str, args: &[Value], who: &Who) -> Option<(u16, String)> {
-        if let Some(why) = self.refusal(object, Some(method), who) {
-            return Some((403, why));
+    pub(crate) fn invoke_refusal(&mut self, object: &str, method: &str, args: &[Value], who: &Who) -> Option<(u16, String)> {
+        if let Some(refusal) = self.refusal(object, Some(method), who) {
+            return Some(refusal);
         }
         if !matches!(who, Who::Remote { .. }) {
             return None;

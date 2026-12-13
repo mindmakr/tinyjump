@@ -321,6 +321,12 @@ impl ObjectDef {
         let owner = |r: &Option<Rc<[Rc<str>]>>| r.as_ref().is_some_and(|r| r.iter().any(|w| &**w == "owner"));
         self.pii.iter().any(|p| p.by.is_none()) || owner(&self.read) || self.methods.values().any(|m| owner(&m.allow))
     }
+
+    /// Whether a rule lets in the people its `members` lists.
+    pub fn has_members(&self) -> bool {
+        let member = |r: &Rc<[Rc<str>]>| crate::runtime::access::admits_members(r);
+        self.read.iter().chain(self.methods.values().filter_map(|m| m.allow.as_ref())).chain(self.guards.iter().map(|g| &g.rule)).any(member)
+    }
 }
 
 pub struct Program {

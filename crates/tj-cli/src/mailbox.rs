@@ -6,7 +6,7 @@
 
 use crate::stats::Stats;
 use tj_core::runtime::protocol::Caller;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,8 @@ pub struct Mailbox {
 #[derive(Default)]
 struct Queue {
     events: VecDeque<Event>,
+    /// Listed objects the reader is no member of, or no longer, and has been told so.
+    left: HashSet<String>,
     closed: bool,
 }
 
@@ -66,6 +68,21 @@ impl Mailbox {
         self.only.as_deref()
     }
 
+    /// Whether the stream lists `object`.
+    pub fn follows(&self, object: &str) -> bool {
+        self.only.as_ref().map_or(true, |only| only.iter().any(|pat| matches_pattern(pat, object)))
+    }
+
+    /// Notes whether the reader is a member of `object` now; true if that is news.
+    pub fn member(&self, object: &str, yes: bool) -> bool {
+        self.queue.lock().is_ok_and(|mut q| if yes { q.left.remove(object) } else { q.left.insert(object.to_string()) })
+    }
+
+    /// Whether the reader was told they are no member of `object`.
+    pub fn left(&self, object: &str) -> bool {
+        self.queue.lock().is_ok_and(|q| q.left.contains(object))
+    }
+
     pub fn is_closed(&self) -> bool {
         self.queue.lock().map_or(true, |q| q.closed)
     }
@@ -76,12 +93,7 @@ impl Mailbox {
         if q.closed {
             return false;
         }
-        if !e.object.is_empty()
-            && self
-                .only
-                .as_ref()
-                .is_some_and(|only| !only.iter().any(|pat| matches_pattern(pat, &e.object)))
-        {
+        if !e.object.is_empty() && !self.follows(&e.object) {
             return true;
         }
         if e.merge.is_some() {

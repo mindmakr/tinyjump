@@ -86,7 +86,7 @@ TJ_ADMIN_KEY=... tj privacy erase user:ana --target https://shop.example.com
 ```
 
 - **Export** returns the state of every object whose id is the person's, unmasked, their
-  entries in shared lists, and every field that names them (`@read(..., "self")`, such as
+  entries in shared lists, every `members` list they are on (`"member"` rules), and every field that names them (`@read(..., "self")`, such as
   who booked a slot), as `"Slot/s1#customer": "user:ana"`. Hidden readers see `""` when the
   field is empty and `"•••"` when set, and erase puts it back to `""` so the slot reopens.
 - **Erase** puts every such object back to its defaults, and drops its alarms and the

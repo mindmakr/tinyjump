@@ -66,7 +66,7 @@ never share one:
 - A credential that is present but invalid or expired gets `401`, so clients know to refresh
   it; it never falls back to anonymous.
 - `system` is reserved: no credential can produce the id `system` or the role `system`.
-  Rule words (`anyone`, `signedIn`, `owner`) and `ops:*` cannot be role names either.
+  Rule words (`anyone`, `signedIn`, `owner`, `member`) and `ops:*` cannot be role names either.
 
 **Operational keys (`--ops`)** guard `/_tj/*` with least privilege instead of sharing one
 admin key. Make them in the same `TJ_KEYS` file with `tj key <name> --keys keys.json --ops <scope>`:
@@ -130,6 +130,8 @@ serves its own page and calls `setToken` instead.
   - `"signedIn"`: any caller with a valid credential;
   - `"owner"`: the caller whose `id` is the object's id. This covers per-user objects,
     such as `Cart.get(caller.id)`;
+  - `"member"`: a signed-in caller whose `id` is in the object's `members: string[]`
+    (below);
   - `"self"` (on a field's `@read` only): the caller whose `id` the `string` field holds.
     Hidden readers see `""` when empty and `"•••"` when set, and export/erasure reach it;
   - `"none"` (on a field's `@read` only): no remote reader sees the field (server-only);
@@ -192,14 +194,46 @@ readers the object's rule admits:
 - Tools see every field that is not personal data.
 
 The object's rule still decides who reads the object at all, and no rule can depend on
-another object's data: a private chat room's member list cannot decide who reads the room.
-Keep such data in objects whose id is the reader (`@read("owner") Inbox/<user id>`), and
-copy into them from server code. Do not rely on unguessable ids as secrets: ids appear in
+another object's data. Do not rely on unguessable ids as secrets: ids appear in
 URLs, streams and logs.
+
+### Members
+
+`@read("member")` and `@allow("member")` admit the people an object lists in
+`members: string[]`, such as those in a private chat. The compiler asks for the field.
+
+- **The list decides, as it is at that moment,** for every read, call, change and event. An
+  object that is not loaded is looked up in the store without loading it, so asking for many
+  ids fills no memory. If the store cannot be read, the answer is `503`, not a refusal.
+- **Added:** a stream may list an object its reader is not a member of. It carries nothing
+  about it, not even that something changed, until they are added; then they get its state.
+  Events emitted in the turn that adds them, or before it, do not reach them.
+- **Taken off:** the reader gets one last change, `state: null`, the same as for a deleted
+  object. Their device deletes its copy, and what they had queued for it is refused. A device
+  that was away learns it when they sign in again: it then asks about what is on its screens
+  and up to 10 of the other copies it keeps, different ones each time. Like any client, a
+  modified one can keep what it has already seen. When another person signs in, all copies go.
+- **An object that does not exist, and one of other people's, answer the same.** This hides its
+  content, not all traffic: the change number in an answer is the server's latest, so it shows
+  how busy the whole server is, and looking up a very large object takes longer.
+- `Class/*` streams are for roles and wider rules only, as with `"owner"`. Keep each person's
+  list of rooms in their own object, filled with `this.deliver`.
+- A call checked when it arrived and then queued for a busy `@exclusive` object still runs if
+  the caller is taken off the list meanwhile. A retry of the call by which someone left is
+  refused.
+- **Whoever may change `members` decides who reads.** Check in the code who may add people,
+  and that a new object is really new (`check(this.members.length === 0, ...)`). A list
+  assigned from another object is copied, so the two never share one.
+- Every member sees the whole list, unless the field has a narrower `@read`. Tools see it too.
+- Erasing a person takes them off every such list, and an export names the lists
+  ([privacy.md](privacy.md)). What they wrote in the object stays, unless it is a `@by` list.
+- After changing a class's rule to `"member"` and back, a device may show those objects empty
+  until they change or the app restarts.
 
 ### Refusals
 
-- Rules are checked **before** anything else, including before the object is loaded. An
+- Rules are checked **before** anything else, including before the object is loaded
+  (`"member"` looks only at its list). An
   unknown class, unknown method, private method and missing rule all get the same answer:
   `403 not allowed`.
 - `tj dev` adds the reason to help development (`Cart.checkout needs owner or role
@@ -230,7 +264,7 @@ method and a hash of the arguments.
 |---|---|
 | `POST /api/{Class}/{id}/{method}` | method `@allow`; private methods refused; body must be `application/json` (blocks cross-site form posts) |
 | `GET /api/{Class}/{id}` | object `@read` |
-| `GET /api/events?object=…` | `@read` for the listed objects: those refused are named in a `refused` event, left out, and written to the audit log as a refusal. `Class/*` streams the whole class, catching up with the 1000 objects changed most recently; an `"owner"` rule grants it to nobody, as no one owns every object. A malformed `object=` is `400`. Without any `object=`, a stream of every object needs the admin key |
+| `GET /api/events?object=…` | `@read` for the listed objects, again at each change where it is `"member"`: those refused are named in a `refused` event, left out, and written to the audit log as a refusal. `Class/*` streams the whole class, catching up with the 1000 objects changed most recently; an `"owner"` rule grants it to nobody, as no one owns every object. A malformed `object=` is `400`, and so are more than 1000 of them. Without any `object=`, a stream of every object needs the admin key |
 | Device server calls (outbox) | the same as the first row; devices send their token |
 | `/_tj/*` | scoped `--ops` key in `TJ_KEYS` (`observe` / `test` / `maintain`) or `TJ_ADMIN_KEY`; audited as `ops:<name>` or `admin` |
 
