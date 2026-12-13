@@ -239,6 +239,9 @@ pub struct Runtime {
     pub(crate) running_caller: Who,
     /// On a device: server classes or topic prefixes whose stream `Class.all(prefix?)` asked for.
     pub(crate) topic_streams: Vec<String>,
+    /// Records found damaged while looking up their members, each reported once.
+    #[cfg(feature = "server")]
+    pub(crate) damaged: std::collections::HashSet<String>,
     /// On a device, the signed-in user's roles (`Input::Identity`), for `caller.roles` in UI
     /// code.
     pub(crate) device_roles: Rc<[Rc<str>]>,
@@ -379,6 +382,8 @@ impl Runtime {
             invocations: std::collections::VecDeque::new(),
             running_caller: Who::System,
             topic_streams: Vec::new(),
+            #[cfg(feature = "server")]
+            damaged: std::collections::HashSet::new(),
             device_roles: Rc::from([]),
             running_chain: 0,
             #[cfg(feature = "server")]
@@ -817,8 +822,8 @@ impl Runtime {
             Some(who) => who,
             None => return refused(400, "a request to a server must say who is calling (caller)").map(|_| Who::System),
         };
-        if let Some(why) = self.refusal(object, method, &who) {
-            return refused(403, why).map(|_| Who::System);
+        if let Some((status, why)) = self.refusal(object, method, &who) {
+            return refused(status, why).map(|_| Who::System);
         }
         #[cfg(feature = "server")]
         if matches!(who, Who::Remote { .. }) && self.max_objects > 0 && self.instances.len() >= self.max_objects && !self.is_loaded(object) && !self.unload_idle() {

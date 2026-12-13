@@ -30,6 +30,8 @@ const MESSAGE_BATCH_LIMIT: usize = 16;
 const MAX_ID_LEN: usize = 128;
 /// How many objects a class stream starts with, newest changes first.
 pub(crate) const CLASS_STREAM_CAP: usize = 1000;
+/// How many stored copies a device asks about at each start (see `check_copies`).
+const COPIES_CHECKED: usize = 10;
 /// How many recent call ids an object remembers, so retries of them do not run twice.
 const MAX_CALL_RECORDS: usize = 100;
 /// How long the result of a call made once is kept for repeats (72 hours). After that,
@@ -623,6 +625,8 @@ impl Runtime {
         if this != Some(&**o) {
             return Err(Exc::msg(format!("only {}'s own methods can change its fields; call one of its methods instead", o.class_name)));
         }
+        #[cfg(feature = "server")]
+        let v = self.own_members(o, name, v);
         let state = self.inst(o).state.clone();
         let mut s = state.borrow_mut();
         match s.get_mut(name) {
@@ -632,6 +636,23 @@ impl Runtime {
         drop(s);
         self.touch(o);
         Ok(())
+    }
+
+    /// A `members` list decides who may read its object, so it is never shared with another
+    /// object, whose people it would let in here: such a list is copied.
+    #[cfg(feature = "server")]
+    fn own_members(&self, o: &ObjRef, name: &str, v: Value) -> Value {
+        let members = |i: &Instance, l: &Rc<RefCell<Vec<Value>>>| matches!(i.state.borrow().get(super::access::MEMBERS), Some(Value::Arr(m)) if Rc::ptr_eq(m, l));
+        match &v {
+            Value::Arr(l)
+                if name == super::access::MEMBERS
+                    && self.program.objects[o.class as usize].has_members()
+                    && (l.readonly || Rc::strong_count(l) > 1 && self.instances.values().any(|i| *i.handle != *o && members(i, l))) =>
+            {
+                Value::arr(l.borrow().clone())
+            }
+            _ => v,
+        }
     }
 
     /// `this.emit(name, data?)`
@@ -956,6 +977,12 @@ impl Runtime {
             return None;
         }
         Some((class, prefix))
+    }
+
+    /// The number of the latest change.
+    #[cfg(feature = "server")]
+    pub fn last_change(&self) -> u64 {
+        self.change_seq
     }
 
     /// For a server resuming a client's stream: the current state of each of `objects` that
@@ -1544,6 +1571,53 @@ impl Runtime {
             inst.alarms = alarms;
         }
         self.ran_code = true;
+    }
+
+    /// On a device: asks about the stored copies of objects that members read, even those no
+    /// screen shows, so that one whose person was taken off the list while away is deleted.
+    /// A few at each start, other ones each time: they share one stream with the screens.
+    pub(crate) fn check_copies(&mut self) {
+        let program = self.program.clone();
+        let mut copies = Vec::new();
+        for (class, def) in program.objects.iter().enumerate() {
+            if self.is_remote_class(class as u16) && def.read.as_ref().is_some_and(|r| super::access::admits_members(r)) {
+                copies.extend(self.store.keys(&format!("{}/", def.name)).unwrap_or_default());
+            }
+        }
+        copies.retain(|key| !self.is_loaded(key));
+        let from = (self.now as u64 % copies.len().max(1) as u64) as usize;
+        for key in copies.iter().cycle().skip(from).take(copies.len().min(COPIES_CHECKED)) {
+            // One that cannot be read now is asked about another time.
+            let Ok(Some(text)) = self.store.load(key) else { continue };
+            let seq = serde_json::from_str::<Stored>(&text).map_or(0, |s| s.seq);
+            self.outputs.push(Output::Subscribe { object: key.clone(), seq });
+        }
+    }
+
+    /// Another person signed in on this device: the stored copies of what the last one could
+    /// read go, also those that are not loaded.
+    pub(crate) fn clear_copies(&mut self) {
+        let program = self.program.clone();
+        for (class, def) in program.objects.iter().enumerate() {
+            if !self.is_remote_class(class as u16) {
+                continue;
+            }
+            for key in self.store.keys(&format!("{}/", def.name)).unwrap_or_default() {
+                if !self.is_loaded(&key) && self.store.remove(&key).is_err() {
+                    self.outputs.push(Output::Error { message: format!("a {} copy of the last user could not be deleted", def.name), trace: Vec::new() });
+                }
+            }
+        }
+    }
+
+    /// Asks again for everything on this device's screens: the host starts its stream over
+    /// when someone signs in.
+    pub(crate) fn follow_replicas(&mut self) {
+        self.topic_streams.clear();
+        self.ran_code = true;
+        for i in self.instances.values().filter(|i| i.remote) {
+            self.outputs.push(Output::Subscribe { object: i.handle.key(), seq: i.seq });
+        }
     }
 
     /// Loads instances that have timers: every stored instance of a type with `@every`

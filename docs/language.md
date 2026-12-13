@@ -80,7 +80,8 @@ object Cart {
     call subscribes to `Slot/*` or `ChatEntry/room:*`). When another user signs in, it
     starts over.
   - A class whose `@read` rule lets each person read only their own objects (`"owner"`)
-    is listed only to roles the rule names; query it in a server method instead.
+    or those that list them (`"member"`) is listed only to roles the rule names; query it
+    in a server method, or keep each person's list in their own object.
 - Fields are saved after every change and survive restarts. When you add a field, its
   default fills old instances; when you remove one, its stored value is dropped.
 - Anyone can **read** fields (`cart.total`). Only the object's own methods, and arrow
@@ -169,6 +170,24 @@ Without a rule, nothing can be read or called from outside the server:
   it remotely, including device replicas.
 - `@allow(...)` on a method says who may call it remotely.
 - `"owner"` is the caller whose id is the object's id, as in `Cart.get(caller.id)`.
+- `"member"` is any caller whose id is in the object's `members: string[]`, as it is now:
+
+  ```tsx
+  @server @read("member") object Room {
+    members: string[] = []
+    log: string[] = []
+    @allow("signedIn") open() {
+      check(this.members.length === 0, "members", "this room is taken")
+      this.members.push(caller.id)
+    }
+    @allow("member") invite(who: string) { this.members.push(who) }
+    @allow("member") say(text: string) { this.log.push(`${caller.id}: ${text}`) }
+  }
+  ```
+
+  Someone added gets the room on their open screen; someone taken off gets no more changes,
+  and their device deletes its copy (it then reads as a room that does not exist). List a
+  person's rooms in their own object (`@read("owner") object Inbox`).
 - `@read(...)` on a field of a `@server` object narrows who sees that field, among those
   the object's rule admits; the others see its default value. Use `@read("none")` to keep
   an internal field server-only (no remote reader sees it, not even staff). `"self"` is the

@@ -399,7 +399,7 @@ impl Compiler {
             };
             let role_like = w.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
             if !role_like || w == "system" {
-                self.error(Diagnostic::new(format!("'{w}' is not a rule word or role"), a.span).hint("use \"anyone\", \"signedIn\", \"owner\" or a role name such as \"staff\" (\"system\" is reserved)"));
+                self.error(Diagnostic::new(format!("'{w}' is not a rule word or role"), a.span).hint("use \"anyone\", \"signedIn\", \"owner\", \"member\" or a role name such as \"staff\" (\"system\" is reserved)"));
                 return None;
             }
             if w == "self" && !field {
@@ -435,6 +435,20 @@ impl Compiler {
         #[cfg(not(feature = "check"))]
         let _ = (f, read, pii);
         Some(rule)
+    }
+
+    /// A `"member"` rule needs the list it goes by.
+    #[cfg(feature = "check")]
+    fn check_members(&mut self, o: &ObjectDecl) {
+        use crate::runtime::access::{MEMBER, MEMBERS};
+        let of_fields = o.fields.iter().flat_map(|f| &f.decorators).filter(|d| d.name == "read");
+        let of_methods = o.methods.iter().flat_map(|m| &m.decorators).filter(|d| d.name == "allow");
+        let mut words = o.decorators.iter().filter(|d| d.name == "read").chain(of_fields).chain(of_methods).flat_map(|d| &d.args);
+        let Some(word) = words.find(|a| matches!(&a.kind, ExprKind::Str(w) if w == MEMBER)) else { return };
+        let ids = |t: &TypeExpr| matches!(t, TypeExpr::Array(t) if matches!(&**t, TypeExpr::Named(n, _) if n == "string"));
+        if !o.fields.iter().any(|f| f.name == MEMBERS && f.ty.as_ref().is_some_and(ids)) {
+            self.error(Diagnostic::new(format!("\"member\" is whoever {} lists in `members`, and it has no such list", o.name), word.span).hint("add `members: string[] = []` and keep people's ids in it, e.g. this.members.push(caller.id); for a role with this name, pick another name"));
+        }
     }
 
     /// Each word of a field's rule names a reader it can show the field to. Devices run apps
@@ -540,6 +554,8 @@ impl Compiler {
                 self.error(Diagnostic::new(format!("@{} is for @server objects", d.name), d.span).hint(format!("add @server to {}: retention runs on the server", o.name)));
             }
         }
+        #[cfg(feature = "check")]
+        self.check_members(o);
         let mut seen: HashSet<&str> = HashSet::new();
         let mut fields = Vec::new();
         let (mut pii, mut guards) = (Vec::new(), Vec::new());

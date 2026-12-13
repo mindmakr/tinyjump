@@ -68,10 +68,11 @@ enum Msg {
     /// Error tuple carries `(message, field, unreachable)` so transient transport failures return 503
     /// without caching a permanent 400 `CallRecord`, and remote `check(ok, field, msg)` preserves `field`.
     EffectDone(u64, u32, Result<Json, (String, Option<String>, bool)>),
-    /// `caller: None` is the admin: every object, unchecked.
-    Subscribe { events: Arc<Mailbox>, objects: Vec<String>, since: u64, caller: Option<Caller>, done: Sender<Result<(), Failure>> },
-    /// Which of `objects` `caller` may read (for stream tickets).
-    MayRead { objects: Vec<String>, caller: Caller, done: Sender<Result<Vec<String>, Failure>> },
+    /// `caller: None` is the admin: every object, unchecked. Answers with those the caller is
+    /// no member of.
+    Subscribe { events: Arc<Mailbox>, objects: Vec<String>, since: u64, caller: Option<Caller>, done: Sender<Result<Vec<String>, Failure>> },
+    /// Which of `objects` a stream for `caller` may list.
+    MayFollow { objects: Vec<String>, caller: Caller, done: Sender<Result<Vec<String>, Failure>> },
     /// The core's statistics (`Runtime::stats`).
     Stats(Sender<Json>),
     /// Export (`erase: false`) or erase everything held about a person.
@@ -363,28 +364,29 @@ impl Engine {
     pub fn subscribe(&self, objects: Vec<String>, since: u64, caller: Option<Caller>) -> Result<(Arc<Mailbox>, Vec<String>), Failure> {
         let reader = caller.clone().filter(|c| matches!(c, Caller::Remote { .. }));
         // Only what the caller may read goes into the mailbox, so no change to anything else
-        // can reach it. Objects refused are named, so the device stops asking for them.
+        // can reach it. Objects refused are named, so the device stops asking for them. One that
+        // only its members read stays listed for anyone signed in: they may be added later.
         let readable = match &caller {
-            Some(c) => self.may_read(objects.clone(), c.clone())?,
+            Some(c) => self.may_follow(objects.clone(), c.clone())?,
             None => objects.clone(),
         };
         // The admin's stream with no list is every object; any other is exactly what it may read.
         let only = (caller.is_some() || !objects.is_empty()).then(|| readable.clone());
         let events = Arc::new(Mailbox::new(only, Some(self.stats.clone())).read_by(reader));
-        let refused: Vec<String> = objects.iter().filter(|o| !readable.contains(o)).cloned().collect();
+        let mut refused: Vec<String> = objects.iter().filter(|o| !readable.contains(o)).cloned().collect();
         if !refused.is_empty() {
             events.push(Event::new(String::new(), None, format!("event: refused\ndata: {}\n\n", json!({ "objects": refused }))));
         }
         let (done, r) = channel();
         self.tx.send(Msg::Subscribe { events: events.clone(), objects: readable, since, caller, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
-        Self::wait(&r)??;
+        refused.extend(Self::wait(&r)??);
         Ok((events, refused))
     }
 
-    /// The `objects` that `caller` may read (see [`may_read`]).
-    pub fn may_read(&self, objects: Vec<String>, caller: Caller) -> Result<Vec<String>, Failure> {
+    /// The `objects` that a stream for `caller` may list (see [`may_follow`]).
+    pub fn may_follow(&self, objects: Vec<String>, caller: Caller) -> Result<Vec<String>, Failure> {
         let (done, r) = channel();
-        self.tx.send(Msg::MayRead { objects, caller, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
+        self.tx.send(Msg::MayFollow { objects, caller, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
         Self::wait(&r)?
     }
 
@@ -610,12 +612,11 @@ struct Waiter {
     call: Option<(String, String, Caller, Instant)>,
 }
 
-/// Whether `caller` may read every one of `objects`, checked on the runtime thread.
-/// The `objects` that `caller` may read. Refusals are not a failure: a device still listing
-/// objects from before its user changed gets a stream of what it may read (perhaps nothing)
-/// that names the rest, so it stops asking instead of retrying a 403 for ever.
-fn may_read(rt: &Runtime, objects: &[String], caller: &Caller) -> Result<Vec<String>, Failure> {
-    Ok(objects.iter().filter(|o| rt.may_read(o, caller).is_ok()).cloned().collect())
+/// The `objects` that a stream for `caller` may list. Refusals are not a failure: a device
+/// still listing objects from before its user changed gets a stream of the others (perhaps
+/// none) that names the rest, so it stops asking instead of retrying a 403 for ever.
+fn may_follow(rt: &Runtime, objects: &[String], caller: &Caller) -> Vec<String> {
+    objects.iter().filter(|o| rt.may_follow(o, caller)).cloned().collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -736,18 +737,34 @@ fn run(
                 };
                 rt.handle(now_ms(), Input::EffectDone { id, ok, error, field, unreachable })
             }
-            Ok(Msg::MayRead { objects, caller, done }) => {
-                let _ = done.send(may_read(&rt, &objects, &caller));
+            Ok(Msg::MayFollow { objects, caller, done }) => {
+                let _ = done.send(Ok(may_follow(&rt, &objects, &caller)));
                 continue;
             }
             Ok(Msg::Subscribe { events, objects, since, caller, done }) => {
                 // Checked again here, in turn with every change: `objects` were all readable
                 // when `subscribe` asked, and a rule may have changed since.
-                if let Some(Err(refused)) = caller.as_ref().map(|c| may_read(&rt, &objects, c).and_then(|ok| if ok.len() == objects.len() { Ok(ok) } else { Err((403, "access changed".into())) })) {
-                    let _ = done.send(Err(refused));
+                if caller.as_ref().is_some_and(|c| !objects.iter().all(|o| rt.may_follow(o, c))) {
+                    let _ = done.send(Err((403, "access changed".into())));
                     continue;
                 }
-                let _ = done.send(Ok(()));
+                // Those only members read, where the caller is none (or no longer).
+                let (mut mine, mut others, mut unread) = (Vec::new(), Vec::new(), None);
+                for o in objects {
+                    match caller.as_ref().filter(|_| rt.read_by_members(&o)).map_or(Ok(()), |c| rt.may_read(&o, c)) {
+                        Ok(()) => mine.push(o),
+                        // Said to be neither there nor gone: a device keeps its copy.
+                        Err(_) if rt.is_damaged(&o) => {}
+                        Err((403, _)) => others.push(o),
+                        Err(e) => unread = Some(e),
+                    }
+                }
+                if let Some(e) = unread {
+                    let _ = done.send(Err(e));
+                    continue;
+                }
+                let objects = mine;
+                let _ = done.send(Ok(others.clone()));
                 if let Some(c) = caller.filter(|c| matches!(c, Caller::Remote { .. })) {
                     for object in objects.iter().filter(|o| rt.holds_personal_data(o)) {
                         d.audit.record(Entry::new("stream").who(Actor::of(&c)).object(object));
@@ -760,6 +777,12 @@ fn run(
                         let hidden = rt.hidden_from(&object, &state, events.reader());
                         events.push(changed_event(&object, &rt.without(&object, &state, &hidden), seq));
                     }
+                }
+                // The others are sent as gone, so a device deletes the copy it may have. Last, as
+                // their number is the latest one: a stream that breaks off resumes after it.
+                for o in others {
+                    events.member(&o, false);
+                    events.push(changed_event(&o, &Json::Null, rt.last_change()));
                 }
                 d.subscribers.push(events);
                 continue;
@@ -788,7 +811,7 @@ fn run(
                             *s = source;
                         }
                         rt = new_rt;
-                        d.on_swap(&rt);
+                        d.on_swap(&mut rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -839,7 +862,7 @@ fn run(
                         gfx.store(has_gfx, Ordering::Relaxed);
                         has_frame.store(hf, Ordering::Relaxed);
                         rt = new_rt;
-                        d.on_swap(&rt);
+                        d.on_swap(&mut rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -902,7 +925,7 @@ fn run(
                         gfx.store(has_gfx, Ordering::Relaxed);
                         has_frame.store(hf, Ordering::Relaxed);
                         rt = new_rt;
-                        d.on_swap(&rt);
+                        d.on_swap(&mut rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -950,7 +973,7 @@ fn run(
                             gfx.store(has_gfx, Ordering::Relaxed);
                             has_frame.store(hf, Ordering::Relaxed);
                             rt = prev_rt;
-                            d.on_swap(&rt);
+                            d.on_swap(&mut rt);
                             if let Ok(mut m) = manifest.lock() {
                                 *m = prev_manifest;
                             }
@@ -1024,14 +1047,14 @@ impl Dispatch {
     /// Runs after every runtime swap: bumps `generation` so stale `EffectDone`s from the old
     /// runtime are ignored, clears uncompleted replies/privacy effects, and closes any SSE
     /// subscribers whose `@read` rules tightened under the new bundle.
-    fn on_swap(&mut self, rt: &Runtime) {
+    fn on_swap(&mut self, rt: &mut Runtime) {
         self.generation += 1;
         self.replies.clear();
         self.privacy.clear();
         self.turn_errors = 0;
         self.subscribers.retain(|s| {
             let ok = match (s.reader(), s.objects()) {
-                (Some(caller), Some(objs)) => objs.iter().all(|o| rt.may_read(o, caller).is_ok()),
+                (Some(caller), Some(objs)) => objs.iter().all(|o| rt.may_follow(o, caller) && rt.may_read(o, caller).is_ok() != s.left(o)),
                 (Some(_), None) => false,
                 (None, _) => true,
             };
@@ -1088,7 +1111,14 @@ impl Dispatch {
                     let text = format!("event: emit\ndata: {}\n\n", json!({ "object": object, "name": name, "data": data }));
                     // A slow client gets one `read` per object, not one per request.
                     let merge = (name == "read").then_some("read");
-                    self.broadcast(Event::new(object, merge, text));
+                    let e = Event::new(object.clone(), merge, text);
+                    let by_members = rt.read_by_members(&object);
+                    self.subscribers.retain(|s| match s.reader() {
+                        // `left`: not a member when the last change was sent, so an event of the
+                        // turn that adds someone does not reach them, nor one from before it.
+                        Some(reader) if by_members && s.follows(&object) && (s.left(&object) || rt.may_read(&object, reader).is_err()) => !s.is_closed(),
+                        _ => s.push(e.clone()),
+                    });
                 }
                 Output::Changed { object, state, seq } => {
                     for hook in self.webhooks.targets() {
@@ -1104,7 +1134,17 @@ impl Dispatch {
                     // Each reader gets the fields their rules let them see: one event for
                     // each set of hidden fields, shared by every reader who has it.
                     let mut events: Vec<(Vec<usize>, Event)> = Vec::new();
+                    let by_members = rt.read_by_members(&object);
                     self.subscribers.retain(|s| {
+                        // Taken off the list, a reader gets one last event: the object is gone, so
+                        // their device deletes its copy. Put back on it, they get the state again.
+                        if let Some(reader) = s.reader().filter(|_| by_members && s.follows(&object)) {
+                            let member = rt.may_receive(&object, &state, reader);
+                            let news = s.member(&object, member);
+                            if !member {
+                                return if news { s.push(changed_event(&object, &Json::Null, seq)) } else { !s.is_closed() };
+                            }
+                        }
                         let hidden = rt.hidden_from(&object, &state, s.reader());
                         let e = match events.iter().find(|(h, _)| *h == hidden) {
                             Some((_, e)) => e.clone(),
@@ -1153,10 +1193,6 @@ impl Dispatch {
         }
     }
 
-    /// Hands an event to every client; clients that have gone are forgotten.
-    fn broadcast(&mut self, e: Event) {
-        self.subscribers.retain(|s| s.push(e.clone()));
-    }
 }
 
 /// A `changed` server-sent event. Its id is the change number, so a browser's EventSource
@@ -1433,6 +1469,108 @@ mod tests {
         set("user:ana", "Ana once more");
         let text: String = events.take(Duration::from_secs(1)).into_iter().map(|e| e.text).collect();
         assert!(text.contains("event: refused") && !text.contains("Ana once more"), "{text}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_stream_follows_who_is_a_member() {
+        let data = std::env::temp_dir().join(format!("tj-engine-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let source = r#"@server @read("member") object Room {
+  members: string[] = []
+  log: string[] = []
+  @allow("signedIn") open() { check(this.members.length === 0, "members", "taken"); this.members.push(caller.id) }
+  @allow("member") add(who: string) { this.members.push(who) }
+  @allow("member") drop(who: string) { this.members = this.members.filter(m => m !== who); this.emit("left", { who }) }
+  @allow("member") say(text: string) { this.log.push(text); this.emit("said", { text }) }
+}"#;
+        let engine = Engine::start(source.into(), data.clone(), false, false, Arc::default(), Audit::start(&data).expect("audit log").0).expect("boots");
+        let who = |id: &str| Some(Caller::Remote { id: id.into(), roles: Vec::new() });
+        let call = |id: &str, method: &str, args: Json| {
+            let args = args.as_array().unwrap().clone();
+            engine.request(Input::Call { object: "Room/r".into(), method: method.into(), args, reply: None, call: None, caller: who(id) })
+        };
+        // Everything until the stream is quiet.
+        let read = |events: &Mailbox| {
+            let batches = std::iter::from_fn(|| Some(events.take(Duration::from_millis(300))).filter(|b| !b.is_empty()));
+            batches.flatten().map(|e| e.text).collect::<String>()
+        };
+        let gone = |text: &str| text.contains(r#""state":null"#);
+        call("user:ana", "open", json!([])).expect("opened");
+        call("user:ana", "say", json!(["first"])).expect("said");
+
+        // Bo is no member: told that there is nothing, as for a room that does not exist.
+        let (bo, refused) = engine.subscribe(vec!["Room/r".into(), "Room/none".into()], 0, who("user:bo")).expect("opens");
+        assert_eq!(refused, ["Room/r", "Room/none"], "named for the audit log");
+        let text = read(&bo);
+        assert!(text.matches(r#""state":null"#).count() == 2 && !text.contains("first"), "{text}");
+        call("user:ana", "say", json!(["private"])).expect("said");
+        assert_eq!(read(&bo), "", "not even that something happened");
+
+        // Added, his open stream gets the room at once. Removed, it gets one last word.
+        call("user:ana", "add", json!(["user:bo"])).expect("added");
+        let text = read(&bo);
+        assert!(text.contains("private") && !gone(&text), "{text}");
+        call("user:bo", "say", json!(["hello"])).expect("a member may");
+        assert!(read(&bo).contains("event: emit"));
+        let (other, _) = engine.subscribe(vec!["Room/r".into()], 0, who("user:bo")).expect("opens");
+        read(&other);
+        call("user:ana", "drop", json!(["user:bo"])).expect("dropped");
+        for events in [&bo, &other] {
+            let text = read(events);
+            assert!(gone(&text) && !text.contains("hello") && !text.contains("event: emit"), "{text}");
+        }
+        call("user:ana", "say", json!(["after"])).expect("said");
+        assert_eq!(read(&bo), "");
+        assert_eq!(call("user:bo", "say", json!(["x"])).unwrap_err().0, 403);
+
+        // Away while it happened, his device asks again and learns the same.
+        let (later, _) = engine.subscribe(vec!["Room/r".into()], u64::MAX, who("user:bo")).expect("opens");
+        assert!(gone(&read(&later)));
+        assert_eq!(engine.subscribe(vec!["Room/r".into()], 0, who("")).expect("opens").1, ["Room/r"]);
+        assert!(read(&engine.subscribe(vec!["Room/*".into()], 0, who("user:ana")).expect("opens").0).contains("event: refused"), "a class stream is for nobody");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_new_member_gets_nothing_from_before_and_a_damaged_room_stops_no_stream() {
+        let data = std::env::temp_dir().join(format!("tj-engine-members-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let source = r#"@server @read("member") object Room {
+  members: string[] = []
+  log: string[] = []
+  @allow("signedIn") open() { this.members.push(caller.id) }
+  @allow("member") swap(who: string) {
+    this.log.push("SECRET")
+    this.emit("said", "SECRET")
+    this.deliver(this, "admit", who)
+  }
+  admit(who: string) { this.log = []; this.members.push(who) }
+}"#;
+        let mut store = crate::store::Database::open(&data).expect("opens");
+        tj_core::Store::save(&mut store, "Room/broken", "{\"state\":").expect("saved");
+        drop(store);
+        let engine = Engine::start(source.into(), data.clone(), false, false, Arc::default(), Audit::start(&data).expect("audit log").0).expect("boots");
+        let who = |id: &str| Some(Caller::Remote { id: id.into(), roles: Vec::new() });
+        let call = |object: &str, method: &str, args: Vec<Json>| engine.request(Input::Call { object: object.into(), method: method.into(), args, reply: None, call: None, caller: who("user:ana") });
+        let read = |events: &Mailbox| {
+            let batches = std::iter::from_fn(|| Some(events.take(Duration::from_millis(300))).filter(|b| !b.is_empty()));
+            batches.flatten().map(|e| e.text).collect::<String>()
+        };
+        call("Room/r", "open", vec![]).expect("opened");
+        let bo = engine.subscribe(vec!["Room/r".into()], 0, who("user:bo")).expect("opens").0;
+        read(&bo);
+        call("Room/r", "swap", vec![json!("user:bo")]).expect("swapped");
+        let text = read(&bo);
+        assert!(text.contains("user:bo") && !text.contains("SECRET"), "{text}");
+
+        // It is neither there nor gone, for anyone, and the rest of the stream works.
+        let (ana, _) = engine.subscribe(vec!["Room/broken".into(), "Room/r".into()], 0, who("user:ana")).expect("opens");
+        let text = read(&ana);
+        assert!(text.contains("Room/r") && !text.contains("Room/broken"), "{text}");
+        assert_eq!(call("Room/broken", "swap", vec![json!("x")]), call("Room/none", "swap", vec![json!("x")]));
+        drop(engine);
         let _ = std::fs::remove_dir_all(&data);
     }
 

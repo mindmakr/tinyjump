@@ -177,15 +177,20 @@ impl Runtime {
         out
     }
 
-    /// Fields that name `subject` (`@read(..., "self")`), with their objects. `clear` puts
-    /// each back to its default.
+    /// Fields that name `subject` (`@read(..., "self")`, and the `members` of objects with a
+    /// `"member"` rule), with their objects. `clear` puts each back to its default, and takes
+    /// them off the list.
     fn take_named(&mut self, subject: &str, clear: bool) -> Result<Vec<Named>, String> {
-        let mut found = Vec::new();
+        let (mut found, mut lists) = (Vec::new(), Vec::new());
         for class in 0..self.program.objects.len() as u16 {
             if self.is_remote_class(class) {
                 continue;
             }
-            let fields: Vec<Rc<str>> = self.program.objects[class as usize].guards.iter().filter(|g| g.names_a_person()).map(|g| g.field.clone()).collect();
+            let def = &self.program.objects[class as usize];
+            let mut fields: Vec<Rc<str>> = def.guards.iter().filter(|g| g.names_a_person()).map(|g| g.field.clone()).collect();
+            if def.has_members() {
+                fields.push(Rc::from(super::access::MEMBERS));
+            }
             if fields.is_empty() {
                 continue;
             }
@@ -193,6 +198,19 @@ impl Runtime {
                 let o = self.instance(class, &id).map_err(|e| e.message())?;
                 for field in &fields {
                     let state = self.inst(&o).state.clone();
+                    let list = match state.borrow().get(&**field) {
+                        Some(Value::Arr(l)) => Some(l.clone()),
+                        _ => None,
+                    };
+                    if let Some(list) = list {
+                        let theirs = |v: &Value| matches!(v, Value::Str(s) if &**s == subject);
+                        if list.borrow().iter().any(theirs) {
+                            // Cleared below: another object may hold the same list.
+                            lists.push((o.clone(), list.clone()));
+                            found.push((o.clone(), field.clone()));
+                        }
+                        continue;
+                    }
                     if !matches!(state.borrow().get(&**field), Some(Value::Str(s)) if &**s == subject) {
                         continue;
                     }
@@ -204,6 +222,10 @@ impl Runtime {
                     found.push((o.clone(), field.clone()));
                 }
             }
+        }
+        for (o, list) in lists.iter().filter(|_| clear) {
+            list.borrow_mut().retain(|v| !matches!(v, Value::Str(s) if &**s == subject));
+            self.touch(o);
         }
         Ok(found)
     }

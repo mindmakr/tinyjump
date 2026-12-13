@@ -67,6 +67,8 @@ const RECHECK_EVERY: Duration = Duration::from_secs(60);
 const STREAMS_PER_CALLER: usize = 8;
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_TICKETS: usize = 1000;
+/// Objects one stream may list. More of a class are one class stream (`Slot/*`).
+const MAX_LISTED: usize = 1000;
 /// Per-caller HTTP `/api/*` rate limit (`TJ_RATE_LIMIT`, requests per minute; default 600 on
 /// `tj serve`, 0 / off on `tj dev`; 0 disables).
 pub const RATE_LIMIT_ENV: &str = "TJ_RATE_LIMIT";
@@ -1023,23 +1025,33 @@ fn classes(objects: &[String]) -> String {
     classes.join(" ")
 }
 
+/// The objects a stream asks for, each once.
+fn listed(mut objects: Vec<String>) -> Result<Vec<String>, Failure> {
+    objects.sort();
+    objects.dedup();
+    if objects.len() > MAX_LISTED {
+        return Err((400, format!("a stream lists at most {MAX_LISTED} objects; list a class or a prefix instead (Class/*, Class/prefix*)")));
+    }
+    Ok(objects)
+}
+
 /// `POST /api/events/ticket`: a one-time ticket for a stream of the listed objects, bound to
 /// the caller and those objects, stored only by its hash.
 fn ticket(req: &mut Request, front: &Front, authorization: Option<&str>, verified: Option<Result<crate::identity::Verified, Failure>>) -> Result<Json, Failure> {
     let body = read_json(req)?;
-    let objects: Vec<String> = body["objects"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let objects = listed(body["objects"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default())?;
     if objects.is_empty() {
         return Err((400, "list the objects to stream: {\"objects\": [\"Class/id\", ...]}".into()));
     }
     let verified = verified.unwrap_or_else(|| front.identity.verify(authorization))?;
     // The stream checks again when it opens, and names any it refuses.
-    let readable = front.engine.may_read(objects.clone(), verified.caller.clone())?;
-    if readable.len() < objects.len() {
+    let followed = front.engine.may_follow(objects.clone(), verified.caller.clone())?;
+    if followed.len() < objects.len() {
         let who = match &verified.caller {
             Caller::Remote { id, .. } => Actor::id(Some(id)),
             Caller::Trusted(_) => Actor::Admin,
         };
-        let refused: Vec<String> = objects.iter().filter(|o| !readable.contains(o)).cloned().collect();
+        let refused: Vec<String> = objects.iter().filter(|o| !followed.contains(o)).cloned().collect();
         let _ = front.audit.security(Entry::new("refused").who(who).text("request", "ticket").text("classes", &classes(&refused)).num("status", 403));
     }
     let value = hex(&random::<32>().map_err(|e| (500, e))?);
@@ -1080,7 +1092,7 @@ fn stream(req: Request, front: &Front, authorization: Option<String>, mut api_ve
                 (Some(t.caller), t.objects, t.credential.map(StreamAuth::User))
             }
             None => {
-                let objects = query_values(req.url(), "object")?;
+                let objects = listed(query_values(req.url(), "object")?)?;
                 if objects.is_empty() {
                     // Every object, unfiltered, requires `maintain` or the admin key.
                     let ops = front.automation.authenticate(authorization.as_deref(), &front.identity).map_err(|_| (403, "list the objects to stream: ?object=Class/id".to_string()))?;
@@ -1270,6 +1282,8 @@ mod tests {
     #[test]
     fn bad_object_values_are_errors_not_dropped() {
         assert_eq!(query_values("/api/events?object=Room%2Flobby&object=A/b", "object").unwrap(), ["Room/lobby", "A/b"]);
+        assert_eq!(listed(vec!["B/1".into(), "A/1".into(), "B/1".into()]).unwrap(), ["A/1", "B/1"]);
+        assert_eq!(listed((0..=MAX_LISTED).map(|i| format!("A/{i}")).collect()).unwrap_err().0, 400);
         assert_eq!(query_values("/api/events?object=%zz", "object").unwrap_err().0, 400);
         assert!(query_values("/api/events", "object").unwrap().is_empty());
     }

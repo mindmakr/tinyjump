@@ -26,7 +26,7 @@ const MAX_DOCUMENT: u64 = 1 << 20;
 pub const KEY_PREFIX: &str = "tjk_";
 const RELOAD_EVERY: Duration = Duration::from_secs(30);
 /// Words that rules use, which no credential may claim as a role.
-const NOT_ROLES: &[&str] = &["system", "anyone", "signedIn", "owner"];
+const NOT_ROLES: &[&str] = &["system", "anyone", "signedIn", "owner", "member"];
 
 #[derive(Clone)]
 struct Key {
