@@ -186,10 +186,12 @@ final class Sync {
         });
     }
 
-    private void deliver(final String key, final Object state, final long seq) {
+    private void deliver(final int gen, final String key, final Object state, final long seq) {
         tj.main.post(new Runnable() {
             @Override
             public void run() {
+                // From a stream that was replaced: the new one sends it again, if it still may.
+                if (gen != generation) return;
                 // Class/topic streams (`Slot/*`, `Room/studio:*`) keep the highest change number
                 // so reconnects resume cleanly and the stream address stays short.
                 boolean matched = false;
@@ -244,7 +246,7 @@ final class Sync {
                                 JSONObject d = new JSONObject(line.substring(6));
                                 long seq = d.getLong("seq");
                                 cursor = Math.max(cursor, seq); // the stream is in change order
-                                deliver(d.getString("object"), d.get("state"), seq);
+                                deliver(gen, d.getString("object"), d.get("state"), seq);
                             } else if (line.isEmpty()) {
                                 event = null;
                             }

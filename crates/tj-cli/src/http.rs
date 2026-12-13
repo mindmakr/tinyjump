@@ -1055,7 +1055,12 @@ fn have(objects: &[String], seqs: &[u64]) -> Result<HashMap<String, u64>, Failur
     if !seqs.is_empty() && seqs.len() != objects.len() {
         return Err((400, "give one seq for each object, in the same order, or none".into()));
     }
-    Ok(objects.iter().cloned().zip(seqs.iter().copied()).collect())
+    let mut have = HashMap::new();
+    for (object, seq) in objects.iter().zip(seqs) {
+        let lowest = have.entry(object.clone()).or_insert(*seq);
+        *lowest = (*lowest).min(*seq);
+    }
+    Ok(have)
 }
 
 /// The objects a stream asks for, each once.
@@ -1072,8 +1077,12 @@ fn listed(mut objects: Vec<String>) -> Result<Vec<String>, Failure> {
 /// the caller and those objects, stored only by its hash.
 fn ticket(req: &mut Request, front: &Front, authorization: Option<&str>, verified: Option<Result<crate::identity::Verified, Failure>>) -> Result<Json, Failure> {
     let body = read_json(req)?;
-    let objects: Vec<String> = body["objects"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let seqs: Vec<u64> = body["seqs"].as_array().map(|a| a.iter().filter_map(Json::as_u64).collect()).unwrap_or_default();
+    let listed_in = |field: &str| body[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    let objects: Option<Vec<String>> = listed_in("objects").iter().map(|o| o.as_str().map(str::to_string)).collect();
+    let seqs: Option<Vec<u64>> = listed_in("seqs").iter().map(Json::as_u64).collect();
+    let (Some(objects), Some(seqs)) = (objects, seqs) else {
+        return Err((400, "`objects` holds names such as \"Class/id\", and `seqs` change numbers".into()));
+    };
     let have = have(&objects, &seqs)?;
     let objects = listed(objects)?;
     if objects.is_empty() {
@@ -2474,6 +2483,12 @@ mod tests {
         // The same through a ticket.
         let t: Json = serde_json::from_str(&post("events/ticket", json!({ "objects": ["Note/end", "Note/a", "Note/b", "Note/quiet"], "seqs": [0, a, b, quiet] }))).unwrap();
         assert_eq!(names(&first(&format!("{base}/api/events?ticket={}&since=0", t["ok"]["ticket"].as_str().unwrap()), None)), ["Note/b"]);
+        // An object's own number counts, also beside a pattern that has a later one.
+        assert_eq!(names(&first(&format!("{base}/api/events?object=Note/*&seq={}&object=Note/a&seq=0&since=0", b + 1_000_000), None)), ["Note/a"]);
+        for bad in [json!({ "objects": ["Note/a", 7, "Note/b"], "seqs": [1, 2] }), json!({ "objects": ["Note/a"], "seqs": ["x"] })] {
+            let sent = agent.post(&format!("{base}/api/events/ticket")).set("Content-Type", "application/json").send_string(&bad.to_string());
+            assert!(matches!(sent, Err(ureq::Error::Status(400, _))), "{bad}");
+        }
         for bad in ["object=Note/a&object=Note/b&seq=1", "object=Note/a&seq=x"] {
             assert!(matches!(agent.get(&format!("{base}/api/events?{bad}")).call(), Err(ureq::Error::Status(400, _))), "{bad}");
         }

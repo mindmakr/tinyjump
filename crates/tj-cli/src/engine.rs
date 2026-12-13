@@ -104,8 +104,13 @@ impl From<u64> for Resume {
 
 impl Resume {
     fn has(&self, object: &str, seq: u64) -> bool {
-        self.have.get(object).is_some_and(|have| *have >= seq)
-            || self.have.iter().any(|(k, have)| *have >= seq && k.strip_suffix('*').is_some_and(|prefix| object.starts_with(prefix)))
+        if seq <= self.since {
+            return true;
+        }
+        match self.have.get(object) {
+            Some(have) => *have >= seq,
+            None => self.have.iter().any(|(k, have)| *have >= seq && k.strip_suffix('*').is_some_and(|prefix| object.starts_with(prefix))),
+        }
     }
 }
 
@@ -820,11 +825,8 @@ fn run(
                 }
                 // Catch-up and live changes come from this one thread, so the client sees every
                 // change once, in order.
-                for o in rt.changed_since(&objects, resume.since) {
+                for o in rt.changed_unless(&objects, |object, seq| resume.has(object, seq)) {
                     if let Output::Changed { object, state, seq } = o {
-                        if resume.has(&object, seq) {
-                            continue;
-                        }
                         let hidden = rt.hidden_from(&object, &state, events.reader());
                         events.push(changed_event(&object, &rt.without(&object, &state, &hidden), seq));
                     }

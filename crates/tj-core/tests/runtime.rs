@@ -425,8 +425,8 @@ fn change_numbers_order_replicas_and_resume_streams() {
 
     // Resuming a stream: only the objects changed after the client's number come back.
     let lobby = vec!["Room/lobby".to_string(), "Nope/x".to_string()];
-    assert!(server.changed_since(&lobby, third.1).is_empty());
-    let resumed = server.changed_since(&lobby, second.1);
+    assert!(server.changed_unless(&lobby, |_, seq| seq <= third.1).is_empty());
+    let resumed = server.changed_unless(&lobby, |_, seq| seq <= second.1);
     assert!(matches!(&resumed[..], [Output::Changed { seq, .. }] if *seq == third.1), "{resumed:?}");
 
     // A replica ignores states older than its own, so late deliveries never go back in time.
@@ -923,7 +923,7 @@ fn a_person_can_be_exported_and_erased() {
     assert_eq!(boot().export_subject("user:ana").unwrap()["Account/user:ana"]["email"], json!(""), "after a restart too");
     assert_eq!(boot().export_subject("user:bo").unwrap()["Account/user:bo"]["email"], json!("bo@example.com"), "nobody else");
     // A device that reconnects later resumes after its change number and gets the blank.
-    assert!(rt.changed_since(&["Account/user:ana".into()], change.2 - 1).len() == 1);
+    assert!(rt.changed_unless(&["Account/user:ana".into()], |_, seq| seq < change.2).len() == 1);
 }
 
 #[test]
@@ -2982,7 +2982,7 @@ fn a_deleted_object_leaves_its_class_its_replicas_and_its_timers() {
     assert_eq!(reply(&rt.handle(5_002.0, remove(2))), Ok(json!("A")));
     // A class stream resuming from before learns of the deletion.
     let gone = |out: &[Output]| out.iter().any(|o| matches!(o, Output::Changed { object, state: Json::Null, .. } if object == "Slot/s1"));
-    assert!(gone(&rt.changed_since(&["Slot/*".into()], 0)));
+    assert!(gone(&rt.changed_unless(&["Slot/*".into()], |_, _| false)));
     // Still gone after a restart; written to again, it comes back.
     let (mut rt, _) = boot_as(SHELF, store, 6_000.0, true);
     assert_eq!(titles(&mut rt, 6_001.0), json!(["B"]));
@@ -3065,12 +3065,17 @@ fn a_class_stream_resumes_with_the_newest_changes_and_starts_over_for_a_new_user
         Output::Changed { seq, .. } => *seq,
         _ => 0,
     };
-    let all = rt.changed_since(&["Slot/*".into()], 0);
+    let all = rt.changed_unless(&["Slot/*".into()], |_, _| false);
     assert_eq!(all.len(), 1000);
     let newest = all.iter().map(seq).max().unwrap();
     assert!(all.iter().any(|o| matches!(o, Output::Changed { object, .. } if object == "Slot/s0001")), "the last one changed is sent");
-    let resumed = rt.changed_since(&["Slot/*".into(), "Slot/s0001".into()], newest - 1);
+    let resumed = rt.changed_unless(&["Slot/*".into(), "Slot/s0001".into()], |_, seq| seq < newest);
     assert_eq!(resumed.len(), 1, "resuming sends the newest change once: {resumed:?}");
+    // What the device has does not use up the room of the others, nor does another list.
+    let rest = rt.changed_unless(&["Slot/*".into()], |object, _| object >= "Slot/s0004");
+    assert_eq!(rest.iter().map(seq).collect::<Vec<_>>(), [newest - 2, newest - 1, newest]);
+    let two = rt.changed_unless(&["Slot/s0*".into(), "Slot/s1*".into(), "Slot/s0999".into()], |_, _| false);
+    assert_eq!(two.len(), 1005, "999 and 6, each under the cap");
 
     // A device lists the replicas it kept, offline, before the server answers.
     let src = format!("{SLOTS}\nfunction App() {{\n  return <Column>{{Slot.all().map(s => <Text key={{s.id}}>{{s.title}}</Text>)}}</Column>\n}}\n");
@@ -4066,7 +4071,7 @@ export async function callInner(obj: string, m: string, args: any[]): any {
     assert!(!m_out.iter().any(|o| matches!(o, Output::Error { .. })), "reply.is_some() 503 must not also emit Output::Error: {m_out:?}");
     assert_eq!(state(&mut mrt, 3.0, "BoxObj/a")["v"], json!(0), "earlier saved object A must be reverted in memory");
     assert!(!multi_store.0.borrow().data.contains_key("BoxObj/a"), "earlier saved new object A must be removed from disk");
-    assert!(mrt.changed_since(&["BoxObj/a".into()], 0).is_empty(), "rolled-back object A must have seq restored so changed_since does not broadcast it");
+    assert!(mrt.changed_unless(&["BoxObj/a".into()], |_, _| false).is_empty(), "rolled-back object A must have seq restored so changed_since does not broadcast it");
     // reply.is_none() emits exactly ONE Output::Error (the specific save error, no duplicate).
     let m_noreply = mrt.handle(4.0, Input::Call { object: "BoxObj/a".into(), method: "touchTwoAndWait".into(), args: vec![], reply: None, call: None, caller: who("alice", &[]) });
     assert_eq!(m_noreply.iter().filter(|o| matches!(o, Output::Error { .. })).count(), 1, "reply.is_none() must emit exactly 1 Output::Error: {m_noreply:?}");
@@ -4211,7 +4216,7 @@ object LocalOnly { x: number = 0 }
     assert!(get_ref.iter().any(|o| matches!(o, Output::Reply { reply: 5, status: Some(400), error: Some(e), .. } if e.contains("lives on another server"))), "{get_ref:?}");
     assert!(!get_ref.iter().any(|o| matches!(o, Output::Subscribe { .. })), "rejected Get must never emit Subscribe: {get_ref:?}");
     assert!(rt2.may_read("Stock/attacker-99", &Caller::Remote { id: "alice".into(), roles: vec![] }).is_err());
-    assert!(rt2.changed_since(&["Stock/sku-1".into(), "Stock/*".into()], 0).is_empty());
+    assert!(rt2.changed_unless(&["Stock/sku-1".into(), "Stock/*".into()], |_, _| false).is_empty());
 
     // C-050.10: `check_invariants()` skips remote replicas during shadow-boot reload.
     let inv_src = r#"
@@ -4713,7 +4718,7 @@ object View {
     call(&mut srv, 203.0, "Note/other:1", "set", json!(["yo", "secret-2"])).unwrap();
     call(&mut srv, 204.0, "Note/studio:2", "set", json!(["hi2", "secret-3"])).unwrap();
 
-    let catch_up = srv.changed_since(&["Note/studio:*".into()], 0);
+    let catch_up = srv.changed_unless(&["Note/studio:*".into()], |_, _| false);
     let keys_and_seqs: Vec<(String, u64)> = catch_up
         .iter()
         .filter_map(|o| match o {

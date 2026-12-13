@@ -260,6 +260,7 @@ export async function start(opts) {
   const server = opts.server; // base URL of `tj serve`/`tj dev`; '' = same origin; undefined = none
   const replicas = new Map(); // object key -> change number of the state this device has
   let events = null;
+  let connects = 0; // a ticket asked for before the latest of these opens nothing
   let reconnect = null;
   let token = opts.token || null; // sent as `Authorization: Bearer` (docs/access-control.md)
   let user = opts.user || null;
@@ -279,12 +280,13 @@ export async function start(opts) {
   function connectRealtime() {
     if (events) events.close();
     events = null;
+    const mine = ++connects;
     if (!replicas.size) return;
     let since = Infinity;
     const keys = [], seqs = [];
     replicas.forEach((seq, k) => { since = Math.min(since, seq); keys.push(k); seqs.push(seq); });
     if (!token) {
-      openStream(server + '/api/events?' + keys.map((k, i) => 'object=' + encodeURIComponent(k) + '&seq=' + seqs[i]).join('&') + '&since=' + since);
+      openStream(server + '/api/events?' + keys.map((k, i) => 'object=' + encodeURIComponent(k) + '&seq=' + seqs[i]).join('&') + '&since=' + since, keys);
       return;
     }
     fetch(server + '/api/events/ticket', { method: 'POST', headers: auth({ 'content-type': 'application/json' }), body: JSON.stringify({ objects: keys, seqs }) })
@@ -293,13 +295,18 @@ export async function start(opts) {
         return r.json();
       })
       .then((j) => {
+        if (mine !== connects) return;
         if (!j.ok) throw new Error(j.error);
-        openStream(server + '/api/events?ticket=' + encodeURIComponent(j.ok.ticket) + '&since=' + since);
+        openStream(server + '/api/events?ticket=' + encodeURIComponent(j.ok.ticket) + '&since=' + since, keys);
       })
-      .catch(() => { clearTimeout(reconnect); reconnect = setTimeout(connectRealtime, 2000); });
+      .catch(() => {
+        if (mine !== connects) return;
+        clearTimeout(reconnect);
+        reconnect = setTimeout(connectRealtime, 2000);
+      });
   }
 
-  function openStream(url) {
+  function openStream(url, keys) {
     const stream = new EventSource(url);
     events = stream;
     // The server is reachable again: queued calls go now rather than after their backoff.
@@ -313,11 +320,12 @@ export async function start(opts) {
     stream.addEventListener('changed', (e) => {
       const d = JSON.parse(e.data);
       // A class or topic stream (`Slot/*`, `Room/studio:*`) keeps the highest change number for
-      // reconnects so the stream address stays short.
+      // reconnects so the stream address stays short. One added since this stream opened keeps
+      // its own: this stream did not send what came before.
       let matched = false;
       replicas.forEach((seq, pat) => {
         if (pat === d.object || coversPattern(pat, d.object)) {
-          replicas.set(pat, Math.max(seq, d.seq));
+          if (keys.indexOf(pat) >= 0) replicas.set(pat, Math.max(seq, d.seq));
           matched = true;
         }
       });
@@ -344,6 +352,7 @@ export async function start(opts) {
       replicas.clear();
       if (events) events.close();
       events = null;
+      connects++;
       send({ type: 'identity', user, roles });
     } else {
       clearTimeout(reconnect);

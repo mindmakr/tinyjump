@@ -257,6 +257,11 @@ A host keeps one stream for all its replicas:
 
 - Send the `seq` of each, and the lowest as `since`. With `since` alone, one object that has not
   changed for long brings all the others back at each start.
+- The runtime asks for a class or prefix from `0` at each start (`Class.all()`), so those objects
+  are all sent again: the latest 1000 of each pattern.
+- An event may raise only the numbers of what its own stream listed. A pattern added since has not
+  received what came before. When the user changes, drop what the old stream still delivers, and a
+  ticket still on its way.
 - Advance the cursor with each event (the stream is in change order), and reconnect from
   the cursor.
 - Pass every event on as `sync`, with its `seq`.
