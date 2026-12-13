@@ -302,7 +302,8 @@ fn main() -> ExitCode {
     }
     // `tj`, `tj --help`, `tj help` and `--help` after any command print the usage.
     if raw.get(1).is_some_and(|a| matches!(a.as_str(), "--version" | "-V" | "version")) {
-        println!("tj {}", env!("CARGO_PKG_VERSION"));
+        // Releases name the commit they were built from (scripts/release.sh).
+        println!("tj {}{}", env!("CARGO_PKG_VERSION"), option_env!("TJ_COMMIT").map(|c| format!(" ({c})")).unwrap_or_default());
         return ExitCode::SUCCESS;
     }
     if raw.len() < 2
@@ -846,10 +847,6 @@ fn new_key(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn workspace_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
     let file = args.file()?;
     let app_dir = file.parent().unwrap_or(Path::new("."));
@@ -927,11 +924,11 @@ fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
     let automation = if dev_mode { auth::Automation::Open } else { auth::Automation::for_serve()? };
     // The web app: always under `tj dev`, and under `tj serve` with --web.
     let web = if dev_mode || args.web {
-        let wasm = args.wasm.clone().unwrap_or_else(|| workspace_dir().join("target/wasm32-unknown-unknown/small/tj_wasm.wasm"));
+        let wasm = args.wasm.clone().unwrap_or_else(|| build::workspace_dir().join("target/wasm32-unknown-unknown/small/tj_wasm.wasm"));
         if !wasm.exists() {
             return Err(format!("web runtime not found at {}\nbuild it with: cargo web", wasm.display()));
         }
-        Some(Arc::new(Web { source: file.to_path_buf(), web_dir: workspace_dir().join("hosts/web"), wasm }))
+        Some(Arc::new(Web { source: file.to_path_buf(), web_dir: build::workspace_dir().join("hosts/web"), wasm }))
     } else {
         None
     };

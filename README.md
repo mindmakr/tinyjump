@@ -119,6 +119,13 @@ The demo app runs any `examples/<name>/app.tj` (todo by default) with native And
 and 32-bit ARM (about 3–5 MB each, no glibc version requirement). It needs zig and
 `cargo-zigbuild`.
 
+### Releases
+
+`bash scripts/release.sh` packs `tj` for Windows and Linux with the web host and runtime
+beside it, so it runs without a checkout, and `--publish` makes it a GitHub release. `tj` looks
+for those files in `TJ_HOME`, then in its own folder, then in the checkout it was built in.
+Phone apps still need a checkout of the same version.
+
 ## Layout
 
 ```
