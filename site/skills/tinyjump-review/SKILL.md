@@ -24,6 +24,9 @@ Audit a tinyjump application independently — without trusting the builder's as
    - Run `cargo tj test <app.tj>` and inspect `tests/*.trace.jsonl`.
    - Verify critical state transitions have `@invariant` checks and survive restarts (`{"do":"restart"}`) and offline queues.
    - Verify scheduled alarms (`this.schedule(...)`) cancel cleanly (`this.unschedule(...)`) on cancellation/deletion.
+   - **Blocker:** an app with `@server` objects whose deploy setup and own docs do not say where the data folder is kept across deploys
+     (volume or disk), or that keeps `TJ_KEY_FILE` without the folder `<TJ_KEY_FILE>.own/`.
+   - Run `cargo tj check <new app.tj> --against <live app.tj>`: it stops on stored fields that were renamed, removed or retyped.
 
 4. **Visual, Contrast, Accessibility & Global RTL Sweep (`tj review`):**
    - Run `cargo tj review <app.tj> --pseudo` (and `--locale ar` / any locale in `locales/*.json`).

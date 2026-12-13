@@ -140,6 +140,11 @@ replica of it:
 The server is the single authority, so there are no conflicts to resolve. Timers on
 `@server` objects run on the server only.
 
+Their data is in the server's data folder (`--data`). **Keep that folder on storage that outlives a
+deploy**, such as a mounted volume, or each deploy starts the app empty. Renaming or removing a stored field
+drops its values: run `tj check new.tj --against live.tj` first. Write both down in the app's own docs
+([deploying](deploying.md) has a text to copy).
+
 ## Checking input
 
 - **Types are checked for you.** A call from outside (the HTTP API, a device) must give

@@ -138,6 +138,7 @@ over at the first start.
 `tj serve` keeps its records in an SQLite database, `<data>/records.db`, readable by the
 server's user only; the web host uses `localStorage`.
 
+- **Keep the data folder on storage that outlives a deploy** ([deploying](deploying.md)).
 - **Keep the data folder on a local disk.** SQLite's write-ahead log does not work over
   network shares.
 - **To back up a running server,** use `sqlite3 <data>/records.db "VACUUM INTO 'copy.db'"`. Copying

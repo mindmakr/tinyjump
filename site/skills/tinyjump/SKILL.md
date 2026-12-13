@@ -157,11 +157,23 @@ hosts/linux/target/release/tinyjump-linux \
 ```sh
 # Generate scoped API keys & start durable server with encryption at rest
 cargo tj key alice --keys keys.json --role staff
-cargo tj serve path/to/app.tj --port 4700 --host 0.0.0.0 --data ./data
+# (keep --data outside the folder a deploy replaces)
+cargo tj serve path/to/app.tj --port 4700 --host 0.0.0.0 --data /var/lib/my-app
 
 # Or package a single self-contained Linux binary with embedded AOT bytecode
 cargo tj build path/to/app.tj --linux --out dist/my-app
 ```
+
+**Never let a deploy lose the data.** An app with `@server` objects keeps everything in its data folder (`--data` or
+`TJ_DATA`; `/data` in a container). Unless that folder outlives the deploy, each deploy starts the app empty, with no error.
+1. Put the data folder on a mounted volume or persistent disk. If `TJ_KEY_FILE` is set, keep that file **and** the folder
+   `<TJ_KEY_FILE>.own/` too: without them the data cannot be read.
+2. Run one server at a time, and stop the old one before the new one starts (no rolling deploys).
+3. Back up before each deploy, and run `cargo tj check new/app.tj --against live/app.tj`: renaming, removing or retyping
+   a stored field drops its values.
+4. **Write it in the app's own README or architecture notes**: where the data is, what must be kept, how it is backed up.
+   The full guide, with a text to copy, is
+   [docs/deploying.md](https://github.com/mindmakr/tinyjump/blob/main/docs/deploying.md).
 
 ## Step 4 — Pre-Handoff Checklist
 
@@ -169,4 +181,5 @@ Before finishing, always verify and report:
 - `tj check <app.tj> --access --privacy` exits `0` with no unexpected warnings.
 - `tj test <app.tj>` passes all `.trace.jsonl` scenarios.
 - `tj review <app.tj> --pseudo` passes with zero layout/overflow/clipping errors.
+- If the app has `@server` objects: its own docs say where the data is kept across deploys and how it is backed up.
 - Exact commands to run the app on the user's requested target platforms.

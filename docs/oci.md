@@ -73,7 +73,8 @@ podman load -i examples/todo/dist/oci/todo-oci.tar
 skopeo copy oci:examples/todo/dist/oci/layout docker-daemon:todo:0.1.0
 skopeo copy oci:examples/todo/dist/oci/layout docker://ghcr.io/you/todo:0.1.0
 
-# Create keys file (if enforcing API keys) and run rootless with persistent storage;
+# Create keys file (if enforcing API keys) and run rootless with persistent storage. Without
+# the volume on /data, each redeploy starts empty (docs/deploying.md);
 # set TJ_TLS_TERMINATED=1 when running behind a TLS-terminating reverse proxy
 docker run --rm -p 4700:4700 \
   -v todo-data:/data \

@@ -33,4 +33,8 @@ When creating, editing, testing, or packaging a tinyjump app:
    - **iOS (zero-Xcode UIKit `.app`):** `cargo tj build <app.tj> --ios --aot --app-id com.example.app --title "App" --assemble --out dist/ios`
    - **macOS AppKit:** `bash scripts/macos.sh && target/macos/TinyJump.app/Contents/MacOS/TinyJump --app <app.tj>`
    - **Linux GTK 3 (3.1 MB, zero dev headers):** `bash scripts/linux.sh && hosts/linux/target/release/tinyjump-linux --app <app.tj>`
-   - **Self-hosted server:** `cargo tj serve <app.tj> --port 4700` or `cargo tj build <app.tj> --linux --out dist/app`
+   - **Self-hosted server:** `cargo tj serve <app.tj> --port 4700 --data <folder>` or `cargo tj build <app.tj> --linux --out dist/app`
+5. **Never let a deploy lose the data:** the data folder (`--data`, `TJ_DATA`, or `/data` in a container) must be on a volume or disk
+   that outlives the deploy, with `TJ_KEY_FILE` and the folder `<TJ_KEY_FILE>.own/` if set. Run one server at a time, back up, and run
+   `cargo tj check new/app.tj --against live/app.tj` before each deploy. Write this in the app's own docs; the guide and a text to copy
+   are in https://github.com/mindmakr/tinyjump/blob/main/docs/deploying.md

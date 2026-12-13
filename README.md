@@ -146,6 +146,7 @@ docs/            vision, language, host protocol
 
 - [Vision and guardrails](docs/vision.md)
 - [Language](docs/language.md), written for people and AI agents
+- [Deploying without losing data](docs/deploying.md): read it before real people use your app
 - [Access control](docs/access-control.md), [Personal data](docs/privacy.md), [Compliance](docs/compliance.md), [Trust](docs/trust.md) and [Retried external effects](docs/retried-effects.md)
 - [Registry](docs/registry.md) ([mindmakr/tj-plugins](https://github.com/mindmakr/tj-plugins)), [Plugins](docs/plugins.md), [Ask and Tell](docs/ask-tell.md) and [Host protocol](docs/host-protocol.md), for building a host on a new platform
 
