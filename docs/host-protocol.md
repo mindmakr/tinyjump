@@ -130,7 +130,8 @@ which device hosts use, calls `save` and `remove` in turn, and the runtime puts 
 failed one left behind.
 
 Keys are `Class/id` for objects, `tj:alarm/Class/id` for each object that has alarms,
-`tj:message/<id>` for each durable message not yet done, and a few single records such as
+`tj:message/<id>` for each durable message not yet done, `tj:failed/<id>` for each that
+failed, and a few single records such as
 `tj:seq` and `tj:outbox`. The lists `tj:alarms` and `tj:messages` of older versions are taken
 over at the first start.
 
@@ -156,6 +157,40 @@ use). Names become keyed hashes and records are sealed with AES-256-GCM
 encrypted records. `tj store rekey --data <dir>`, with the server stopped, encrypts an
 existing folder, or re-wraps it under the newest key after a line `k2 <64 hex>` is added
 to the key file.
+
+## Failed messages
+
+When the method called by a message (`this.deliver`, or the answer to a `tj:ask`) throws, what
+it changed is undone, and the message moves to a list, in one save. Trying again by itself
+would mostly fail the same way. Fix the cause, then send it again:
+
+```sh
+tj messages                     # id, target, method, sender and error, the latest 200
+tj messages send Job.answered   # or an id, or all
+tj messages drop <id>
+```
+
+- **Sent again, it is the same message:** same arguments, caller and roles as at first, and the
+  same `crypto.idempotencyKey`s, so a payment service sees one payment. If it fails again, it
+  comes back to the list.
+- **`failed part way` (`partly`)** means it failed after an `await`. What the method saved before
+  that stays, and sending it again starts the method from the top. Make such a method skip what
+  is done (`docs/retried-effects.md`).
+- A message to a class or method the app no longer has is listed too, for a version that has it.
+- A new version of the app (reload, rollback) ends the calls that wait at an `await`: those of
+  messages are listed. A call stopped by a crash there is not: nothing is left to list it.
+- **The arguments are not shown,** as they can hold what people wrote. The error is: keep what
+  people wrote out of what a method throws.
+- **Sending many again** stops when half of the queue (5,000) is full, so what the app sends
+  meanwhile still fits. Send the rest when those are through.
+- **Bounded:** 1,000 for each method, the oldest dropped first, and 30 days. The log names what is
+  dropped. Watch `tj_messages_failed` in `/_tj/metrics`.
+- Erasing a person drops the messages they sent, failed or waiting, those from or to their objects,
+  and those whose arguments hold their id as a value or in an object's key (not inside a longer
+  text). An error that names them is cleared. Those to an object under `@legalHold` go with it.
+- **One that cannot be read** is named by `tj messages` and stops nothing else. An erasure is
+  carried out but answers `503` while there is one, as it may name the person: restore it from a
+  backup or drop it, then erase again.
 
 ## Foreign-language hosts
 
@@ -265,12 +300,12 @@ Bearer <key>`:
 - **Scoped operational keys (recommended):** entries in `TJ_KEYS` created with
   `tj key <name> --keys keys.json --ops observe|test|maintain` (audited as `ops:<name>`,
   hot-reloaded on revocation). `observe` can read `/_tj/manifest`, `/_tj/metrics`,
-  `/_tj/inspect` (`@pii` masked) and `/_tj/leases`; `test` adds `/_tj/input` on `tj dev`
+  `/_tj/inspect` (`@pii` masked), `/_tj/messages` and `/_tj/leases`; `test` adds `/_tj/input` on `tj dev`
   only (refused on live `tj serve`); `maintain` adds `/_tj/input`, `/_tj/privacy`,
-  `/_tj/reload`, `/_tj/rollback`, unfiltered `/api/events` and force-releasing any lease.
+  sending or dropping `/_tj/messages`, `/_tj/reload`, `/_tj/rollback`, unfiltered `/api/events` and force-releasing any lease.
 - **Admin key (`TJ_ADMIN_KEY`, 24+ characters):** grants full `maintain` access (audited as
   `admin`). Without either `TJ_ADMIN_KEY` or `TJ_KEYS`, automation is off (`403`).
-- `tj review`, `tj stats`, `tj mcp`, `tj lease`, `tj privacy`, `tj reload` and `tj rollback`
+- `tj review`, `tj stats`, `tj mcp`, `tj lease`, `tj privacy`, `tj messages`, `tj reload` and `tj rollback`
   send `TJ_OPS_KEY` when set, falling back to `TJ_ADMIN_KEY`. `tj dev` and debug builds of
   the Android and iOS hosts stay open when no key is sent, because they are for your own
   machine.
@@ -297,6 +332,8 @@ Every snapshot also carries `stats`, the runtime statistics:
 - `stats.objects["Cart"]` holds the number of objects loaded, `stats.waiting["Cart"]` the
   calls waiting for `@exclusive` objects of that class, and `stats.maxBytes["Cart"]` the
   largest persisted JSON record size (in bytes) among loaded objects of that class.
+- `stats.messages.waiting` counts the messages not delivered yet, and
+  `stats.messages.failed["Job.answered"]` those whose method failed (below).
 
 `tj serve` (and `tj dev`, except `TJ_RATE_LIMIT` which defaults to `0` / off in `tj dev`)
 also enforces configurable operational guardrails:
@@ -348,6 +385,8 @@ Three tools build on this:
   is observing, testing or maintaining the app (`holder`, `role`, `scope`, `exclusive`,
   `expiresAt`). Exclusive leases (`maintain`) reject collisions (`409`) and expire
   automatically.
+- **`/_tj/messages`** (`GET`: `observe`; `POST { action: "send" | "drop", which }`: `maintain`;
+  CLI: `tj messages`) is the list of failed messages, below.
 - **`POST /_tj/reload` & `POST /_tj/rollback`** (`maintain` scope; CLI: `tj reload`, `tj rollback`)
   perform validated, zero-data-loss live upgrades on `tj serve`: compile the candidate bundle,
   check `--compliance` and schema/rule compatibility (`409` on breaking changes unless

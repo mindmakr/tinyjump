@@ -21,6 +21,8 @@
 //!   DELETE /_tj/leases/{id}           -> release own lease, or any lease with `maintain`
 //!   POST /_tj/input                   -> body: one protocol Input (`test` on dev; `maintain` on serve)
 //!   POST /_tj/privacy                 -> export or erase a person's data (`maintain`)
+//!   GET  /_tj/messages                -> messages whose method failed (`observe`)
+//!   POST /_tj/messages                -> send them again or drop them (`maintain`)
 //!   POST /_tj/reload                  -> shadow-boot, verify & swap live app bundle (`maintain`)
 //!   POST /_tj/rollback                -> roll back to the previous known-good bundle (`maintain`)
 //!   (`/_tj/*` needs a scoped `--ops` key in `TJ_KEYS` or `TJ_ADMIN_KEY` on `tj serve`; see auth.rs)
@@ -764,6 +766,27 @@ fn handle(mut req: Request, front: &Front) {
                 engine.privacy(subject.to_string(), action == "erase")
             }))
         }
+        // Messages whose method failed (docs/host-protocol.md, "Failed messages").
+        (Method::Get, ["_tj", "messages"]) => {
+            asked = Some(("messages", None, None));
+            let ops = ops_access.as_ref().expect("authenticated");
+            result_response(ops.require(OpsScope::Observe, dev_mode, "/_tj/messages").and_then(|()| {
+                front.audit.security(Entry::new("admin").who(ops.actor()).text("request", "messages"))?;
+                engine.failed_messages()
+            }))
+        }
+        (Method::Post, ["_tj", "messages"]) => {
+            asked = Some(("messages", None, None));
+            let ops = ops_access.as_ref().expect("authenticated");
+            result_response(ops.require(OpsScope::Maintain, dev_mode, "/_tj/messages").and_then(|()| read_json(&mut req)).and_then(|j| {
+                let (Some(action @ ("send" | "drop")), Some(which)) = (j["action"].as_str(), j["which"].as_str().filter(|s| !s.is_empty())) else {
+                    return Err((400, "send {\"action\": \"send\" or \"drop\", \"which\": \"<id>, <Class.method> or all\"}".into()));
+                };
+                check_lease(&front.leases, ops, "app")?;
+                front.audit.security(Entry::new("admin").who(ops.actor()).text("request", &format!("messages {action}")).text("which", which))?;
+                engine.settle_failed(action == "send", which.to_string())
+            }))
+        }
         (Method::Post, ["_tj", "input"]) => {
             asked = Some(("input", None, None));
             let ops = ops_access.as_ref().expect("authenticated");
@@ -1367,6 +1390,16 @@ mod tests {
 
         assert_eq!(call("POST", "/_tj/input", Some(&obs), Some(json!({ "type": "tick" }))).0, 403);
         assert_eq!(call("POST", "/_tj/privacy", Some(&obs), Some(json!({ "action": "export", "subject": "key:ana" }))).0, 403);
+
+        // Failed messages: `observe` lists them, only `maintain` sends them again or drops them.
+        assert_eq!(call("GET", "/_tj/messages", Some(&ana), None).0, 403);
+        assert_eq!(call("GET", "/_tj/messages", Some(&obs), None), (200, json!({ "ok": { "total": 0, "messages": [], "unreadable": [] } })));
+        for action in ["send", "drop"] {
+            let body = json!({ "action": action, "which": "all" });
+            assert_eq!(call("POST", "/_tj/messages", Some(&obs), Some(body.clone())).0, 403);
+            assert_eq!(call("POST", "/_tj/messages", Some(&mnt), Some(body)).0, 404);
+        }
+        assert_eq!(call("POST", "/_tj/messages", Some(&mnt), Some(json!({ "action": "send" }))).0, 400);
 
         // `ops:test` is refused on live `tj serve` /_tj/input and /_tj/privacy.
         assert_eq!(call("POST", "/_tj/input", Some(&tst), Some(json!({ "type": "tick" }))).0, 403);

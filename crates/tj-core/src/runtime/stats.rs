@@ -97,7 +97,7 @@ impl Runtime {
         #[cfg(feature = "server")]
         {
             let bytes: Map<String, Json> = self.program.objects.iter().zip(max_bytes).filter(|(_, n)| *n > 0).map(|(o, n)| (o.name.to_string(), json!(n))).collect();
-            json!({ "methods": methods, "objects": objects, "maxBytes": bytes, "waiting": self.waiting_json() })
+            json!({ "methods": methods, "objects": objects, "maxBytes": bytes, "waiting": self.waiting_json(), "messages": self.messages_json() })
         }
         #[cfg(not(feature = "server"))]
         {

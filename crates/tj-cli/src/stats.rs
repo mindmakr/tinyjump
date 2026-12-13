@@ -242,6 +242,8 @@ impl Stats {
             "methodErrors": sum("methods", Some("errors")),
             "methodRefused": sum("methods", Some("refused")),
             "waitingExclusive": sum("waiting", None),
+            "messagesWaiting": core["messages"]["waiting"],
+            "messagesFailed": core["messages"]["failed"].as_object().map_or(0, |m| m.values().filter_map(Json::as_u64).sum()),
             "realtimeClients": self.clients.load(Relaxed),
             "auditDropped": audit_dropped,
             "activeLeases": active_leases,
@@ -290,6 +292,11 @@ impl Stats {
         let _ = writeln!(out, "# TYPE tj_calls_waiting gauge\n# HELP tj_calls_waiting Calls waiting for an @exclusive object, by class.");
         for (class, n) in core["waiting"].as_object().unwrap_or(&empty) {
             let _ = writeln!(out, "tj_calls_waiting{{class=\"{}\"}} {}", escape(class), n.as_u64().unwrap_or(0));
+        }
+        let _ = writeln!(out, "# TYPE tj_messages_waiting gauge\n# HELP tj_messages_waiting Messages not delivered yet.\ntj_messages_waiting {}", core["messages"]["waiting"].as_u64().unwrap_or(0));
+        let _ = writeln!(out, "# TYPE tj_messages_failed gauge\n# HELP tj_messages_failed Messages whose method failed, until sent again or dropped, by method.");
+        for (name, n) in core["messages"]["failed"].as_object().unwrap_or(&empty) {
+            let _ = writeln!(out, "tj_messages_failed{{{}}} {}", method_labels(name), n.as_u64().unwrap_or(0));
         }
         histogram(&mut out, "tj_method_duration_seconds", "Time from a call reaching the runtime to its answer", &self.methods.snapshot(), method_labels);
         histogram(&mut out, "tj_effect_duration_seconds", "Time to perform an effect", &self.effects.snapshot(), |kind| format!("kind=\"{}\"", escape(kind)));
@@ -422,13 +429,15 @@ mod tests {
         s.method("Cart.add", Duration::from_millis(3), true);
         s.method("Cart.add", Duration::from_millis(30), false);
         s.effect("plugin.ai", Duration::from_secs(2), true);
-        let core = json!({ "methods": { "Cart.add": { "calls": 2, "errors": 1, "refused": 4, "steps": 900 } }, "objects": { "Cart": 3 }, "waiting": { "Cart": 1 } });
+        let core = json!({ "methods": { "Cart.add": { "calls": 2, "errors": 1, "refused": 4, "steps": 900 } }, "objects": { "Cart": 3 }, "waiting": { "Cart": 1 }, "messages": { "waiting": 2, "failed": { "Cart.add": 3 } } });
         let text = s.openmetrics(&core);
         for line in [
             "tj_method_calls_total{class=\"Cart\",method=\"add\"} 2",
             "tj_method_refused_total{class=\"Cart\",method=\"add\"} 4",
             "tj_objects_loaded{class=\"Cart\"} 3",
             "tj_calls_waiting{class=\"Cart\"} 1",
+            "tj_messages_waiting 2",
+            "tj_messages_failed{class=\"Cart\",method=\"add\"} 3",
             "tj_method_duration_seconds_bucket{class=\"Cart\",method=\"add\",le=\"0.005\"} 1",
             "tj_method_duration_seconds_bucket{class=\"Cart\",method=\"add\",le=\"+Inf\"} 2",
             "tj_method_duration_seconds_count{class=\"Cart\",method=\"add\"} 2",

@@ -77,6 +77,8 @@ enum Msg {
     Stats(Sender<Json>),
     /// Export (`erase: false`) or erase everything held about a person.
     Privacy { subject: String, erase: bool, done: Sender<Result<Json, Failure>> },
+    /// Failed messages: lists them, or with `(send, which)` sends them again or drops them.
+    Messages { act: Option<(bool, String)>, done: Sender<Result<Json, Failure>> },
     /// Fast file-watcher reload used by `tj dev` (optionally updating resolved device permissions).
     Reload(String, Option<std::collections::BTreeMap<String, crate::device_perms::DevicePermission>>),
     /// Shadow-booted, compatibility- and invariant-checked live reload (`POST /_tj/reload`).
@@ -395,6 +397,22 @@ impl Engine {
     pub fn privacy(&self, subject: String, erase: bool) -> Result<Json, Failure> {
         let (done, r) = channel();
         self.tx.send(Msg::Privacy { subject, erase, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
+        Self::wait(&r)?
+    }
+
+    /// The messages whose method failed (docs/host-protocol.md, "Failed messages").
+    pub fn failed_messages(&self) -> Result<Json, Failure> {
+        self.messages(None)
+    }
+
+    /// Sends failed messages again, or drops them: an id, a method or `all`.
+    pub fn settle_failed(&self, send: bool, which: String) -> Result<Json, Failure> {
+        self.messages(Some((send, which)))
+    }
+
+    fn messages(&self, act: Option<(bool, String)>) -> Result<Json, Failure> {
+        let (done, r) = channel();
+        self.tx.send(Msg::Messages { act, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
         Self::wait(&r)?
     }
 
@@ -727,6 +745,14 @@ fn run(
                     }
                 }
             }
+            Ok(Msg::Messages { act, done }) => {
+                let _ = done.send(match act {
+                    None => Ok(rt.failed_messages()),
+                    Some((true, which)) => rt.send_failed(&which).map(|n| json!({ "sent": n })),
+                    Some((false, which)) => rt.drop_failed(&which).map(|n| json!({ "dropped": n })),
+                });
+                rt.handle(now_ms(), Input::Tick)
+            }
             Ok(Msg::EffectDone(gen, id, result)) => {
                 if gen != d.generation {
                     continue;
@@ -810,8 +836,7 @@ fn run(
                         if let Ok(mut s) = live_source.lock() {
                             *s = source;
                         }
-                        rt = new_rt;
-                        d.on_swap(&mut rt);
+                        d.swap(&mut rt, new_rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -861,8 +886,7 @@ fn run(
                         whiteboard.store(has_wb, Ordering::Relaxed);
                         gfx.store(has_gfx, Ordering::Relaxed);
                         has_frame.store(hf, Ordering::Relaxed);
-                        rt = new_rt;
-                        d.on_swap(&mut rt);
+                        d.swap(&mut rt, new_rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -924,8 +948,7 @@ fn run(
                         whiteboard.store(has_wb, Ordering::Relaxed);
                         gfx.store(has_gfx, Ordering::Relaxed);
                         has_frame.store(hf, Ordering::Relaxed);
-                        rt = new_rt;
-                        d.on_swap(&mut rt);
+                        d.swap(&mut rt, new_rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -972,8 +995,7 @@ fn run(
                             whiteboard.store(has_wb, Ordering::Relaxed);
                             gfx.store(has_gfx, Ordering::Relaxed);
                             has_frame.store(hf, Ordering::Relaxed);
-                            rt = prev_rt;
-                            d.on_swap(&mut rt);
+                            d.swap(&mut rt, prev_rt);
                             if let Ok(mut m) = manifest.lock() {
                                 *m = prev_manifest;
                             }
@@ -1044,10 +1066,12 @@ fn privacy_effect(rt: &mut Runtime, d: &mut Dispatch, effect: u32, method: &str,
 }
 
 impl Dispatch {
-    /// Runs after every runtime swap: bumps `generation` so stale `EffectDone`s from the old
+    /// Puts the runtime of another version in place: bumps `generation` so stale `EffectDone`s from the old
     /// runtime are ignored, clears uncompleted replies/privacy effects, and closes any SSE
     /// subscribers whose `@read` rules tightened under the new bundle.
-    fn on_swap(&mut self, rt: &mut Runtime) {
+    fn swap(&mut self, rt: &mut Runtime, mut next: Runtime) {
+        next.take_over(rt);
+        *rt = next;
         self.generation += 1;
         self.replies.clear();
         self.privacy.clear();
@@ -1478,8 +1502,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let source = r#"@server @read("member") object Room {
   members: string[] = []
+  opened: boolean = false
   log: string[] = []
-  @allow("signedIn") open() { check(this.members.length === 0, "members", "taken"); this.members.push(caller.id) }
+  @allow("signedIn") open() { check(!this.opened, "opened", "taken"); this.opened = true; this.members.push(caller.id) }
   @allow("member") add(who: string) { this.members.push(who) }
   @allow("member") drop(who: string) { this.members = this.members.filter(m => m !== who); this.emit("left", { who }) }
   @allow("member") say(text: string) { this.log.push(text); this.emit("said", { text }) }

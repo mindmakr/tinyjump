@@ -97,6 +97,8 @@ TJ_ADMIN_KEY=... tj privacy erase user:ana --target https://shop.example.com
 - Erase also drops the alarms the person scheduled on other objects (a reminder on a
   shared board, say). Shared objects never held their id in readable form: a call made
   once keeps a keyed hash of the caller, and only for 72 hours.
+- Failed messages (docs/host-protocol.md) that are from the person, to their objects, or name
+  them in their arguments are in the export and go with an erase.
 - An object under a legal hold (below) is kept, and the answer says until when; it is
   erased when the hold ends.
 - Both are admin requests (`/_tj/privacy`), written to the audit log before they run. Erase

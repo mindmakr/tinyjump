@@ -21,6 +21,13 @@ pub trait Store {
     }
     /// All keys starting with `prefix`.
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String>;
+    /// Like `keys`, but a record that cannot be opened is listed too, under the name it is
+    /// stored by when its key cannot be told: `load` fails for that name and `remove` takes it.
+    /// For a list that one damaged record must not hide.
+    #[cfg(feature = "server")]
+    fn keys_and_damaged(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.keys(prefix)
+    }
     /// Deletes a record.
     fn remove(&mut self, _key: &str) -> Result<(), String> {
         Err("this store cannot delete records".into())

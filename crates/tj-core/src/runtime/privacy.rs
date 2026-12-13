@@ -158,6 +158,7 @@ impl Runtime {
         for (o, field) in self.take_named(subject, false)? {
             out.insert(format!("{}#{field}", o.key()), Json::from(subject));
         }
+        self.failed_about(subject, &mut out);
         Ok(Json::Object(out))
     }
 
@@ -354,6 +355,9 @@ impl Runtime {
             }
             self.save_erasures().map_err(|e| (503, format!("the erasure was done, but the objects under a legal hold could not be put on the list to erase later: {e}; try again")))?;
         }
+        if let Some(e) = self.unread_error() {
+            return Err((503, e));
+        }
         Ok(Erasure { erased, held, outputs: std::mem::take(&mut self.outputs) })
     }
 
@@ -382,23 +386,25 @@ impl Runtime {
         }
     }
 
-    /// Drops pending durable cross-object messages belonging to `subject` or referencing
-    /// a personal object whose id matches `subject` (except targets retained under `@legalHold`).
+    /// Drops durable messages, waiting or failed, that are from `subject`, to or from an object
+    /// of theirs, or name them in their arguments, where `tj:ask` puts who answered. Those to an
+    /// object under `@legalHold` stay until its hold ends.
     fn drop_messages_of(&mut self, subject: &str, held: &[(String, f64)]) {
+        let program = self.program.clone();
         let is_person_key = |key: &str| {
             let Some((cls, id)) = key.split_once('/') else { return false };
-            id == subject && self.program.object(cls).is_some_and(|c| self.program.objects[c as usize].belongs_to_a_person())
+            // A class this version does not have may have been a person's.
+            id == subject && program.object(cls).map_or(true, |c| program.objects[c as usize].belongs_to_a_person())
         };
         let should_drop = |m: &super::objects::DurableMessage| {
             if held.iter().any(|(k, _)| k == &m.to) {
                 return false;
             }
             let by_subject = matches!(&m.caller, Some(crate::runtime::protocol::Caller::Remote { id, .. }) if id == subject);
-            by_subject || is_person_key(&m.to) || is_person_key(&m.from)
+            by_subject || is_person_key(&m.to) || is_person_key(&m.from) || m.args.iter().any(|a| super::failed::names(a, subject))
         };
-        self.staged_messages.retain(|m| !should_drop(m));
-        let dropped: Vec<u64> = self.messages.iter().filter(|m| should_drop(m)).map(|m| m.id).collect();
-        self.done_messages.extend(dropped);
+        self.drop_messages(should_drop);
+        self.clear_errors_naming(subject);
     }
 
     fn save_erasures(&mut self) -> Result<(), String> {
@@ -532,6 +538,13 @@ impl Runtime {
         }
         if hold.is_some_and(|h| self.now < changed + h) {
             return Ok(());
+        }
+        if waiting.is_some() {
+            // They were kept for the hold.
+            self.drop_messages(|m| m.to == key);
+            if !self.flush_from(self.outputs.len()) {
+                return Err("its messages could not be dropped; the next round tries again".into());
+            }
         }
         self.store.forget(key)?;
         if loaded {

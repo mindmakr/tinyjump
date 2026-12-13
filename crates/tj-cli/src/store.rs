@@ -24,6 +24,19 @@ impl OverlayStore {
     pub fn new(base: Box<dyn Store>) -> OverlayStore {
         OverlayStore { base, writes: HashMap::new(), forgotten: HashSet::new() }
     }
+
+    /// The keys listed by `base`, with those written since and without those removed.
+    fn over(&self, base: Vec<String>, prefix: &str) -> Vec<String> {
+        let mut set: BTreeSet<String> = base.into_iter().collect();
+        for (k, v) in &self.writes {
+            if v.is_none() {
+                set.remove(k);
+            } else if k.starts_with(prefix) {
+                set.insert(k.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
 }
 
 impl Store for OverlayStore {
@@ -62,17 +75,13 @@ impl Store for OverlayStore {
     }
 
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
-        let mut set: BTreeSet<String> = self.base.keys(prefix)?.into_iter().collect();
-        for (k, v) in &self.writes {
-            if k.starts_with(prefix) {
-                if v.is_some() {
-                    set.insert(k.clone());
-                } else {
-                    set.remove(k);
-                }
-            }
-        }
-        Ok(set.into_iter().collect())
+        let base = self.base.keys(prefix)?;
+        Ok(self.over(base, prefix))
+    }
+
+    fn keys_and_damaged(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        let base = self.base.keys_and_damaged(prefix)?;
+        Ok(self.over(base, prefix))
     }
 }
 

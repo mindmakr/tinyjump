@@ -72,17 +72,18 @@ never share one:
 admin key. Make them in the same `TJ_KEYS` file with `tj key <name> --keys keys.json --ops <scope>`:
 
 - **`observe`** (critics, monitors, dashboards): `GET /_tj/manifest`, `/_tj/metrics`,
-  `/_tj/inspect` (`@pii` masked), `/_tj/leases` and acquiring/releasing own `observe`
+  `/_tj/inspect` (`@pii` masked), `/_tj/messages`, `/_tj/leases` and acquiring/releasing own `observe`
   leases. Zero writes and zero privacy access.
 - **`test`** (testers): everything in `observe`, plus `POST /_tj/input` **only** on `tj dev`
   (refused with `403` on a live `tj serve` store), plus own `observe`/`test` leases.
 - **`maintain`** (maintainers, operators): everything, including `POST /_tj/input`,
-  `POST /_tj/privacy` (`export` and `erase`), `POST /_tj/reload`, `POST /_tj/rollback`,
+  `POST /_tj/privacy` (`export` and `erase`), `POST /_tj/messages` (`send` and `drop`),
+  `POST /_tj/reload`, `POST /_tj/rollback`,
   unfiltered `/api/events`, exclusive leases, and force-releasing any lease.
 
 Each operational key is audited under its own name (`ops:<name>`), can be revoked by
 removing its line from `TJ_KEYS`, and works on `tj serve` even when `TJ_ADMIN_KEY` is unset.
-CLI tools (`tj review`, `tj stats`, `tj mcp`, `tj lease`, `tj privacy`, `tj reload`,
+CLI tools (`tj review`, `tj stats`, `tj mcp`, `tj lease`, `tj privacy`, `tj messages`, `tj reload`,
 `tj rollback`, `tj retro`) send `TJ_OPS_KEY` when set, falling back to `TJ_ADMIN_KEY`. The
 legacy admin key (`TJ_ADMIN_KEY`) remains supported as full `maintain` access (`who: "admin"`).
 
@@ -222,8 +223,10 @@ URLs, streams and logs.
   the caller is taken off the list meanwhile. A retry of the call by which someone left is
   refused.
 - **Whoever may change `members` decides who reads.** Check in the code who may add people,
-  and that a new object is really new (`check(this.members.length === 0, ...)`). A list
-  assigned from another object is copied, so the two never share one.
+  and that a new object is really new, with a field of its own (`check(!this.opened, ...)`).
+  An empty list does not show it: when the last member leaves or is erased, a stranger could
+  open the object and read what is in it. A list assigned from another object is copied, so
+  the two never share one.
 - Every member sees the whole list, unless the field has a narrower `@read`. Tools see it too.
 - Erasing a person takes them off every such list, and an export names the lists
   ([privacy.md](privacy.md)). What they wrote in the object stays, unless it is a `@by` list.
@@ -337,7 +340,7 @@ can come later, as a plugin.
     `by`, `user`).
 - `tj key` makes API keys and scoped `--ops` keys (above).
 - `tj lease list|acquire|release` manages operational work leases on `/_tj/leases`.
-- `tj mcp`, `tj review`, `tj stats`, `tj lease`, `tj privacy`, `tj reload`, `tj rollback`
+- `tj mcp`, `tj review`, `tj stats`, `tj lease`, `tj privacy`, `tj messages`, `tj reload`, `tj rollback`
   and `tj retro` send `TJ_OPS_KEY` when set, or `TJ_ADMIN_KEY`.
 
 ## Later
