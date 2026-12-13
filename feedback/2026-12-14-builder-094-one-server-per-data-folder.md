@@ -21,7 +21,7 @@ SQLite lock, so there is no new dependency, and it works with the Rust versions 
 
 On Windows: a second server and `tj store rekey` are refused, a live reload still works, and a server starts right after the
 first one was killed. In Docker, with two containers on one volume: the second is refused, and a new one starts after the
-first was killed.
+first was killed. The same with a Windows folder mounted into both.
 
 ## Case against
 
@@ -33,4 +33,4 @@ first was killed.
 ## Not done
 
 - Nothing guards a folder on a network share, which is not supported anyway.
-- The lock was not tried on macOS by hand.
+- The lock was not tried on macOS by hand, nor between a container and a program outside it.

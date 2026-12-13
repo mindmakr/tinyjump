@@ -877,13 +877,14 @@ fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
         return Err("--as is for `tj dev` on this machine only (with --host 127.0.0.1)".into());
     }
     let identity = identity::Identity::new(args.as_user.as_deref())?;
+    // Before the plugins, which may need what the other server's are using.
+    let _claim = store::claim(&data)?;
     // In dev mode the browser runs the UI; the server keeps the backend objects. Dev also
     // explains refusals, which a real server must not.
     let plugins = Arc::new(plugins::load(file, &args.plugins)?);
     plugins.start_all()?;
     // Checked before anything starts: a folder that mixes plain and sealed records, or a key
     // file that cannot be read, stops the server here.
-    let _claim = store::claim(&data)?;
     let (_, storage) = sealed::open_store(&data, &[])?;
     let flow_errs = if is_bytecode { Vec::new() } else { tj_core::check_remote_flows(&source, &remote_dests) };
     if !flow_errs.is_empty() {
