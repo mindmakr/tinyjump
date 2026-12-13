@@ -9,6 +9,16 @@ use std::collections::BTreeMap;
 pub trait Store {
     fn load(&mut self, key: &str) -> Result<Option<String>, String>;
     fn save(&mut self, key: &str, value: &str) -> Result<(), String>;
+    /// Writes (`Some`) and deletes (`None`) records as one change: everything one turn did.
+    /// A server's store keeps all of it or, on an error or a crash, none: a message leaves
+    /// with the change it made, and nothing is half done after a restart. This default, for
+    /// devices, does one after another, and the runtime puts back what a failure left behind.
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        writes.iter().try_for_each(|(key, value)| match value {
+            Some(v) => self.save(key, v),
+            None => self.remove(key),
+        })
+    }
     /// All keys starting with `prefix`.
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String>;
     /// Deletes a record.
@@ -21,6 +31,9 @@ pub trait Store {
     fn forget(&mut self, _key: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Clears erased text out of the store's own working files, such as a database's log.
+    /// Called once the blanks are saved. A store that cannot do it yet does it later.
+    fn scrub(&mut self) {}
     /// Whether the record of `key` cannot be read because its key was destroyed (`forget`):
     /// an erasure that could not finish, or a copy restored from a backup. Any other failure
     /// to read is an error, never this.

@@ -66,6 +66,9 @@ impl Store for SharedStore {
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
         self.0.borrow_mut().save(key, value)
     }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        self.0.borrow_mut().commit(writes)
+    }
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
         self.0.borrow_mut().keys(prefix)
     }
@@ -74,6 +77,9 @@ impl Store for SharedStore {
     }
     fn forget(&mut self, key: &str) -> Result<(), String> {
         self.0.borrow_mut().forget(key)
+    }
+    fn scrub(&mut self) {
+        self.0.borrow_mut().scrub();
     }
     fn is_erased(&mut self, key: &str) -> Result<bool, String> {
         self.0.borrow_mut().is_erased(key)

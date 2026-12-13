@@ -124,9 +124,28 @@ Containers handle no layout props themselves. They place children at their frame
 ## Storage
 
 `Store` is synchronous: `load(key)`, `save(key, json)`, `keys(prefix)`, `remove(key)`
-(sign-out deletes the person's device records). Keys are
-`Class/id` plus `tj:alarms`. The CLI uses one file per key, readable by the server's user
-only, and the web host uses `localStorage`.
+(sign-out deletes the person's device records) and `commit(writes)`, which saves everything
+one turn changed. A server's store must keep all of a commit or none of it. The default,
+which device hosts use, calls `save` and `remove` in turn, and the runtime puts back what a
+failed one left behind.
+
+Keys are `Class/id` for objects, `tj:alarm/Class/id` for each object that has alarms,
+`tj:message/<id>` for each durable message not yet done, and a few single records such as
+`tj:seq` and `tj:outbox`. The lists `tj:alarms` and `tj:messages` of older versions are taken
+over at the first start.
+
+`tj serve` keeps its records in an SQLite database, `<data>/records.db`, readable by the
+server's user only; the web host uses `localStorage`.
+
+- **Keep the data folder on a local disk.** SQLite's write-ahead log does not work over
+  network shares.
+- **To back up a running server,** use `sqlite3 <data>/records.db "VACUUM INTO 'copy.db'"`. Copying
+  the folder is safe only while the server is stopped.
+- **Coming from a version that kept one file per record,** the first start imports the files
+  and moves them to `<data>/before-database/`. To go back, stop the server, move them back
+  into `<data>` and move `records.db`, `records.db-wal` and `records.db-shm` away together
+  (recent changes may be only in the second); changes made since are not in them. Delete the
+  folder when you no longer need it: erasing a person does not reach it (`docs/privacy.md`).
 
 A record that exists but cannot be read is an error, never "not found": an object that
 started empty would overwrite it on its next save. The call fails with status 503 instead.

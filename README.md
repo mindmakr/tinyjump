@@ -123,7 +123,7 @@ and 32-bit ARM (about 3–5 MB each, no glibc version requirement). It needs zig
 
 ```
 crates/tj-core   language (syntax, compiler), VM, I/O-free runtime, UI catalog + diff
-crates/tj-cli    `tj`: check / serve / dev — HTTP API, realtime SSE, file store, effects
+crates/tj-cli    `tj`: check / serve / dev — HTTP API, realtime SSE, SQLite store, effects
 crates/tj-wasm   the runtime as a WebAssembly module with a JSON C ABI
 crates/tj-android  the runtime as a JNI library for Android
 crates/tj-ffi    the runtime behind a C ABI (static library) for iOS, macOS and desktop

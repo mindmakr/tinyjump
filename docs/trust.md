@@ -22,19 +22,18 @@ draft, and this version corrects them. The agreed build order is at the end.
 
 ## 1. Saving: nothing lost, nothing claimed that did not happen
 
-- **The file store syncs to disk.** Each record is written to a temporary file, synced,
-  renamed over the old one, and the folder is synced too. A crash leaves either the old
-  record or the new one.
-- **A failed save is a failed call.** If any object touched by a call cannot be saved, the
-  call answers with an error. A call made once (with a call id) is not recorded, so its
-  retry runs again. If the disk took the record but reported an error, the server writes the
-  old one back, again each second until it works, so a refused change does not return after
-  a restart. An erasure is the exception: what it blanked stays blank.
+- **A turn is saved whole or not at all.** Everything one turn changed goes to the server's
+  SQLite database in one transaction, synced to disk before anyone is answered: every object,
+  its alarms, the messages it sends and the message it answers. A crash leaves all of it or
+  none.
+- **A failed save is a failed call.** If a turn cannot be saved, the call answers with an
+  error and nothing it changed is kept. A call made once (with a call id) is not recorded, so
+  its retry runs again.
 - **What callers see.** Changes are saved, numbered and streamed at the end of each input,
   so other callers can see a method's state between its `await`s. The language guide says
   so: check, then write, in the same step; or mark the method `@exclusive` (section 2).
-  Changes to several objects in one input are saved one file after another. They are not a
-  single atomic step, and the guide says so too.
+- **Objects' own keys are the exception.** They are kept apart from the data, one synced file
+  each (section 5), and written before the first record that needs them.
 
 ## 2. Objects as actors, where it matters (built)
 
@@ -70,9 +69,8 @@ Effects (servers): HTTP and each plugin, with failures and latency.
 - `/_tj/metrics` serves them as OpenMetrics text (admin key) for Prometheus or Grafana.
 - `tj stats` shows the slowest and busiest methods.
 - Labels are method and class names only, never object ids, which can identify people.
-- The first live run showed that saving dominates a small call (about 20 ms on Windows),
-  because each record is synced to disk. Syncing several records together (group commit)
-  is the follow-up.
+- Saving dominates a small call: about 2 ms on a Windows PC, for one synced transaction
+  however many records the turn changed.
 
 ## 4. Audit log (built)
 
@@ -169,7 +167,7 @@ As built (`crates/tj-cli/src/sealed.rs`), corrected after a closer look:
 - **The key file** holds a `names` secret (it keys the stored names and must never change)
   and key-encryption keys `<id> <64 hex>`, newest last. `tj store rekey` encrypts plain
   folders and re-wraps under the newest key, after which older keys can be removed. The
-  plain files it replaces are deleted, but the disk may still hold their old contents.
+  plain records it replaces are deleted, but the disk may still hold their old contents.
 - **Fails closed.** A record that cannot be read or decrypted fails the call (503); it is
   never treated as missing, on any store. The server refuses to start on a folder that
   mixes plain and sealed records, so a forgotten `TJ_KEY_FILE` cannot write plain records

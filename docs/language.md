@@ -100,9 +100,9 @@ object Cart {
   methods, stages a durable cross-object server message that commits atomically with the
   caller's turn and runs the target `@server` object's method independently after commit,
   surviving restarts and running as the caller (`caller`). Target errors never roll back the
-  sender. If the store fails before the target's first change is saved, the message is
-  delivered again, unless the method has already waited (`await`, or a busy `@exclusive`
-  object). Use `this.deliver` for fan-out or cross-object side effects when you do not need
+  sender. The message is done when the target's first change is saved, in the same save: if
+  that fails, or the server stops before it, the message is delivered again. A method stopped
+  at any `await` is not, so record first and `this.schedule` the rest. Use `this.deliver` for fan-out or cross-object side effects when you do not need
   the target's return value synchronously.
 - `this.schedule(ms, "method", ...args)` calls the named method of this object after `ms`
   milliseconds (0 or more), with the arguments given. It survives restarts and runs once.

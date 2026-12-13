@@ -12,15 +12,21 @@ use serde_json::{json, Map, Value as Json};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const ALARM_INDEX_KEY: &str = "tj:alarms";
+/// `tj:alarm/<Class/id>`: an object with pending alarms, to load at boot.
+const ALARM_PREFIX: &str = "tj:alarm/";
+/// Before each had a record of its own, one list held them all.
+const OLD_ALARMS_KEY: &str = "tj:alarms";
 /// The last change number handed out, so numbers keep growing across restarts.
 const CHANGE_SEQ_KEY: &str = "tj:seq";
+/// `tj:message/<id>`: a durable message that has not done its work yet.
 #[cfg(feature = "server")]
-pub(crate) const MESSAGES_KEY: &str = "tj:messages";
+const MESSAGE_PREFIX: &str = "tj:message/";
+#[cfg(feature = "server")]
+const OLD_MESSAGES_KEY: &str = "tj:messages";
 #[cfg(feature = "server")]
 const MAX_PENDING_MESSAGES: usize = 10_000;
 #[cfg(feature = "server")]
-const MESSAGE_BATCH_LIMIT: usize = 64;
+const MESSAGE_BATCH_LIMIT: usize = 16;
 const MAX_ID_LEN: usize = 128;
 /// How many objects a class stream starts with, newest changes first.
 pub(crate) const CLASS_STREAM_CAP: usize = 1000;
@@ -120,6 +126,18 @@ impl CallRecord {
     }
 }
 
+#[cfg(feature = "server")]
+impl Instance {
+    /// Whether it differs from its stored record. Running one of its methods is no change.
+    pub(crate) fn unsaved(&self) -> bool {
+        let stored: Option<Stored> = serde_json::from_str(&self.saved).ok();
+        let (alarms, calls) = stored.map(|s| (s.alarms, s.calls)).unwrap_or_default();
+        let same = |a, b| serde_json::to_string(&a).ok() == serde_json::to_string(&b).ok();
+        let state = Value::Rec(self.state.clone().into()).to_json().map(|j| j.to_string());
+        self.cleared || state.ok().as_ref() != Some(&self.state_text) || !same((&self.alarms, &self.calls), (&alarms, &calls))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Alarm {
     /// The handle `this.schedule` returned, kept across restarts so `this.unschedule` finds
@@ -153,10 +171,14 @@ pub(crate) struct DurableMessage {
     after: f64,
     #[serde(skip)]
     waited: f64,
-    /// The disk may hold what it changed already, so it is not stored: a restart must not
-    /// deliver it a second time.
+    /// Its method has started and not yet saved anything.
     #[serde(skip)]
-    unsure: bool,
+    running: bool,
+}
+
+#[cfg(feature = "server")]
+fn message_key(id: u64) -> String {
+    format!("{MESSAGE_PREFIX}{id}")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,6 +196,18 @@ pub(crate) struct Stored {
     pub(crate) created: f64,
     #[serde(default)]
     pub(crate) changed: f64,
+}
+
+/// What a turn saves of one object, and what follows once the store has it.
+struct Save {
+    key: (u16, Rc<str>),
+    /// Empty: the record is deleted.
+    text: String,
+    state_text: String,
+    /// Subscribers hear of it.
+    share: bool,
+    gone: bool,
+    record: Stored,
 }
 
 /// Whether this can leave memory and come back from JSON as it was: plain data, and nothing
@@ -271,48 +305,13 @@ impl Runtime {
     pub(crate) fn unload_idle(&mut self) -> bool {
         // Looking through all of them for every refused request would be slow.
         if self.now >= self.unload_after {
-            self.mend();
-            let (touched, unsure) = (&self.touched, &self.unsure);
-            self.instances.retain(|key, i| i.remote || !i.alarms.is_empty() || Rc::strong_count(&i.handle) > 1 || touched.contains(key) || unsure.contains_key(key) || !unshared(&Value::Rec(i.state.clone().into()), 2));
+            let touched = &self.touched;
+            self.instances.retain(|key, i| i.remote || !i.alarms.is_empty() || Rc::strong_count(&i.handle) > 1 || touched.contains(key) || !unshared(&Value::Rec(i.state.clone().into()), 2));
             if self.instances.len() >= self.max_objects {
                 self.unload_after = self.now + 1000.0;
             }
         }
         self.instances.len() < self.max_objects
-    }
-
-    /// After a failed save: whether the disk still holds what memory does (`saved`).
-    #[cfg(feature = "server")]
-    fn check_disk(&mut self, key: &(u16, Rc<str>)) {
-        let Some(inst) = self.instances.get(key) else { return };
-        if self.store.load(&inst.handle.key()).is_ok_and(|text| text.unwrap_or_default() == inst.saved) {
-            self.unsure.remove(key);
-            return;
-        }
-        // What an erasure may have blanked stays so: the erasure is tried again by itself.
-        let mend = !self.erasing && self.unsure.get(key).map_or(true, |m| *m);
-        self.unsure.insert(key.clone(), mend);
-        if mend && !std::mem::replace(&mut self.mending, true) {
-            self.push_timer(self.now, TimerKind::Mend);
-        }
-    }
-
-    /// Writes what memory holds over records that a failed save left different, so a refused
-    /// change does not come back after a restart. Whether none is left to write.
-    #[cfg(feature = "server")]
-    pub(crate) fn mend(&mut self) -> bool {
-        let mut all = true;
-        for key in self.unsure.iter().filter(|(_, mend)| **mend).map(|(key, _)| key.clone()).collect::<Vec<_>>() {
-            let Some(inst) = self.instances.get(&key) else { continue };
-            let object = inst.handle.key();
-            let done = if inst.saved.is_empty() { self.store.remove(&object) } else { self.store.save(&object, &inst.saved) };
-            if done.is_ok() {
-                self.unsure.remove(&key);
-            } else {
-                all = false;
-            }
-        }
-        all
     }
 
     /// Whether a deleted object of this class needs no blank record: no device can have read
@@ -751,7 +750,7 @@ impl Runtime {
     }
 
     /// `this.deliver(target, "method", ...args)`: stages a durable cross-object server message
-    /// that commits atomically with the current turn into `tj:messages` and runs independently
+    /// that commits atomically with the current turn and runs independently
     /// of the sender's locks or success after commit.
     #[cfg(feature = "server")]
     pub(crate) fn deliver_message(&mut self, o: &Rc<ObjRef>, args: &[Value], who: &Who) -> Result<(), Exc> {
@@ -839,7 +838,7 @@ impl Runtime {
             caller: who.to_caller(),
             after: 0.0,
             waited: 0.0,
-            unsure: false,
+            running: false,
         };
         if self.max_object_bytes > 0 {
             let len = serde_json::to_string(&msg).map(|s| s.len()).unwrap_or(0);
@@ -855,108 +854,88 @@ impl Runtime {
         Ok(())
     }
 
-    /// Delivers up to `MESSAGE_BATCH_LIMIT` persisted durable messages, removing each from
-    /// `tj:messages` before invoking its target so a target error never rolls back the sender
-    /// or causes an infinite retry loop. One whose change could not be saved, or whose target
-    /// could not be read, waits (a second, then longer), and later ones to that object behind it.
+    /// Delivers up to `MESSAGE_BATCH_LIMIT` durable messages. Each leaves the store in the same
+    /// commit as what its method changed (`message_done`), so a crash either finds both done or
+    /// delivers it again. One whose change could not be saved, or whose target could not be
+    /// read, waits (a second, then longer), and later ones to that object behind it.
     #[cfg(feature = "server")]
     pub(crate) fn deliver_pending_messages(&mut self) {
-        self.mend();
         for _ in 0..self.messages.len().min(MESSAGE_BATCH_LIMIT) {
             let Some(at) = self.next_message() else { break };
-            let Some(msg) = self.messages.remove(at) else { break };
-            if let Err(e) = self.save_messages() {
-                self.messages.insert(at, msg);
-                self.outputs.push(Output::Error { message: format!("could not save durable messages: {e}"), trace: Vec::new() });
-                self.push_timer(self.now + 1000.0, TimerKind::Message);
-                return;
-            }
-            let target = match msg.to.split_once('/').and_then(|(c, id)| Some((self.program.object(c)?, id))).map(|(c, id)| self.instance(c, id)) {
-                Some(Ok(t)) => t,
-                // The store failed to read it: nothing ran yet.
-                Some(Err(e)) if e.status() == Some(503) => {
+            self.messages[at].running = true;
+            let msg = self.messages[at].clone();
+            let f = match self.message_fiber(&msg) {
+                Ok(f) => f,
+                // The store failed to read the target: nothing ran yet.
+                Err(e) if e.status() == Some(503) => {
                     self.outputs.push(Output::Error { message: e.message(), trace: Vec::new() });
-                    self.deliver_again(Some(Box::new(msg)));
-                    continue;
-                }
-                e => {
-                    let e = e.and_then(Result::err).map_or_else(|| "no such object type".into(), |e| e.message());
-                    self.outputs.push(Output::Error { message: format!("could not deliver message to {}: {e}", msg.to), trace: Vec::new() });
-                    continue;
-                }
-            };
-            if self.is_remote(&target) || !self.program.objects[target.class as usize].server {
-                self.outputs.push(Output::Error {
-                    message: format!("could not deliver message to {}: target is not a local @server object", msg.to),
-                    trace: Vec::new(),
-                });
-                continue;
-            }
-            match self.method(target.class, &msg.method) {
-                Ok((_, private)) if private && msg.from != msg.to => {
-                    self.outputs.push(Output::Error {
-                        message: format!("could not deliver message to {}.{}: method is private", msg.to, msg.method),
-                        trace: Vec::new(),
-                    });
+                    self.deliver_again(Some(msg.id));
                     continue;
                 }
                 Err(e) => {
-                    self.outputs.push(Output::Error {
-                        message: format!("could not deliver message to {}.{}: {}", msg.to, msg.method, e.message()),
-                        trace: Vec::new(),
-                    });
+                    self.outputs.push(Output::Error { message: format!("could not deliver message to {}.{}: {}", msg.to, msg.method, e.message()), trace: Vec::new() });
+                    self.message_done(Some(msg.id));
+                    if !self.flush_from(self.outputs.len()) {
+                        self.deliver_again(Some(msg.id));
+                    }
                     continue;
                 }
-                Ok(_) => {}
-            }
-            let args = msg.args.iter().map(Value::from_json).collect();
+            };
             let who = msg.caller.as_ref().map_or(Who::System, |c| Who::from_caller(c, self.server));
-            match self.method_fiber(target, &msg.method, args, false) {
-                Ok(mut f) => {
-                    f.message = Some(Box::new(msg));
-                    self.start(f, None, Entry { who, chain: 0, by: By::Message, call_id: None });
-                }
-                Err(e) => self.outputs.push(Output::Error { message: e.message(), trace: Vec::new() }),
-            }
+            self.start(f, None, Entry { who, chain: 0, by: By::Message, call_id: None });
         }
         if self.next_message().is_some() {
             self.push_timer(self.now, TimerKind::Message);
         }
     }
 
-    /// The first message that may go now: not one that waits after a failed save, nor a later
-    /// one to the same object.
+    /// The call a message asks for, if its target and method are still there.
+    #[cfg(feature = "server")]
+    fn message_fiber(&mut self, msg: &DurableMessage) -> Result<Fiber, Exc> {
+        let (class, id) = msg.to.split_once('/').and_then(|(c, id)| Some((self.program.object(c)?, id))).ok_or_else(|| Exc::msg("no such object type"))?;
+        let target = self.instance(class, id)?;
+        if self.is_remote(&target) || !self.program.objects[class as usize].server {
+            return Err(Exc::msg("target is not a local @server object"));
+        }
+        let (_, private) = self.method(class, &msg.method)?;
+        if private && msg.from != msg.to {
+            return Err(Exc::msg("method is private"));
+        }
+        let mut f = self.method_fiber(target, &msg.method, msg.args.iter().map(Value::from_json).collect(), false)?;
+        f.message = Some(msg.id);
+        Ok(f)
+    }
+
+    /// The first message that may go now: not one that runs or waits after a failed save, nor
+    /// a later one to the same object as one that waits.
     #[cfg(feature = "server")]
     fn next_message(&self) -> Option<usize> {
         let mut held = std::collections::HashSet::new();
         self.messages.iter().position(|m| {
-            let wait = m.after > self.now || held.contains(&m.to);
+            let wait = !m.running && (m.after > self.now || held.contains(&m.to));
             if wait {
                 held.insert(&m.to);
             }
-            !wait
+            !wait && !m.running
         })
     }
 
+    /// The message has done its work, or never will: it leaves the store with the next commit.
     #[cfg(feature = "server")]
-    pub(crate) fn save_messages(&mut self) -> Result<(), String> {
-        let stored: Vec<&DurableMessage> = self.messages.iter().filter(|m| !m.unsure).collect();
-        let text = serde_json::to_string(&stored).expect("messages serialize");
-        self.store.save(MESSAGES_KEY, &text)
+    pub(crate) fn message_done(&mut self, id: Option<u64>) {
+        self.done_messages.extend(id);
     }
 
-    /// Puts back, in its place, a message that changed nothing as the store failed.
+    /// Sends a message again later, as it changed nothing: the store failed.
     #[cfg(feature = "server")]
-    pub(crate) fn deliver_again(&mut self, message: Option<Box<DurableMessage>>) {
-        let Some(mut m) = message else { return };
+    pub(crate) fn deliver_again(&mut self, id: Option<u64>) {
+        let now = self.now;
+        let Some(m) = self.messages.iter_mut().find(|m| Some(m.id) == id) else { return };
         m.waited = (m.waited * 2.0).clamp(1000.0, 60_000.0);
-        m.after = self.now + m.waited;
-        m.unsure = !self.unsure.is_empty();
-        self.push_timer(m.after, TimerKind::Message);
-        let at = self.messages.iter().position(|other| other.id > m.id).unwrap_or(self.messages.len());
-        self.messages.insert(at, *m);
-        // If this fails too, it is delivered again while the server runs.
-        let _ = self.save_messages();
+        m.after = now + m.waited;
+        m.running = false;
+        let at = m.after;
+        self.push_timer(at, TimerKind::Message);
     }
 
     pub(crate) fn object_state(&self, o: &ObjRef) -> Result<Json, String> {
@@ -1351,42 +1330,31 @@ impl Runtime {
             }
             return false;
         }
-        let mut touched = std::mem::take(&mut self.touched);
+        let touched = std::mem::take(&mut self.touched);
         let consumed = std::mem::take(&mut self.consumed_alarms);
-        let mut index_changed = false;
-        let mut seq_changed = false;
-        let mut failed = false;
-        #[cfg(feature = "server")]
-        let multi = touched.len() > 1 || !self.staged_messages.is_empty();
-        #[cfg(feature = "server")]
-        let mut saved_before = Vec::new();
-        // Deleted objects whose blank can go too, once the whole turn is saved.
-        #[cfg(feature = "server")]
-        let mut forget: Vec<(u16, Rc<str>)> = Vec::new();
-        // An object that now has alarms goes into the alarm index before it is saved, so a
-        // restart always finds it. If the index cannot be saved, nothing is.
-        let joining: Vec<String> = touched.iter().filter_map(|k| self.instances.get(k)).filter(|i| !i.alarms.is_empty()).map(|i| i.handle.key()).filter(|o| !self.alarm_index.contains(o)).collect();
-        if !joining.is_empty() {
-            self.alarm_index.extend(joining.iter().cloned());
-            let text = serde_json::to_string(&self.alarm_index).expect("strings serialize");
-            if let Err(e) = self.store.save(ALARM_INDEX_KEY, &text) {
-                for o in &joining {
-                    self.alarm_index.remove(o);
+        // Everything goes to the store as one change. Objects that now have alarms are listed
+        // before they are saved, so that a restart finds them even in a store that writes one
+        // record after another (a device's).
+        let mut writes: Vec<(String, Option<String>)> = Vec::new();
+        let mut joined: Vec<String> = Vec::new();
+        for key in &touched {
+            if let Some(o) = self.instances.get(key).filter(|i| !i.alarms.is_empty()).map(|i| i.handle.key()) {
+                if !self.alarm_index.contains(&o) {
+                    writes.push((format!("{ALARM_PREFIX}{o}"), Some("1".into())));
+                    joined.push(o);
                 }
-                self.outputs.push(Output::Error { message: format!("could not save the alarm index: {e}"), trace: Vec::new() });
-                for key in std::mem::take(&mut touched) {
-                    self.revert(&key, &consumed, true);
-                }
-                failed = true;
             }
         }
-        for key in touched {
+        let mut left: Vec<String> = Vec::new();
+        let mut saves: Vec<Save> = Vec::new();
+        let last_seq = self.change_seq;
+        for key in &touched {
             // Deleted or erased, and still blank: sent as `null`. Written to since: alive.
-            let gone = match self.instances.get(&key).filter(|i| i.cleared).map(|i| i.handle.clone()) {
+            let gone = match self.instances.get(key).filter(|i| i.cleared).map(|i| i.handle.clone()) {
                 Some(o) => self.is_gone(&o),
                 None => false,
             };
-            let Some(inst) = self.instances.get(&key) else { continue };
+            let Some(inst) = self.instances.get(key) else { continue };
             let object = inst.handle.key();
             let state = match Value::Rec(inst.state.clone().into()).to_json() {
                 Ok(Json::Object(m)) => m,
@@ -1396,7 +1364,9 @@ impl Runtime {
                     continue;
                 }
             };
-            let has_alarms = !inst.alarms.is_empty();
+            if inst.alarms.is_empty() && self.alarm_index.contains(&object) {
+                left.push(object.clone());
+            }
             let state_text = serde_json::to_string(&state).expect("JSON values serialize");
             // Deleted or erased while already at its defaults is still news to replicas.
             let state_changed = state_text != inst.state_text || gone;
@@ -1407,13 +1377,10 @@ impl Runtime {
             if text == inst.saved && !inst.cleared {
                 continue;
             }
-            #[cfg(feature = "server")]
-            let prev_saved = multi.then(|| (inst.saved.clone(), inst.seq));
             // Alarms and call records are bookkeeping; only a new state is a change to share.
             if state_changed && !remote {
                 // A new state of an object this runtime owns gets the next change number.
                 self.change_seq += 1;
-                seq_changed = true;
                 record.seq = self.change_seq;
                 if !gone {
                     record.changed = self.now;
@@ -1423,125 +1390,109 @@ impl Runtime {
                 }
                 text = serde_json::to_string(&record).expect("JSON values serialize");
             }
-            if let Err(e) = self.store.save(&object, &text) {
-                // The change did not happen: back to the last saved record, and the turn's
-                // answers become errors below, so nobody is told it worked.
-                self.outputs.push(Output::Error { message: format!("{object}: could not save: {e}"), trace: Vec::new() });
-                self.revert(&key, &consumed, true);
-                #[cfg(feature = "server")]
-                self.check_disk(&key);
-                failed = true;
-                continue;
-            }
+            // A deleted object's blank record goes too, when nobody needs it.
             #[cfg(feature = "server")]
-            {
-                self.unsure.remove(&key);
-                if gone && !remote && record.calls.is_empty() && self.forgets_deleted(key.0) {
-                    forget.push(key.clone());
-                }
-            }
-            if let Some(inst) = self.instances.get_mut(&key) {
-                inst.saved = text;
-                inst.seq = record.seq;
-                inst.state_text = state_text;
-                inst.changed = record.changed;
-                inst.created = record.created;
-                inst.cleared = false;
-            }
-            #[cfg(feature = "server")]
-            if let Some((prev, prev_seq)) = prev_saved {
-                saved_before.push((key, object.clone(), prev, prev_seq));
-            }
-            // Objects joined the index above; leaving it can wait, as a stale entry only loads
-            // an object without alarms at boot.
-            index_changed |= !has_alarms && self.alarm_index.remove(&object);
-            if state_changed && (!remote || !self.server) {
-                let state = if gone { Json::Null } else { Json::Object(record.state) };
-                self.outputs.push(Output::Changed { object, state, seq: record.seq });
-            }
-        }
-        #[cfg(feature = "server")]
-        if !self.staged_messages.is_empty() {
-            if failed {
-                self.staged_messages.clear();
-            } else {
-                let staged = std::mem::take(&mut self.staged_messages);
-                let prev_len = self.messages.len();
-                self.messages.extend(staged);
-                if let Err(e) = self.save_messages() {
-                    self.messages.truncate(prev_len);
-                    // A save can fail with the file in place: not to be sent after a restart.
-                    let _ = self.save_messages();
-                    self.outputs.push(Output::Error { message: format!("could not save durable messages: {e}"), trace: Vec::new() });
-                    failed = true;
-                } else {
-                    self.push_timer(self.now, TimerKind::Message);
-                }
-            }
-        }
-        if failed {
-            // What an erasure did save stays erased; trying it again does the rest.
-            #[cfg(feature = "server")]
-            let erasing = self.erasing;
+            let forget = gone && !remote && record.calls.is_empty() && self.forgets_deleted(key.0);
             #[cfg(not(feature = "server"))]
-            let erasing = false;
-            #[cfg(feature = "server")]
-            if !erasing {
-                for (prev_key, prev_obj, prev_saved, prev_seq) in saved_before.into_iter().rev() {
-                    if prev_saved.is_empty() {
-                        let _ = self.store.remove(&prev_obj);
-                    } else {
-                        let _ = self.store.save(&prev_obj, &prev_saved);
-                    }
-                    if let Some(inst) = self.instances.get_mut(&prev_key) {
-                        inst.saved = prev_saved;
-                        inst.seq = prev_seq;
-                    }
-                    self.revert(&prev_key, &consumed, true);
-                    self.check_disk(&prev_key);
-                    if self.instances.get(&prev_key).is_some_and(|i| !i.alarms.is_empty()) {
-                        index_changed |= self.alarm_index.insert(prev_obj);
-                    }
+            let forget = false;
+            if forget {
+                text.clear();
+            }
+            writes.push((object, (!forget).then(|| text.clone())));
+            saves.push(Save { key: key.clone(), text, state_text, share: state_changed && (!remote || !self.server), gone, record });
+        }
+        #[cfg(feature = "server")]
+        {
+            for m in &self.staged_messages {
+                writes.push((message_key(m.id), Some(serde_json::to_string(m).expect("messages serialize"))));
+            }
+            writes.extend(self.done_messages.iter().map(|id| (message_key(*id), None)));
+        }
+        if self.change_seq != last_seq {
+            writes.push((CHANGE_SEQ_KEY.into(), Some(self.change_seq.to_string())));
+        }
+        writes.extend(left.iter().map(|o| (format!("{ALARM_PREFIX}{o}"), None)));
+        if let Err(e) = if writes.is_empty() { Ok(()) } else { self.store.commit(&writes) } {
+            self.outputs.push(Output::Error { message: format!("could not save {}: {e}", saves.iter().map(|s| self.object_key(&s.key)).collect::<Vec<_>>().join(", ")), trace: Vec::new() });
+            if !self.server {
+                // A device's store deletes one after another: some are gone already.
+                for o in &left {
+                    let _ = self.store.save(&format!("{ALARM_PREFIX}{o}"), "1");
                 }
             }
-            let mut i = 0;
-            self.outputs.retain(|o| {
-                let keep = i < mark || erasing || !matches!(o, Output::Changed { .. } | Output::Emit { .. } | Output::Effect { .. });
-                i += 1;
-                keep
-            });
-            for o in self.outputs.iter_mut().skip(mark) {
-                if let Output::Reply { ok, error, field, status, .. } = o {
-                    if error.is_none() {
-                        *ok = None;
-                        *error = Some(super::NOT_SAVED.into());
-                        *field = None;
-                        *status = Some(503);
-                    }
-                }
+            self.undo_turn(mark, &touched, &consumed, &saves);
+            return false;
+        }
+        self.alarm_index.extend(joined);
+        for o in &left {
+            self.alarm_index.remove(o);
+        }
+        for s in saves {
+            let Some(inst) = self.instances.get_mut(&s.key) else { continue };
+            inst.saved = s.text;
+            inst.seq = s.record.seq;
+            inst.state_text = s.state_text;
+            inst.changed = s.record.changed;
+            inst.created = s.record.created;
+            inst.cleared = false;
+            if s.share {
+                let state = if s.gone { Json::Null } else { Json::Object(s.record.state) };
+                self.outputs.push(Output::Changed { object: inst.handle.key(), state, seq: s.record.seq });
             }
         }
         #[cfg(feature = "server")]
-        for key in forget.into_iter().filter(|_| !failed) {
-            if let Some(inst) = self.instances.get_mut(&key) {
-                // If it cannot be removed, the blank stays.
-                if self.store.remove(&inst.handle.key()).is_ok() {
-                    inst.saved = String::new();
+        {
+            let done = std::mem::take(&mut self.done_messages);
+            if !done.is_empty() {
+                self.messages.retain(|m| !done.contains(&m.id));
+            }
+            if !self.staged_messages.is_empty() {
+                self.messages.extend(std::mem::take(&mut self.staged_messages));
+                self.push_timer(self.now, TimerKind::Message);
+            }
+        }
+        true
+    }
+
+    fn object_key(&self, key: &(u16, Rc<str>)) -> String {
+        format!("{}/{}", self.program.objects[key.0 as usize].name, key.1)
+    }
+
+    /// The store kept nothing of a turn, so it did not happen: objects go back to their last
+    /// saved records, and its answers become errors, so nobody is told it worked.
+    fn undo_turn(&mut self, mark: usize, touched: &indexmap::IndexSet<(u16, Rc<str>)>, consumed: &[((u16, Rc<str>), u64)], saves: &[Save]) {
+        for key in touched {
+            self.revert(key, consumed, true);
+        }
+        if !self.server {
+            // A device's store may have written some of it before it failed.
+            for s in saves {
+                let Some(saved) = self.instances.get(&s.key).map(|i| i.saved.clone()) else { continue };
+                let object = self.object_key(&s.key);
+                let _ = if saved.is_empty() { self.store.remove(&object) } else { self.store.save(&object, &saved) };
+            }
+        }
+        #[cfg(feature = "server")]
+        {
+            self.staged_messages.clear();
+            self.done_messages.clear();
+        }
+        let mut i = 0;
+        self.outputs.retain(|o| {
+            let keep = i < mark || !matches!(o, Output::Changed { .. } | Output::Emit { .. } | Output::Effect { .. });
+            i += 1;
+            keep
+        });
+        for o in self.outputs.iter_mut().skip(mark) {
+            if let Output::Reply { ok, error, field, status, .. } = o {
+                if error.is_none() {
+                    *ok = None;
+                    *error = Some(super::NOT_SAVED.into());
+                    *field = None;
+                    *status = Some(503);
                 }
             }
         }
-        if seq_changed {
-            if let Err(e) = self.store.save(CHANGE_SEQ_KEY, &self.change_seq.to_string()) {
-                self.outputs.push(Output::Error { message: format!("could not save the change number: {e}"), trace: Vec::new() });
-            }
-        }
-        if index_changed {
-            let text = serde_json::to_string(&self.alarm_index).expect("strings serialize");
-            if let Err(e) = self.store.save(ALARM_INDEX_KEY, &text) {
-                self.outputs.push(Output::Error { message: format!("could not save the alarm index: {e}"), trace: Vec::new() });
-            }
-        }
-        !failed
     }
 
     /// Puts an object's state, metadata, call records and alarms back to its last saved record.
@@ -1604,32 +1555,62 @@ impl Runtime {
         let read = |e: String| BootError { message: format!("could not read the store: {e}"), trace: Vec::new() };
         let stored_seq = self.store.load(CHANGE_SEQ_KEY).map_err(read)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         self.change_seq = stored_seq.max((self.now.max(0.0) as u64).saturating_mul(1000));
-        if let Some(text) = self.store.load(ALARM_INDEX_KEY).map_err(read)? {
+        if let Some(text) = self.store.load(OLD_ALARMS_KEY).map_err(read)? {
             // Without it, sleeping objects' alarms would silently never fire.
-            self.alarm_index = serde_json::from_str(&text).map_err(|e| read(format!("{ALARM_INDEX_KEY} is damaged ({e}); restore it from a backup")))?;
+            let old: Vec<String> = serde_json::from_str(&text).map_err(|e| read(format!("{OLD_ALARMS_KEY} is damaged ({e}); restore it from a backup")))?;
+            let mut writes: Vec<_> = old.iter().map(|o| (format!("{ALARM_PREFIX}{o}"), Some("1".to_string()))).collect();
+            writes.push((OLD_ALARMS_KEY.into(), None));
+            if let Err(e) = self.store.commit(&writes) {
+                if self.server {
+                    return Err(read(e));
+                }
+                // A device with a full store must start all the same: the list stays for the
+                // next start.
+                self.outputs.push(Output::Error { message: format!("could not save the list of alarms: {e}"), trace: Vec::new() });
+                self.alarm_index.extend(old);
+            }
         }
+        let listed = self.store.keys(ALARM_PREFIX).map_err(read)?;
+        self.alarm_index.extend(listed.iter().filter_map(|k| k.strip_prefix(ALARM_PREFIX).map(str::to_string)));
         let mut keys: Vec<String> = self.alarm_index.iter().cloned().collect();
         let program = self.program.clone();
         for def in program.objects.iter().filter(|d| d.methods.values().any(|m| m.every.is_some())) {
             keys.extend(self.store.keys(&format!("{}/", def.name)).map_err(read)?);
         }
+        let mut erased = 0;
         for key in keys {
             let Some((class, id)) = key.split_once('/') else { continue };
             if let Some(c) = program.object(class) {
-                self.instance(c, id).map_err(boot_err)?;
+                if let Err(e) = self.instance(c, id) {
+                    // One erased person's record, back from a backup, must not stop the server.
+                    if !self.store.is_erased(&key).map_err(read)? {
+                        return Err(boot_err(e));
+                    }
+                    erased += 1;
+                }
             }
+        }
+        if erased > 0 {
+            self.outputs.push(Output::Error { message: format!("the keys of {erased} stored objects with timers were destroyed, as erasing a person does: they cannot be read and their timers do not run; if nobody was erased, restore the folder of keys"), trace: Vec::new() });
         }
         #[cfg(feature = "server")]
         if self.server {
-            if let Some(text) = self.store.load(MESSAGES_KEY).map_err(read)? {
-                self.messages = serde_json::from_str(&text)
-                    .map_err(|e| read(format!("{MESSAGES_KEY} is damaged ({e}); restore it from a backup")))?;
-                if let Some(max_id) = self.messages.iter().map(|m| m.id).max() {
-                    self.next_message_id = self.next_message_id.max(max_id);
-                }
-                if !self.messages.is_empty() {
-                    self.push_timer(self.now, TimerKind::Message);
-                }
+            let damaged = |key: &str, e: serde_json::Error| read(format!("{key} is damaged ({e}); restore it from a backup"));
+            if let Some(text) = self.store.load(OLD_MESSAGES_KEY).map_err(read)? {
+                let old: Vec<DurableMessage> = serde_json::from_str(&text).map_err(|e| damaged(OLD_MESSAGES_KEY, e))?;
+                let mut writes: Vec<_> = old.iter().map(|m| (message_key(m.id), Some(serde_json::to_string(m).expect("messages serialize")))).collect();
+                writes.push((OLD_MESSAGES_KEY.into(), None));
+                self.store.commit(&writes).map_err(read)?;
+            }
+            for key in self.store.keys(MESSAGE_PREFIX).map_err(read)? {
+                let Some(text) = self.store.load(&key).map_err(read)? else { continue };
+                self.messages.push(serde_json::from_str(&text).map_err(|e| damaged(&key, e))?);
+            }
+            // In the order they were sent.
+            self.messages.sort_by_key(|m| m.id);
+            if let Some(last) = self.messages.last() {
+                self.next_message_id = self.next_message_id.max(last.id);
+                self.push_timer(self.now, TimerKind::Message);
             }
         }
         Ok(())

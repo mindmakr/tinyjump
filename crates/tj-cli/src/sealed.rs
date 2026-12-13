@@ -22,7 +22,7 @@
 //!   Rotation re-wraps these keys, never the records under them.
 
 use crate::bytes::{base64, hex, random, unbase64, unhex};
-use crate::store::{private_dir, private_file, FileStore};
+use crate::store::{old_files, private_dir, private_file, Database, FileStore};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::hmac;
 use serde_json::{json, Value as Json};
@@ -273,6 +273,13 @@ impl<S: Store> Sealed<S> {
         Ok(self.own_key(slot, false)?.filter(|(g, _)| g == gen).map(|(_, k)| k))
     }
 
+    /// The sealed record for `value`, under the object's own key when it belongs to a person.
+    fn seal(&mut self, key: &str, value: &str) -> Result<String, String> {
+        let slot = self.own_name(key);
+        let own = if self.is_personal(key) { self.own_key(&slot, true)?.map(|(gen, k)| (format!("{slot}#{gen}"), k)) } else { None };
+        self.keys.seal_record(key, value, own.as_ref().map(|(r, k)| (r.as_str(), k)))
+    }
+
     /// Opens the record stored as `name`, with its own key when it has one.
     fn open(&mut self, name: &str, text: &str) -> Result<(String, String), String> {
         let own_ref = serde_json::from_str::<Json>(text).ok().and_then(|e| e["own"].as_str().map(str::to_string));
@@ -296,10 +303,17 @@ impl<S: Store> Store for Sealed<S> {
     }
 
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
-        let slot = self.own_name(key);
-        let own = if self.is_personal(key) { self.own_key(&slot, true)?.map(|(gen, k)| (format!("{slot}#{gen}"), k)) } else { None };
-        let text = self.keys.seal_record(key, value, own.as_ref().map(|(r, k)| (r.as_str(), k)))?;
+        let text = self.seal(key, value)?;
         self.inner.save(&self.keys.name(key), &text)
+    }
+
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        let mut sealed = Vec::with_capacity(writes.len());
+        for (key, value) in writes {
+            let text = value.as_ref().map(|v| self.seal(key, v)).transpose()?;
+            sealed.push((self.keys.name(key), text));
+        }
+        self.inner.commit(&sealed)
     }
 
     fn remove(&mut self, key: &str) -> Result<(), String> {
@@ -318,6 +332,10 @@ impl<S: Store> Store for Sealed<S> {
             Some(_) => self.own_store.remove(&name),
             None => Ok(()),
         }
+    }
+
+    fn scrub(&mut self) {
+        self.inner.scrub();
     }
 
     fn is_erased(&mut self, key: &str) -> Result<bool, String> {
@@ -353,7 +371,7 @@ impl<S: Store> Store for Sealed<S> {
 
 /// Whether a stored name is a sealed one (`<16 hex>.<32 hex>`). Plain keys always hold a `/`
 /// or a `:`.
-fn is_sealed_name(name: &str) -> bool {
+pub fn is_sealed_name(name: &str) -> bool {
     name.len() == 49 && name.as_bytes()[16] == b'.' && name.bytes().enumerate().all(|(i, b)| i == 16 || b.is_ascii_hexdigit())
 }
 
@@ -368,8 +386,21 @@ pub fn open_store(data: &Path, personal: &[String]) -> Result<(Box<dyn Store>, S
 
 /// Like [`open_store`], using an explicit optional key file path instead of reading `TJ_KEY_FILE`.
 pub fn open_store_at(data: &Path, personal: &[String], key_file: Option<&Path>) -> Result<(Box<dyn Store>, String), String> {
-    let mut files = FileStore::open(data).map_err(|e| format!("cannot open data dir {}: {e}", data.display()))?;
-    let names = files.keys("")?;
+    let (store, mut about) = open_over(Database::open(data)?, data, personal, key_file)?;
+    if let Some(old) = old_files(data) {
+        about += &format!("; the records of an older version are kept in {}: erasing a person does not reach them, so delete that folder when you no longer need it", old.display());
+    }
+    Ok((store, about))
+}
+
+/// The webhook queue in `dir`: one record, kept as a file, sealed like the data.
+pub fn open_queue(dir: &Path, key_file: Option<&Path>) -> Result<Box<dyn Store>, String> {
+    let files = FileStore::open(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+    Ok(open_over(files, dir, &[], key_file)?.0)
+}
+
+fn open_over<S: Store + 'static>(mut records: S, data: &Path, personal: &[String], key_file: Option<&Path>) -> Result<(Box<dyn Store>, String), String> {
+    let names = records.keys("")?;
     match key_file {
         Some(path) => {
             if names.iter().any(|n| !is_sealed_name(n)) {
@@ -382,13 +413,13 @@ pub fn open_store_at(data: &Path, personal: &[String], key_file: Option<&Path>) 
             if created {
                 about += "; new: back the key file up, as without it the data cannot be read";
             }
-            Ok((Box::new(Sealed::new(files, Box::new(own_store), keys, personal)), about + ")"))
+            Ok((Box::new(Sealed::new(records, Box::new(own_store), keys, personal)), about + ")"))
         }
         None => {
             if names.iter().any(|n| is_sealed_name(n)) {
                 return Err(format!("{} is encrypted; set {KEY_FILE_ENV} to its key file", data.display()));
             }
-            Ok((Box::new(files), format!("not encrypted (set {KEY_FILE_ENV} to encrypt)")))
+            Ok((Box::new(records), format!("not encrypted (set {KEY_FILE_ENV} to encrypt)")))
         }
     }
 }
@@ -406,23 +437,14 @@ fn own_keys_dir(key_file: &Path) -> std::path::PathBuf {
 pub fn rekey(data: &Path) -> Result<String, String> {
     let path = std::env::var_os(KEY_FILE_ENV).filter(|v| !v.is_empty()).ok_or(format!("set {KEY_FILE_ENV} to the key file (it is made if missing)"))?;
     let (keys, created) = Keyring::load(Path::new(&path))?;
-    let mut files = FileStore::open(data).map_err(|e| format!("cannot open data dir {}: {e}", data.display()))?;
-    let (sealed, mut rewrapped) = rekey_with(&keys, &mut files)?;
+    let (mut sealed, mut rewrapped) = rekey_with(&keys, &mut Database::open(data)?)?;
     let own = own_keys_dir(Path::new(&path));
-    let mut own_files = FileStore::open(&own).map_err(|e| format!("cannot open {}: {e}", own.display()))?;
-    rewrapped += rekey_with(&keys, &mut own_files)?.1;
-    let webhooks_dir = data.join("webhooks");
-    if webhooks_dir.exists() {
-        let mut wh_files = FileStore::open(&webhooks_dir).map_err(|e| format!("cannot open {}: {e}", webhooks_dir.display()))?;
-        let (ws, wr) = rekey_with(&keys, &mut wh_files)?;
-        rewrapped += wr;
-        if ws > 0 {
-            return Ok(format!(
-                "{} record(s) encrypted ({ws} webhook queue), {rewrapped} re-wrapped under key {}\n",
-                sealed + ws,
-                keys.current().0
-            ));
-        }
+    // Objects' own keys, the webhook queue, and the files of an older version.
+    for dir in [Some(own), Some(data.join("webhooks")), old_files(data)].into_iter().flatten().filter(|d| d.is_dir()) {
+        let mut files = FileStore::open(&dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+        let (more, again) = rekey_with(&keys, &mut files)?;
+        sealed += more;
+        rewrapped += again;
     }
     let mut report = format!("{sealed} record(s) encrypted, {rewrapped} re-wrapped under key {}\n", keys.current().0);
     if sealed > 0 {
@@ -432,26 +454,24 @@ pub fn rekey(data: &Path) -> Result<String, String> {
         report += &format!("new key file {}: back it up, as without it the data cannot be read\n", Path::new(&path).display());
     }
     if sealed > 0 {
-        report += "the plain files were deleted, but their old contents may remain on the disk until it is overwritten\n";
+        report += "the plain records were deleted, but their old contents may remain on the disk until it is overwritten\n";
     }
     Ok(report)
 }
 
 /// How many records were encrypted, and how many re-wrapped.
-fn rekey_with(keys: &Keyring, files: &mut FileStore) -> Result<(usize, usize), String> {
+fn rekey_with(keys: &Keyring, records: &mut impl Store) -> Result<(usize, usize), String> {
     let (mut sealed, mut rewrapped) = (0, 0);
-    for name in files.keys("")? {
-        let text = files.load(&name)?.unwrap_or_default();
+    for name in records.keys("")? {
+        let text = records.load(&name)?.unwrap_or_default();
         if is_sealed_name(&name) {
             if let Some(fresh) = keys.rewrap(&name, &text)? {
-                files.save(&name, &fresh)?;
+                records.save(&name, &fresh)?;
                 rewrapped += 1;
             }
         } else {
-            // Sealed first, then the plain file removed: a crash in between leaves both, and
-            // running this again finishes the job.
-            files.save(&keys.name(&name), &keys.seal_record(&name, &text, None)?)?;
-            files.remove(&name)?;
+            // In files, a crash in between leaves both, and running this again finishes the job.
+            records.commit(&[(keys.name(&name), Some(keys.seal_record(&name, &text, None)?)), (name, None)])?;
             sealed += 1;
         }
     }
@@ -576,7 +596,7 @@ mod tests {
     fn rekey_encrypts_a_plain_folder_and_the_server_refuses_mixed_ones() {
         let data = std::env::temp_dir().join(format!("tj-sealed-rekey-{}", std::process::id()));
         let _ = fs::remove_dir_all(&data);
-        let mut plain = FileStore::open(&data).unwrap();
+        let mut plain = Database::open(&data).unwrap();
         plain.save("Cart/ana", r#"{"n":1}"#).unwrap();
         plain.save("tj:seq", "7").unwrap();
         let keys = keys("");
@@ -584,10 +604,11 @@ mod tests {
         assert_eq!(rekey_with(&keys, &mut plain), Ok((0, 0)), "running it again changes nothing");
         let names = plain.keys("").unwrap();
         assert!(names.len() == 2 && names.iter().all(|n| is_sealed_name(n)), "{names:?}");
-        let mut s = Sealed::new(FileStore::open(&data).unwrap(), Box::new(MemStore::default()), keys, &[]);
+        let mut s = Sealed::new(Database::open(&data).unwrap(), Box::new(MemStore::default()), keys, &[]);
         assert_eq!(s.load("Cart/ana").unwrap().as_deref(), Some(r#"{"n":1}"#));
         // Without the key file, the server will not start on it.
         assert!(open_store(&data, &[]).err().unwrap().contains("is encrypted"));
+        drop((plain, s));
         fs::remove_dir_all(data).unwrap();
     }
 
@@ -598,13 +619,13 @@ mod tests {
         let data = dir.join("data");
         let own = dir.join("own");
         let personal = vec!["Customer".to_string()];
-        let mut live = Sealed::new(FileStore::open(&data).unwrap(), Box::new(FileStore::open(&own).unwrap()), keys(""), &personal);
+        let mut live = Sealed::new(Database::open(&data).unwrap(), Box::new(FileStore::open(&own).unwrap()), keys(""), &personal);
         live.save("Customer/user:ana", r#"{"email":"ana@example.com"}"#).unwrap();
         live.save("Customer/user:bo", r#"{"email":"bo@example.com"}"#).unwrap();
         // Simulate an erased person whose sealed record still exists on disk (e.g. from backup) while their own key is gone.
         live.forget("Customer/user:bo").unwrap();
 
-        let base = Sealed::new(FileStore::open(&data).unwrap(), Box::new(FileStore::open(&own).unwrap()), keys(""), &personal);
+        let base = Sealed::new(Database::open(&data).unwrap(), Box::new(FileStore::open(&own).unwrap()), keys(""), &personal);
         let mut overlay = crate::store::OverlayStore::new(Box::new(base));
         assert!(overlay.is_erased("Customer/user:bo").unwrap(), "OverlayStore forwards is_erased to Sealed");
         assert!(!overlay.is_erased("Customer/user:ana").unwrap());
@@ -614,7 +635,7 @@ mod tests {
         assert_eq!(overlay.load("Customer/user:ana").unwrap(), None);
         assert!(overlay.is_erased("Customer/user:ana").unwrap());
 
-        let mut verify = Sealed::new(FileStore::open(&data).unwrap(), Box::new(FileStore::open(&own).unwrap()), keys(""), &personal);
+        let mut verify = Sealed::new(Database::open(&data).unwrap(), Box::new(FileStore::open(&own).unwrap()), keys(""), &personal);
         assert_eq!(verify.load("Customer/user:ana").unwrap().as_deref(), Some(r#"{"email":"ana@example.com"}"#), "real own-key untouched");
         assert!(verify.is_erased("Customer/user:bo").unwrap());
         let _ = fs::remove_dir_all(&dir);
