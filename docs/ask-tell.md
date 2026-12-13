@@ -106,10 +106,10 @@ answer, a tell and a post:
    - the latest 30 answers, notes and posts are kept in each list;
    - an `ask` fails when the recipient has 30 asks waiting, or the sender 500. With more than
      30 out at once, give them a target: the inbox keeps only the latest 30 answers.
-7. **Spread out large numbers of deadlines.** Each expiry is several disk saves, one after
-   another. On Windows, 500 asks ending at the same moment held up other requests for 17
-   seconds, and 2,000 for 38; after downtime, the server opens only once overdue asks have
-   ended. Exporting or erasing a person reads every ask record of the last 90 days: 21 to 48
+7. **Spread out very large numbers of deadlines.** Deadlines that end together run a few at a
+   time, with requests answered in between. On a Windows PC, 500 asks ending at the same
+   moment took 2 seconds in all, and 2,000 took 10; a request waited 0.6 seconds at most.
+   Exporting or erasing a person reads every ask record of the last 90 days: 21 to 48
    ms with 5,000 of them.
 
 ## How it is built
@@ -122,9 +122,10 @@ answer, a tell and a post:
   answer. A saved object reference does not survive a restart, so `tj:ask` keeps the object's
   key and sends through `__callback`, a runtime function only it may call. Only a live object
   can become a target, never a name that came from data.
-- **Known limit:** a durable message is removed from disk just before it runs, so a crash at
-  that instant loses the call to `target.method`. The answer is still in the sender's inbox
-  and in `askState(id)`.
+- A durable message leaves the disk together with the first change `target.method` saves, so a
+  crash neither loses the call nor repeats it. **Known limit:** an `async` method that a crash
+  stops at an `await` is not started again. Keep such a target short: record the answer, then
+  `this.schedule` the rest. The answer is also in the sender's inbox and in `askState(id)`.
 
 ## Not in version 1
 

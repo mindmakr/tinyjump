@@ -163,7 +163,11 @@ opened (checked by restoring a whole backup taken before an erasure: the record 
 - Records encrypted by `tj store rekey` from a plain folder get their own key when the
   server next saves them.
 - Without `TJ_KEY_FILE`, erasure blanks the live data only, and backups keep what they
-  hold. File names then show object ids.
+  hold. The old text leaves `records.db` and its log with the erasure, but the disk may hold
+  it until it is overwritten.
+- **After an upgrade from one file per record,** `<data>/before-database/` still holds the old
+  files. It is a backup like any other: erasure reaches it only where the records had keys of
+  their own. `tj serve` mentions the folder at each start until you delete it.
 
 ## What stays on the person's own devices
 

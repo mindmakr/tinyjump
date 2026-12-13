@@ -25,6 +25,21 @@ impl Store for Shared {
     }
 }
 
+impl Shared {
+    /// A server's `Store::commit`: every write, or none when `fails` refuses one of them.
+    fn commit_unless(&self, writes: &[(String, Option<String>)], fails: impl FnMut(&str, &str) -> Option<String>) -> Result<(), String> {
+        let mut fails = fails;
+        if let Some(e) = writes.iter().find_map(|(k, v)| fails(k, v.as_deref().unwrap_or_default())) {
+            return Err(e);
+        }
+        self.clone().commit(writes)
+    }
+    /// The pending durable messages, in order.
+    fn messages(&self) -> Vec<String> {
+        self.0.borrow().data.iter().filter(|(k, _)| k.starts_with("tj:message/")).map(|(_, v)| v.clone()).collect()
+    }
+}
+
 fn boot_with(src: &str, store: Shared, now: f64) -> (Runtime, Vec<Output>) {
     boot_as(src, store, now, false)
 }
@@ -1824,7 +1839,7 @@ fn waits_are_bounded_and_timers_merge() {
     assert_eq!(rt.stats()["waiting"], json!({ "Slot": 100 }));
 }
 
-/// A store whose saves, or reads, or saves of one key, can be made to fail, like a full or
+/// A store whose saves, or reads, or saves of keys that start with a text, can be made to fail, like a full or
 /// broken disk.
 #[derive(Clone, Default)]
 struct Flaky(Shared, Rc<std::cell::Cell<bool>>, Rc<std::cell::Cell<bool>>, Rc<std::cell::RefCell<String>>);
@@ -1837,10 +1852,11 @@ impl Store for Flaky {
         self.0.load(key)
     }
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
-        if self.1.get() || *self.3.borrow() == key {
-            return Err("disk full".into());
-        }
-        self.0.save(key, value)
+        self.commit(&[(key.into(), Some(value.into()))])
+    }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        let one = self.3.borrow().clone();
+        self.0.commit_unless(writes, |key, _| (self.1.get() || (!one.is_empty() && key.starts_with(&one))).then(|| "disk full".into()))
     }
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
         self.0.keys(prefix)
@@ -1880,9 +1896,9 @@ fn an_alarm_from_a_call_that_could_not_be_saved_never_fires() {
     rt.handle(61_000.0, Input::Tick);
     assert_eq!(state(&mut rt, 62_000.0, "Account/user:ana")["plan"], json!("free"), "the call failed, so its alarm is gone too");
 
-    // The alarm index is saved before the object, so a restart always finds the object's
-    // alarms; when the index cannot be saved, the call fails rather than claim it worked.
-    *store.3.borrow_mut() = "tj:alarms".into();
+    // The list of objects with alarms is saved with the object, so a restart always finds its
+    // alarms; when that fails, the call fails rather than claim it worked.
+    *store.3.borrow_mut() = "tj:alarm/".into();
     let refused = call_as(&mut rt, 70_000.0, "Account/user:bo", "set", json!(["b@example.com", ""]), who("user:bo", &[]));
     assert_eq!(refused.unwrap_err().0, Some(503));
     assert!(!store.0.0.borrow().data.contains_key("Account/user:bo"), "and nothing was saved");
@@ -3981,8 +3997,9 @@ export async function callInner(obj: string, m: string, args: any[]): any {
     }
     impl Store for FailA {
         fn load(&mut self, key: &str) -> Result<Option<String>, String> { self.inner.load(key) }
-        fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
-            if self.fail_a.get() && key == "LockObj/a" { Err("disk full".into()) } else { self.inner.save(key, value) }
+        fn save(&mut self, key: &str, value: &str) -> Result<(), String> { self.inner.save(key, value) }
+        fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+            if self.fail_a.get() && writes.iter().any(|(key, _)| key == "LockObj/a") { Err("disk full".into()) } else { self.inner.commit(writes) }
         }
         fn remove(&mut self, key: &str) -> Result<(), String> { self.inner.remove(key) }
         fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> { self.inner.keys(prefix) }
@@ -4029,8 +4046,9 @@ export async function callInner(obj: string, m: string, args: any[]): any {
     }
     impl Store for FailB {
         fn load(&mut self, key: &str) -> Result<Option<String>, String> { self.inner.load(key) }
-        fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
-            if self.fail_b.get() && key == "BoxObj/b" { Err("ENOSPC".into()) } else { self.inner.save(key, value) }
+        fn save(&mut self, key: &str, value: &str) -> Result<(), String> { self.inner.save(key, value) }
+        fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+            if self.fail_b.get() && writes.iter().any(|(key, _)| key == "BoxObj/b") { Err("ENOSPC".into()) } else { self.inner.commit(writes) }
         }
         fn remove(&mut self, key: &str) -> Result<(), String> { self.inner.remove(key) }
         fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> { self.inner.keys(prefix) }
@@ -4811,15 +4829,15 @@ fn durable_cross_object_deliver_commits_atomically_and_survives_restarts() {
     assert_eq!(state(&mut rt, 1003.0, "Order/o1")["status"], json!("new"));
     assert_eq!(state(&mut rt, 1003.0, "AuditLog/main")["events"], json!([]));
 
-    // 2. Rollback when tj:messages fails to save on disk: 503, sender state & emit rolled back!
+    // 2. Rollback when the message fails to save on disk: 503, sender state & emit rolled back!
     call_as(&mut rt, 1004.0, "Order/o1", "place", json!([10, false, false]), ana.clone()).unwrap();
     assert_eq!(state(&mut rt, 1005.0, "Order/o1")["amount"], json!(10));
     assert_eq!(state(&mut rt, 1005.0, "AuditLog/main")["events"].as_array().unwrap().len(), 1);
-    *store.3.borrow_mut() = "tj:messages".into();
+    *store.3.borrow_mut() = "tj:message/".into();
     let disk_err = call_as(&mut rt, 1006.0, "Order/o1", "place", json!([99, false, false]), ana.clone()).unwrap_err();
     assert_eq!(disk_err.0, Some(503));
     store.3.borrow_mut().clear();
-    assert_eq!(state(&mut rt, 1007.0, "Order/o1")["amount"], json!(10), "disk failure on tj:messages rolled back sender");
+    assert_eq!(state(&mut rt, 1007.0, "Order/o1")["amount"], json!(10), "disk failure on the message rolled back sender");
     assert_eq!(state(&mut rt, 1007.0, "AuditLog/main")["events"].as_array().unwrap().len(), 1);
 
     // 3. Target error inside AuditLog.bad() does NOT roll back Order/o1 and does NOT retry forever.
@@ -4842,7 +4860,7 @@ fn durable_cross_object_deliver_commits_atomically_and_survives_restarts() {
     assert_eq!(evs.last().unwrap()["note"], json!("ephemeral:77"));
 
     // 5. Crash / restart survival: chained Relay/a.hop1 -> Relay/b.hop2 -> Relay/c.hop3.
-    // hop1 runs and fire_timers delivers hop2, which persists hop3 in tj:messages for next tick.
+    // hop1 runs and fire_timers delivers hop2, which persists hop3 for next tick.
     let hop_out = rt.handle(
         2000.0,
         Input::Call { object: "Relay/a".into(), method: "hop1".into(), args: vec![], reply: Some(60), call: None, caller: ana.clone() },
@@ -4860,7 +4878,7 @@ fn durable_cross_object_deliver_commits_atomically_and_survives_restarts() {
     let b_state: serde_json::Value = serde_json::from_str(&b_raw).unwrap();
     assert_eq!(b_state["state"]["log"], json!(["2:user:ana"]));
     assert!(!store.0.0.borrow().data.contains_key("Relay/c"), "Relay/c untouched before reboot");
-    assert!(store.0.0.borrow().data.get("tj:messages").is_some_and(|s| s.contains("hop3")), "hop3 persisted in tj:messages");
+    assert!(matches!(&store.0.messages()[..], [m] if m.contains("hop3")), "hop3 persisted");
 
     // Reboot fresh Runtime over the same store and tick -> hop3 executes cleanly!
     let (mut restarted, boot_out) = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(2005.0, 7) }).unwrap();
@@ -4868,7 +4886,7 @@ fn durable_cross_object_deliver_commits_atomically_and_survives_restarts() {
     let after_boot_tick = restarted.handle(2005.0, Input::Tick);
     assert!(after_boot_tick.iter().any(|o| matches!(o, Output::Ran { object, method, by, caller: Some(c), ok: true, .. } if object == "Relay/c" && method == "hop3" && by == "message" && c == "user:ana")));
     assert_eq!(state(&mut restarted, 2006.0, "Relay/c")["log"], json!(["3:user:ana"]));
-    assert_eq!(store.0.0.borrow().data.get("tj:messages").map(String::as_str), Some("[]"));
+    assert!(store.0.messages().is_empty());
 
     // 6. GDPR erase_subject drops pending durable messages for erased subject while keeping others/held.
     let pii_src = r#"
@@ -4910,11 +4928,11 @@ fn durable_cross_object_deliver_commits_atomically_and_survives_restarts() {
     call_as(&mut prt, 3002.0, "Held/user:ana", "setTax", json!(["TX1"]), who("user:ana", &[])).unwrap();
     call_as(&mut prt, 3003.0, "Account/user:bo", "setEmail", json!(["bo@example.com"]), who("user:bo", &[])).unwrap();
     call_as(&mut prt, 3004.0, "Account/user:ana", "triggerChain", json!([]), who("user:ana", &[])).unwrap();
-    // Both Sink/main.log("user:ana") and Held/user:ana.ping are queued in tj:messages right now.
-    let pre_erase_msgs = pstore.0.borrow().data.get("tj:messages").cloned().unwrap_or_default();
+    // Both Sink/main.log("user:ana") and Held/user:ana.ping are queued right now.
+    let pre_erase_msgs = pstore.messages().join("\n");
     assert!(pre_erase_msgs.contains("Sink/main") && pre_erase_msgs.contains("Held/user:ana"), "{pre_erase_msgs}");
     prt.erase_subject("user:ana", None).unwrap();
-    let post_erase_msgs = pstore.0.borrow().data.get("tj:messages").cloned().unwrap_or_default();
+    let post_erase_msgs = pstore.messages().join("\n");
     assert!(!post_erase_msgs.contains("Sink/main"), "non-held pending message for erased subject dropped: {post_erase_msgs}");
     assert!(post_erase_msgs.contains("Held/user:ana"), "@legalHold target pending message kept: {post_erase_msgs}");
     prt.handle(3005.0, Input::Tick);
@@ -5408,9 +5426,13 @@ fn an_ask_or_tell_that_failed_did_not_happen_even_when_the_error_is_caught() {
     call_as(&mut rt, 5.0, "Quote/q3", "tryTell", json!([["key:t", ""]]), sam.clone()).unwrap();
     assert_eq!(state(&mut rt, 5.0, "Quote/q3")["status"], json!("failed"));
     assert_eq!(state(&mut rt, 5.0, "NoteInbox/key:t")["list"], json!([]));
-    for t in 0..20 {
-        rt.handle(60_010.0 + f64::from(t), Input::Tick);
+    // 500 end at once, a few with each tick, so that requests are answered in between.
+    let mut ticks = 0;
+    while rt.next_wake().is_some_and(|at| at <= 60_010.0) {
+        rt.handle(60_010.0, Input::Tick);
+        ticks += 1;
     }
+    assert!(ticks > 30, "{ticks}");
     assert_eq!(state(&mut rt, 60_100.0, "Quote/a0")["status"], json!("expired"));
     assert_eq!((&state(&mut rt, 60_100.0, "Quote/q1")["log"], &state(&mut rt, 60_100.0, "Quote/q2")["log"]), (&json!([]), &json!([])));
 }
@@ -5735,8 +5757,7 @@ const BUSY: &str = r#"
   @allow("anyone") end() { if (this.got.length > 0) { this.delete() } }
 }"#;
 
-/// A disk that fails, the same way for the same record in the same step: before writing (full),
-/// or after it (the folder could not be synced).
+/// A disk that fails, the same way for the same records in the same step.
 #[derive(Clone, Default)]
 struct Failing(Shared, Rc<std::cell::Cell<u64>>);
 
@@ -5745,17 +5766,20 @@ impl Store for Failing {
         self.0.load(key)
     }
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.commit(&[(key.into(), Some(value.into()))])
+    }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
         let step = self.1.get();
-        // Without the times, as an object nobody wrote to yet dates from when it was loaded; and
-        // by name for the runtime's own records, as a server that looked for room put some
-        // others right earlier.
-        let what = if key.starts_with("tj:") { "" } else { value.split("\"created\"").next().unwrap_or_default() };
-        let roll = key.bytes().chain(what.bytes()).fold(step, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)) >> 7;
-        if step > 0 && roll % 3 == 0 {
-            return Err("disk full".into());
-        }
-        self.0.save(key, value)?;
-        if step > 0 && roll % 3 == 1 { Err("could not sync".into()) } else { Ok(()) }
+        self.0.commit_unless(writes, |key, value| {
+            // Without the times, as an object nobody wrote to yet dates from when it was loaded;
+            // and not the runtime's own records, whose names and numbers differ between runs.
+            if step == 0 || key.starts_with("tj:") {
+                return None;
+            }
+            let what = value.split("\"created\"").next().unwrap_or_default();
+            let roll = key.bytes().chain(what.bytes()).fold(step, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)) >> 7;
+            (roll % 3 != 2).then(|| "disk full".into())
+        })
     }
     fn remove(&mut self, key: &str) -> Result<(), String> {
         self.0.remove(key)
@@ -6014,22 +6038,25 @@ fn retention_leaves_no_record_of_an_object_nobody_could_read() {
     assert!(!store.0.borrow().data.contains_key("Visit/user:ana"));
 }
 
-/// A disk that fails one save, of the key named, once: before writing, or after it (`true`).
+/// A disk that fails one save, of a key that starts with the text given, once.
 #[derive(Clone, Default)]
-struct FailsOnce(Shared, Rc<RefCell<Option<(&'static str, bool)>>>);
+struct FailsOnce(Shared, Rc<RefCell<Option<&'static str>>>);
 
 impl Store for FailsOnce {
     fn load(&mut self, key: &str) -> Result<Option<String>, String> {
         self.0.load(key)
     }
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
-        let hit = self.1.borrow().filter(|(k, _)| *k == key);
-        let Some((_, after)) = hit else { return self.0.save(key, value) };
-        *self.1.borrow_mut() = None;
-        if after {
-            self.0.save(key, value)?;
-        }
-        Err("disk error".into())
+        self.commit(&[(key.into(), Some(value.into()))])
+    }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        self.0.commit_unless(writes, |key, _| {
+            let hit = self.1.borrow().is_some_and(|k| key.starts_with(k));
+            hit.then(|| {
+                *self.1.borrow_mut() = None;
+                "disk error".into()
+            })
+        })
     }
     fn remove(&mut self, key: &str) -> Result<(), String> {
         self.0.remove(key)
@@ -6076,7 +6103,7 @@ fn one_failed_save_of_a_messages_target() {
     // The later message to the same object waits behind the one that failed.
     let disk = FailsOnce::default();
     let mut rt = disk.boot(src, 0.0, 0);
-    *disk.1.borrow_mut() = Some(("Box/a", false));
+    *disk.1.borrow_mut() = Some("Box/a");
     send(&mut rt, "put");
     assert_eq!(got(&mut rt), json!([]), "neither yet");
     ticks(&mut rt, 2.0);
@@ -6085,7 +6112,7 @@ fn one_failed_save_of_a_messages_target() {
     // A method that waits (`await`) is delivered again if what it did before was not saved...
     let disk = FailsOnce::default();
     let mut rt = disk.boot(src, 0.0, 0);
-    *disk.1.borrow_mut() = Some(("Box/a", false));
+    *disk.1.borrow_mut() = Some("Box/a");
     assert!(send(&mut rt, "putWait").is_empty(), "the failed run fetched nothing");
     assert_eq!(fetches(&ticks(&mut rt, 2.0)).len(), 1, "run again");
     assert_eq!(got(&mut rt), json!(["old"]));
@@ -6094,7 +6121,7 @@ fn one_failed_save_of_a_messages_target() {
     let disk = FailsOnce::default();
     let mut rt = disk.boot(src, 0.0, 0);
     let id = send(&mut rt, "waitPut")[0];
-    *disk.1.borrow_mut() = Some(("Box/a", false));
+    *disk.1.borrow_mut() = Some("Box/a");
     rt.handle(20_000.0, answered(id, ok()));
     assert!(fetches(&ticks(&mut rt, 21_000.0)).is_empty());
     assert_eq!(got(&mut rt), json!([]));
@@ -6106,7 +6133,7 @@ fn one_failed_save_of_a_messages_target() {
     send(&mut rt, "putTurn");
     rt.handle(2.0, Input::Tick);
     assert_eq!(state(&mut rt, 3.0, "Box/a")["got"], json!(["old"]));
-    *disk.1.borrow_mut() = Some(("Box/a", false));
+    *disk.1.borrow_mut() = Some("Box/a");
     rt.handle(4.0, answered(fetches(&held)[0], ok()));
     ticks(&mut rt, 5.0);
     assert!(disk.1.borrow().is_none(), "the save failed");
@@ -6114,7 +6141,7 @@ fn one_failed_save_of_a_messages_target() {
 }
 
 #[test]
-fn a_refused_change_that_reached_the_disk_does_not_come_back() {
+fn a_refused_change_does_not_come_back_after_a_restart() {
     let src = r#"@server object Job {
   n: number = 0
   set(n: number) { this.n = n }
@@ -6132,24 +6159,24 @@ fn a_refused_change_that_reached_the_disk_does_not_come_back() {
     let disk = FailsOnce::default();
     let anon = || who("", &[]);
     let mut rt = disk.boot(src, 0.0, 1);
-    *disk.1.borrow_mut() = Some(("Box/a", true));
+    *disk.1.borrow_mut() = Some("Box/a");
     assert_eq!(call_as(&mut rt, 1.0, "Box/a", "put", json!(["x"]), anon()).unwrap_err().0, Some(503));
     assert!(disk.1.borrow().is_none(), "the save failed");
-    assert_eq!(state(&mut disk.boot(src, 2.0, 1), 2.0, "Box/a")["got"], json!([]), "put right at once");
+    assert_eq!(state(&mut disk.boot(src, 2.0, 1), 2.0, "Box/a")["got"], json!([]), "nothing of it is left");
     rt.handle(5000.0, Input::Get { object: "Box/b".into(), reply: Some(1), caller: anon() });
     assert_eq!(rt.stats()["objects"]["Box"], json!(1), "and it can be unloaded");
 
     // A message of a refused call is not sent after a restart.
     let mut rt = disk.boot(src, 7000.0, 0);
-    *disk.1.borrow_mut() = Some(("tj:messages", true));
+    *disk.1.borrow_mut() = Some("tj:message/");
     assert_eq!(call_as(&mut rt, 7001.0, "Box/a", "send", json!(["x"]), anon()).unwrap_err().0, Some(503));
     let mut rt = disk.boot(src, 8000.0, 0);
     rt.handle(8001.0, Input::Tick);
     assert_eq!(state(&mut rt, 8002.0, "Box/to")["got"], json!([]));
 
-    // A delete saved before another object failed in the same call is undone.
+    // Nor is a delete made in a call whose other object could not be saved.
     call_as(&mut rt, 8003.0, "Box/a", "make", json!([]), anon()).unwrap();
-    *disk.1.borrow_mut() = Some(("Box/a", false));
+    *disk.1.borrow_mut() = Some("Box/a");
     assert_eq!(call_as(&mut rt, 8004.0, "Box/a", "end", json!([]), anon()).unwrap_err().0, Some(503));
     let mut rt = disk.boot(src, 9000.0, 0);
     assert_eq!(call_as(&mut rt, 9001.0, "Box/a", "job", json!([]), anon()), Ok(json!(7)));
@@ -6165,7 +6192,7 @@ fn old_entries_of_a_shared_list_are_reported_erased_only_once_that_is_saved() {
     let disk = FailsOnce::default();
     let mut rt = disk.boot(src, 0.0, 0);
     call_as(&mut rt, 1000.0, "Day/mon", "book", json!([]), who("user:ana", &[])).unwrap();
-    *disk.1.borrow_mut() = Some(("Day/mon", false));
+    *disk.1.borrow_mut() = Some("Day/mon");
     assert!(erased_outputs(&rt.handle(1.5 * DAY, Input::Tick)).is_empty(), "not saved, so not reported");
     assert!(disk.1.borrow().is_none(), "the save failed");
     let out = rt.handle(1.6 * DAY, Input::Tick);
@@ -6259,7 +6286,7 @@ fn a_message_tried_again_calls_another_server_once() {
 }
 
 /// A disk that fails saves of the records whose key starts with `prefix`: after `skip` of them,
-/// `fails` in a row, before writing or after it (`written`).
+/// `fails` in a row.
 #[derive(Clone, Default)]
 struct FailsSome(Shared, Rc<RefCell<Plan>>);
 
@@ -6268,9 +6295,6 @@ struct Plan {
     prefix: &'static str,
     skip: usize,
     fails: usize,
-    written: bool,
-    /// Only the first of them is written.
-    once: bool,
 }
 
 impl Store for FailsSome {
@@ -6278,20 +6302,21 @@ impl Store for FailsSome {
         self.0.load(key)
     }
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.commit(&[(key.into(), Some(value.into()))])
+    }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
         let mut plan = self.1.borrow_mut();
-        if plan.fails == 0 || !key.starts_with(plan.prefix) {
-            return self.0.save(key, value);
-        }
-        if plan.skip > 0 {
-            plan.skip -= 1;
-            return self.0.save(key, value);
-        }
-        plan.fails -= 1;
-        if plan.written {
-            self.0.save(key, value)?;
-            plan.written = !plan.once;
-        }
-        Err("disk error".into())
+        self.0.commit_unless(writes, |key, _| {
+            if plan.fails == 0 || !key.starts_with(plan.prefix) {
+                return None;
+            }
+            if plan.skip > 0 {
+                plan.skip -= 1;
+                return None;
+            }
+            plan.fails -= 1;
+            Some("disk error".into())
+        })
     }
     fn remove(&mut self, key: &str) -> Result<(), String> {
         self.0.remove(key)
@@ -6304,14 +6329,14 @@ impl Store for FailsSome {
 #[test]
 fn one_failed_save_never_loses_an_approved_action_without_a_word() {
     let mut failed = 0;
-    for (prefix, skip, written) in ["AgentAction/", "AskInbox/", "Till/", "tj:alarms", "tj:messages"].into_iter().flat_map(|p| (0..4).flat_map(move |n| [(p, n, false), (p, n, true)])) {
+    for (prefix, skip) in ["AgentAction/", "AskInbox/", "Till/", "tj:alarm/", "tj:message/"].into_iter().flat_map(|p| (0..4).map(move |n| (p, n))) {
         let store = FailsSome::default();
         let opts = Options { server: true, render: false, ..Options::new(0.0, 7) };
         let mut rt = Runtime::boot(compile(APPROVING).unwrap(), Box::new(store.clone()), opts).unwrap().0;
         rt.handle(0.0, Input::Entropy { bytes: "ab".repeat(32) });
         let mut a = Approving { rt, store: store.0.clone() };
         a.agent(1.0, who("key:sam", &["staff"]), "user:boss", json!({ "order": "A1", "amount": 40 }));
-        *store.1.borrow_mut() = Plan { prefix, skip, fails: 1, written, once: false };
+        *store.1.borrow_mut() = Plan { prefix, skip, fails: 1 };
         let ask = a.asks(2.0, "user:boss")[0]["id"].clone();
         let mut yes = |now: f64| call_as(&mut a.rt, now, "AskInbox/user:boss", "respond", json!([ask, "yes", "", null]), who("user:boss", &[]));
         // Told that their yes was not saved, the approver answers again.
@@ -6322,55 +6347,13 @@ fn one_failed_save_never_loses_an_approved_action_without_a_word() {
             a.rt.handle(t, Input::Tick);
         }
         failed += usize::from(store.1.borrow().fails == 0);
-        let case = format!("{prefix} after {skip}, written: {written}");
+        let case = format!("{prefix} after {skip}");
         let notes = state(&mut a.rt, 7.0 * DAY, "NoteInbox/key:sam")["list"].to_string();
         let ran = a.log(7.0 * DAY).as_array().unwrap().len();
         assert_eq!(ran, usize::from(!notes.contains("refund failed")), "{case}: {notes}");
         assert_eq!(a.actions_left(), 0, "{case}");
     }
-    assert!(failed >= 10, "{failed} saves failed");
-}
-
-#[test]
-fn a_record_a_failed_save_left_wrong_is_put_right_but_never_an_erased_one() {
-    let src = r#"const lawfulBasis = { account: "contract" }
-@server @read("owner") object Account {
-  @pii("contact", "account") email: string = ""
-  @allow("owner") set(e: string) { this.email = e }
-}"#;
-    let store = FailsSome::default();
-    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
-    let disk = || store.0.0.borrow().data["Account/user:ana"].clone();
-    let set = |rt: &mut Runtime, now: f64, e: &str| call_as(rt, now, "Account/user:ana", "set", json!([e]), who("user:ana", &[]));
-    let fail = |fails: usize, written: bool| *store.1.borrow_mut() = Plan { prefix: "Account/", skip: 0, fails, written, once: false };
-    set(&mut rt, 1.0, "old@x.test").unwrap();
-
-    fail(1, true);
-    assert_eq!(set(&mut rt, 2.0, "refused@x.test").unwrap_err().0, Some(503));
-    assert!(disk().contains("old@x.test"), "at once");
-    // While the disk goes on failing, it is tried again each second.
-    fail(3, true);
-    store.1.borrow_mut().once = true;
-    assert_eq!(set(&mut rt, 3.0, "refused@x.test").unwrap_err().0, Some(503));
-    rt.handle(1003.0, Input::Tick);
-    assert!(disk().contains("refused@x.test"));
-    rt.handle(2003.0, Input::Tick);
-    assert!(disk().contains("old@x.test"), "{}", disk());
-
-    // An erasure that reached the disk but was reported as failed: the old data stays gone.
-    fail(1, true);
-    assert_eq!(rt.erase_subject("user:ana", None).err().map(|e| e.0), Some(503));
-    for t in [2010.0, 3500.0, 5000.0] {
-        rt.handle(t, Input::Tick);
-    }
-    assert!(!disk().contains("x.test"), "{}", disk());
-    // Not even when a later change fails as well.
-    fail(1, false);
-    assert_eq!(set(&mut rt, 6000.0, "refused@x.test").unwrap_err().0, Some(503));
-    rt.handle(9000.0, Input::Tick);
-    assert!(!disk().contains("x.test"), "{}", disk());
-    rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(!disk().contains("x.test"), "{}", disk());
+    assert!(failed >= 8, "{failed} saves failed");
 }
 
 #[test]
@@ -6380,25 +6363,23 @@ fn a_full_disk_does_not_keep_the_server_busy() {
   @allow("anyone") later() { this.schedule(10, "add") }
   @allow("anyone") add() { this.n += 1 }
 }"#;
-    for written in [false, true] {
-        let store = FailsSome::default();
-        let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
-        call_as(&mut rt, 1.0, "Box/a", "later", json!([]), who("", &[])).unwrap();
-        *store.1.borrow_mut() = Plan { prefix: "Box/", skip: 0, fails: usize::MAX, written, once: false };
-        // As the host does: one tick each time the runtime asks for it.
-        let mut ticks = 0;
-        while let Some(at) = rt.next_wake().filter(|at| *at < 10_000.0) {
-            rt.handle(at.max(20.0), Input::Tick);
-            ticks += 1;
-            assert!(ticks < 50, "written: {written}");
-        }
-        assert!(ticks > 5, "it is tried again: {ticks}");
-        *store.1.borrow_mut() = Plan::default();
-        for t in [11_000.0, 12_000.0, 13_000.0] {
-            rt.handle(t, Input::Tick);
-        }
-        assert_eq!(state(&mut rt, 14_000.0, "Box/a")["n"], json!(1), "once");
+    let store = FailsSome::default();
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    call_as(&mut rt, 1.0, "Box/a", "later", json!([]), who("", &[])).unwrap();
+    *store.1.borrow_mut() = Plan { prefix: "Box/", skip: 0, fails: usize::MAX };
+    // As the host does: one tick each time the runtime asks for it.
+    let mut ticks = 0;
+    while let Some(at) = rt.next_wake().filter(|at| *at < 10_000.0) {
+        rt.handle(at.max(20.0), Input::Tick);
+        ticks += 1;
+        assert!(ticks < 50);
     }
+    assert!(ticks > 5, "it is tried again: {ticks}");
+    *store.1.borrow_mut() = Plan::default();
+    for t in [11_000.0, 12_000.0, 13_000.0] {
+        rt.handle(t, Input::Tick);
+    }
+    assert_eq!(state(&mut rt, 14_000.0, "Box/a")["n"], json!(1), "once");
 }
 
 /// `FailsSome`, which also cannot destroy the key of a `Profile` when the flag says so.
@@ -6410,6 +6391,9 @@ impl Store for KeepsKeys {
     }
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
         self.0.save(key, value)
+    }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        self.0.commit(writes)
     }
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
         self.0.keys(prefix)
@@ -6430,28 +6414,38 @@ fn what_an_erasure_that_stopped_part_way_did_erase_stays_erased() {
   @pii("contact", "account") phone: string = ""
   @allow("owner") set(v: string) { this.phone = v }
 }"#;
-    // The second object's key cannot be destroyed, or its blank cannot be saved.
-    for (keeps_key, prefix, written) in [(true, "Account/", true), (false, "Profile/", false)] {
-        let disk = FailsSome::default();
+    let boot = |disk: &FailsSome, keeps_key: bool| {
         let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(KeepsKeys(disk.clone(), keeps_key)), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
         for object in ["Account/user:ana", "Profile/user:ana"] {
             call_as(&mut rt, 1.0, object, "set", json!(["secret"]), who("user:ana", &[])).unwrap();
         }
-        *disk.1.borrow_mut() = Plan { prefix, skip: 0, fails: 1, written, once: false };
-        assert!(rt.erase_subject("user:ana", None).is_err());
-        let out: Vec<Output> = [10.0, 20.0, 2000.0].into_iter().flat_map(|t| rt.handle(t, Input::Tick)).collect();
-        let account = disk.0.0.borrow().data["Account/user:ana"].clone();
-        assert!(!account.contains("secret"), "{prefix}: {account}");
-        if !keeps_key {
-            assert!(out.iter().any(|o| matches!(o, Output::Changed { object, state: Json::Null, .. } if object == "Account/user:ana")), "open screens are told: {out:?}");
-            rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}"));
-            assert!(!disk.0.0.borrow().data["Profile/user:ana"].contains("secret"));
-        }
+        rt
+    };
+    let stored = |disk: &FailsSome, key: &str| disk.0.0.borrow().data[key].clone();
+
+    // The second object's key cannot be destroyed: the first one's is, so its blank is saved.
+    let disk = FailsSome::default();
+    let mut rt = boot(&disk, true);
+    assert!(rt.erase_subject("user:ana", None).is_err());
+    for t in [10.0, 20.0, 2000.0] {
+        rt.handle(t, Input::Tick);
+    }
+    assert!(!stored(&disk, "Account/user:ana").contains("secret"));
+
+    // The blanks cannot be saved: the operator is told, and trying again erases both.
+    let disk = FailsSome::default();
+    let mut rt = boot(&disk, false);
+    *disk.1.borrow_mut() = Plan { prefix: "Profile/", skip: 0, fails: 1 };
+    assert_eq!(rt.erase_subject("user:ana", None).err().map(|e| e.0), Some(503));
+    let done = rt.erase_subject("user:ana", None).unwrap_or_else(|e| panic!("{e:?}"));
+    for object in ["Account/user:ana", "Profile/user:ana"] {
+        assert!(!stored(&disk, object).contains("secret"), "{object}");
+        assert!(done.outputs.iter().any(|o| matches!(o, Output::Changed { object: changed, state: Json::Null, .. } if changed == object)), "open screens are told: {object}");
     }
 }
 
 #[test]
-fn retention_reports_the_lists_it_saved_when_another_fails() {
+fn retention_reports_lists_only_once_they_are_saved() {
     let src = r#"type Booker = { customer: string, at: number }
 @server @read("staff") @retain("1d") object Day {
   @pii("contact", "booking") @by("customer", "at") bookers: Booker[] = []
@@ -6462,8 +6456,109 @@ fn retention_reports_the_lists_it_saved_when_another_fails() {
     for day in ["Day/mon", "Day/tue"] {
         call_as(&mut rt, 1000.0, day, "book", json!([]), who("user:ana", &[])).unwrap();
     }
-    *disk.1.borrow_mut() = Some(("Day/tue", false));
+    *disk.1.borrow_mut() = Some("Day/tue");
     let reported = |out: &[Output]| erased_outputs(out).into_iter().map(|(object, _)| object).collect::<Vec<_>>();
-    assert_eq!(reported(&rt.handle(1.5 * DAY, Input::Tick)), ["Day/mon#bookers"]);
-    assert_eq!(reported(&rt.handle(1.6 * DAY, Input::Tick)), ["Day/tue#bookers"]);
+    assert!(reported(&rt.handle(1.5 * DAY, Input::Tick)).is_empty());
+    assert_eq!(reported(&rt.handle(1.6 * DAY, Input::Tick)), ["Day/mon#bookers", "Day/tue#bookers"]);
+}
+
+/// A disk that remembers how it stood after every commit, as a crash could leave it.
+#[derive(Clone, Default)]
+struct Crashes(Shared, Rc<RefCell<Vec<std::collections::BTreeMap<String, String>>>>);
+
+impl Store for Crashes {
+    fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        self.0.load(key)
+    }
+    fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.commit(&[(key.into(), Some(value.into()))])
+    }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        self.0.commit(writes)?;
+        self.1.borrow_mut().push(self.0.0.borrow().data.clone());
+        Ok(())
+    }
+    fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.keys(prefix)
+    }
+}
+
+#[test]
+fn a_crash_at_any_moment_neither_loses_nor_repeats_a_message() {
+    let src = r#"@server @read("anyone") object Box {
+  got: string[] = []
+  @allow("anyone") start() {
+    this.got.push("start")
+    this.deliver(Box.get("b"), "pass", "one")
+    this.deliver(Box.get("b"), "put", "two")
+    this.deliver(Box.get("busy"), "turn", "three")
+    this.deliver(Box.get("b"), "bad")
+  }
+  pass(t: string) { this.got.push(t); this.deliver(Box.get("c"), "both", t) }
+  both(t: string) { this.put(t); Box.get("d").put(t) }
+  put(t: string) { this.got.push(t) }
+  bad() { this.got.push("bad"); throw new Error("no") }
+  @exclusive turn(t: string) { this.got.push(t) }
+  @allow("anyone") @exclusive async hold() { await fetch("https://x.test/") }
+}"#;
+    let disk = Crashes::default();
+    let boot = |store: Box<dyn Store>, now: f64| Runtime::boot(compile(src).unwrap(), store, Options { server: true, render: false, ..Options::new(now, 7) }).unwrap().0;
+    let boxes = |rt: &mut Runtime| ["a", "b", "c", "d", "busy"].map(|id| state(rt, 9000.0, &format!("Box/{id}"))["got"].clone());
+    let want = [json!(["start"]), json!(["one", "two"]), json!(["one"]), json!(["one"]), json!(["three"])];
+
+    let mut rt = boot(Box::new(disk.clone()), 0.0);
+    let hold = Input::Call { object: "Box/busy".into(), method: "hold".into(), args: vec![], reply: Some(1), call: None, caller: who("", &[]) };
+    let held = fetches(&rt.handle(1.0, hold))[0];
+    disk.1.borrow_mut().clear();
+    call_as(&mut rt, 2.0, "Box/a", "start", json!([]), who("", &[])).unwrap();
+    for t in [3.0, 4.0, 5.0] {
+        rt.handle(t, Input::Tick);
+    }
+    // It waits for its turn, and a crash would not lose it.
+    assert!(disk.0.messages().iter().any(|m| m.contains("three")));
+    rt.handle(6.0, answered(held, json!({ "status": 200, "headers": {}, "body": "" })));
+    assert_eq!(boxes(&mut rt), want);
+    assert!(disk.0.messages().is_empty());
+
+    let crashes = disk.1.take();
+    assert!(crashes.len() >= 6, "{}", crashes.len());
+    for (n, left) in crashes.into_iter().enumerate() {
+        let store = Shared::default();
+        store.0.borrow_mut().data = left;
+        let mut rt = boot(Box::new(store.clone()), 100.0);
+        for t in [100.0, 101.0, 102.0, 103.0] {
+            rt.handle(t, Input::Tick);
+        }
+        assert_eq!(boxes(&mut rt), want, "after commit {n}");
+        assert!(store.messages().is_empty(), "after commit {n}");
+    }
+}
+
+#[test]
+fn the_alarm_and_message_lists_of_an_older_version_are_taken_over() {
+    let src = r#"@server @read("anyone") object Box {
+  got: string[] = []
+  @allow("anyone") start() { this.schedule(1000, "put", "alarm"); this.deliver(Box.get("b"), "put", "message") }
+  put(t: string) { this.got.push(t) }
+}"#;
+    // The records one call leaves, kept as that version kept them: each list in one record.
+    let disk = Crashes::default();
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(disk.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    call_as(&mut rt, 1.0, "Box/a", "start", json!([]), who("", &[])).unwrap();
+    let mut data = disk.1.borrow()[0].clone();
+    let message: Json = serde_json::from_str(&data[&*data.keys().find(|k| k.starts_with("tj:message/")).unwrap().clone()]).unwrap();
+    data.retain(|key, _| !key.starts_with("tj:message/") && !key.starts_with("tj:alarm/"));
+    data.insert("tj:alarms".into(), json!(["Box/a"]).to_string());
+    data.insert("tj:messages".into(), json!([message]).to_string());
+    let store = Shared::default();
+    store.0.borrow_mut().data = data;
+
+    let mut rt = boot_as(src, store.clone(), 10.0, true).0;
+    assert!(!store.0.borrow().data.keys().any(|k| k == "tj:alarms" || k == "tj:messages"));
+    drop(rt);
+    rt = boot_as(src, store, 20.0, true).0;
+    for t in [20.0, 2000.0, 2001.0] {
+        rt.handle(t, Input::Tick);
+    }
+    assert_eq!((&state(&mut rt, 2002.0, "Box/a")["got"], &state(&mut rt, 2002.0, "Box/b")["got"]), (&json!(["alarm"]), &json!(["message"])));
 }

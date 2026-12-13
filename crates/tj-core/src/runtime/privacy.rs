@@ -265,7 +265,7 @@ impl Runtime {
         let r = self.erase(subject, awaiting);
         if r.is_err() && !self.touched.is_empty() {
             // It stopped part way: what is blank already is saved as an erasure.
-            self.save_erased(self.outputs.len());
+            self.flush_from(self.outputs.len());
         }
         r
     }
@@ -308,6 +308,7 @@ impl Runtime {
             erased.push(format!("{}#{field}", o.key()));
         }
         self.drop_alarms_of(subject, &held);
+        self.drop_messages_of(subject, &held);
         // First the stored copies' keys, so copies in backups cannot be read either; then the
         // blank, under a new key.
         // Entries taken out of shared lists and fields naming them (`Class/id#field`) have no
@@ -315,7 +316,7 @@ impl Runtime {
         for key in erased.iter().filter(|k| !k.contains('#')) {
             self.store.forget(key).map_err(|e| (503, format!("could not destroy the key of {key}: {e}; the erasure is not complete; try again")))?;
         }
-        if !self.save_erased(0) {
+        if !self.flush_from(0) {
             return Err((503, "the old data can no longer be read, but the blank could not be saved; try again".into()));
         }
         for (class, key) in unreadable {
@@ -329,17 +330,7 @@ impl Runtime {
             }
             self.save_erasures().map_err(|e| (503, format!("the erasure was done, but the objects under a legal hold could not be put on the list to erase later: {e}; try again")))?;
         }
-        self.drop_messages_of(subject, &held).map_err(|e| (503, format!("the erasure was done, but pending durable messages could not be pruned: {e}; try again")))?;
         Ok(Erasure { erased, held, outputs: std::mem::take(&mut self.outputs) })
-    }
-
-    /// Saves what an erasure changed. If part of it fails, the rest stays erased, and the old
-    /// data is never written again by itself over a blank that did reach the disk.
-    fn save_erased(&mut self, mark: usize) -> bool {
-        self.erasing = true;
-        let saved = self.flush_from(mark);
-        self.erasing = false;
-        saved
     }
 
     /// When the legal hold on `o` ends, if it holds now.
@@ -369,7 +360,7 @@ impl Runtime {
 
     /// Drops pending durable cross-object messages belonging to `subject` or referencing
     /// a personal object whose id matches `subject` (except targets retained under `@legalHold`).
-    fn drop_messages_of(&mut self, subject: &str, held: &[(String, f64)]) -> Result<(), String> {
+    fn drop_messages_of(&mut self, subject: &str, held: &[(String, f64)]) {
         let is_person_key = |key: &str| {
             let Some((cls, id)) = key.split_once('/') else { return false };
             id == subject && self.program.object(cls).is_some_and(|c| self.program.objects[c as usize].belongs_to_a_person())
@@ -382,12 +373,8 @@ impl Runtime {
             by_subject || is_person_key(&m.to) || is_person_key(&m.from)
         };
         self.staged_messages.retain(|m| !should_drop(m));
-        let before = self.messages.len();
-        self.messages.retain(|m| !should_drop(m));
-        if self.messages.len() < before {
-            self.save_messages()?;
-        }
-        Ok(())
+        let dropped: Vec<u64> = self.messages.iter().filter(|m| should_drop(m)).map(|m| m.id).collect();
+        self.done_messages.extend(dropped);
     }
 
     fn save_erasures(&mut self) -> Result<(), String> {
@@ -421,7 +408,7 @@ impl Runtime {
                     // the next round.
                     Ok(gone) => {
                         let before: Vec<u64> = gone.iter().map(|(o, ..)| self.inst(o).seq).collect();
-                        self.save_erased(self.outputs.len());
+                        self.flush_from(self.outputs.len());
                         for ((o, field, entries), seq) in gone.into_iter().zip(before) {
                             if self.inst(&o).seq == seq {
                                 continue;
@@ -430,7 +417,7 @@ impl Runtime {
                         }
                     }
                     Err(e) => {
-                        self.save_erased(self.outputs.len());
+                        self.flush_from(self.outputs.len());
                         self.outputs.push(Output::Error { message: format!("retention could not check {}: {e}", self.program.objects[class as usize].name), trace: Vec::new() });
                     }
                 }
@@ -523,7 +510,7 @@ impl Runtime {
             let o = self.instance(class, id).map_err(|e| e.message())?;
             let fresh = self.defaults(class).map_err(|e| e.message())?;
             self.reset(&o, fresh);
-            if !self.save_erased(self.outputs.len()) {
+            if !self.flush_from(self.outputs.len()) {
                 return Err("the blank could not be saved; the next round tries again".into());
             }
         } else {
@@ -548,13 +535,8 @@ impl Runtime {
         let Json::Object(state) = Value::Rec(self.defaults(class).map_err(|e| e.message())?.into()).to_json()? else { unreachable!("state is a record") };
         self.change_seq += 1;
         let seq = self.change_seq;
-        if self.forgets_deleted(class) {
-            self.store.remove(key)?;
-        } else {
-            let record = serde_json::json!({ "state": state, "seq": seq });
-            self.store.save(key, &record.to_string())?;
-        }
-        self.store.save("tj:seq", &seq.to_string())?;
+        let record = (!self.forgets_deleted(class)).then(|| serde_json::json!({ "state": state, "seq": seq }).to_string());
+        self.store.commit(&[(key.to_string(), record), ("tj:seq".into(), Some(seq.to_string()))])?;
         // Replicas hear of it as a deletion, like any erasure.
         self.outputs.push(Output::Changed { object: key.to_string(), state: Json::Null, seq });
         Ok(())

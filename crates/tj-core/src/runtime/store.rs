@@ -9,6 +9,16 @@ use std::collections::BTreeMap;
 pub trait Store {
     fn load(&mut self, key: &str) -> Result<Option<String>, String>;
     fn save(&mut self, key: &str, value: &str) -> Result<(), String>;
+    /// Writes (`Some`) and deletes (`None`) records as one change: everything one turn did.
+    /// A server's store keeps all of it or, on an error or a crash, none: a message leaves
+    /// with the change it made, and nothing is half done after a restart. This default, for
+    /// devices, does one after another, and the runtime puts back what a failure left behind.
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        writes.iter().try_for_each(|(key, value)| match value {
+            Some(v) => self.save(key, v),
+            None => self.remove(key),
+        })
+    }
     /// All keys starting with `prefix`.
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String>;
     /// Deletes a record.

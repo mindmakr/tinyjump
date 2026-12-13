@@ -527,8 +527,8 @@ impl QueueState {
     fn save(&self) {
         let arr: Vec<Json> = self.in_flight.iter().chain(self.items.iter()).map(PendingDelivery::to_json).collect();
         let text = serde_json::to_string(&Json::Array(arr)).unwrap_or_else(|_| "[]".into());
-        match sealed::open_store_at(&self.queue_dir, &[], self.key_file.as_deref()) {
-            Ok((mut store, _)) => {
+        match sealed::open_queue(&self.queue_dir, self.key_file.as_deref()) {
+            Ok(mut store) => {
                 if let Err(e) = store.save(QUEUE_KEY, &text) {
                     eprintln!("[tj] could not save outgoing webhook queue: {e}");
                 }
@@ -570,7 +570,7 @@ impl WebhookSender {
         let queue_dir = data_dir.join(QUEUE_SUBDIR);
         let mut items = VecDeque::new();
         if !targets.is_empty() {
-            let (mut store, _) = sealed::open_store_at(&queue_dir, &[], key_file.as_deref())?;
+            let mut store = sealed::open_queue(&queue_dir, key_file.as_deref())?;
             if let Some(text) = store.load(QUEUE_KEY)? {
                 if let Ok(Json::Array(arr)) = serde_json::from_str::<Json>(&text) {
                     for v in &arr {
@@ -893,7 +893,7 @@ object Local { x: number = 0 }
             .filter_map(|e| std::fs::read_to_string(e.path()).ok())
             .collect();
         assert!(!disk_raw.contains("whd_1"), "webhook queue must be encrypted at rest");
-        let (mut reopened, _) = sealed::open_store_at(&queue_dir, &[], Some(&key_file)).unwrap();
+        let mut reopened = sealed::open_queue(&queue_dir, Some(&key_file)).unwrap();
         let loaded: Json = serde_json::from_str(&reopened.load(QUEUE_KEY).unwrap().unwrap()).unwrap();
         let ids: Vec<&str> = loaded.as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
         assert_eq!(ids, vec!["whd_1", "whd_2"], "in_flight item must survive concurrent save");

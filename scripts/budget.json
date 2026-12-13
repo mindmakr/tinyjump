@@ -1,11 +1,11 @@
 {
   "files": {
-    "target/wasm32-unknown-unknown/small/tj_wasm.wasm": 877,
-    "target/aarch64-linux-android/small/libtj_android.so": 1125,
-    "target/armv7-linux-androideabi/small/libtj_android.so": 804,
-    "target/i686-linux-android/small/libtj_android.so": 1340,
-    "target/x86_64-linux-android/small/libtj_android.so": 1328,
-    "target/release/tj": 10560
+    "target/wasm32-unknown-unknown/small/tj_wasm.wasm": 878,
+    "target/aarch64-linux-android/small/libtj_android.so": 1126,
+    "target/armv7-linux-androideabi/small/libtj_android.so": 805,
+    "target/i686-linux-android/small/libtj_android.so": 1342,
+    "target/x86_64-linux-android/small/libtj_android.so": 1330,
+    "target/release/tj": 12050
   },
   "apps": {
     "examples/chat/app.tj": { "boot_ms": 5, "tick_ms": 1, "vm_steps": 180, "patch_ops": 15, "renders": 1 },

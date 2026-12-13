@@ -150,7 +150,7 @@ export async function start(opts) {
     env: {
       tj_host_load(kp, kl, out) {
         const v = store.load(readStr(kp, kl));
-        return v === null || v === undefined ? -1 : giveStr(v, out);
+        return v === null || v === undefined || v === '' ? -1 : giveStr(v, out);
       },
       tj_host_save(kp, kl, vp, vl) {
         try { store.save(readStr(kp, kl), readStr(vp, vl)); return 0; } catch (e) { return 1; }
@@ -159,9 +159,9 @@ export async function start(opts) {
         return giveStr(JSON.stringify(store.keys(readStr(pp, pl))), out);
       },
       tj_host_remove(kp, kl) {
-        // A store passed in without `remove` keeps a blank record instead.
-        if (!store.remove) return 1;
-        try { store.remove(readStr(kp, kl)); return 0; } catch (e) { return 1; }
+        // A store passed in without `remove` keeps an empty text, which reads as no record.
+        const key = readStr(kp, kl);
+        try { if (store.remove) store.remove(key); else store.save(key, ''); return 0; } catch (e) { return 1; }
       },
     },
   };

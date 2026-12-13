@@ -66,6 +66,9 @@ impl Store for SharedStore {
     fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
         self.0.borrow_mut().save(key, value)
     }
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        self.0.borrow_mut().commit(writes)
+    }
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
         self.0.borrow_mut().keys(prefix)
     }

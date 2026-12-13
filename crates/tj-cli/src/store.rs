@@ -1,7 +1,10 @@
-//! One JSON file per key, written atomically and durably: a temporary file is synced to disk,
-//! renamed over the old one, and the folder is synced, so a crash leaves the old record or
-//! the new one, never a torn or lost write. Only the server's user can read the files.
+//! Where a server keeps records. The app's own are in an SQLite database, so that everything
+//! one turn changed is saved together or not at all. What must stay apart from it (objects'
+//! own keys) or is a single record (the webhook queue) is one file per key. Only the server's
+//! user can read either.
 
+use crate::sealed::is_sealed_name;
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -73,6 +76,143 @@ impl Store for OverlayStore {
     }
 }
 
+/// The records of a data folder, in `records.db`. A commit has reached the disk when it
+/// returns, and a crash leaves all of it or none.
+pub struct Database {
+    db: Connection,
+    /// Something was erased: after the next commit, its old text must leave the write-ahead
+    /// log as well.
+    erased: bool,
+}
+
+const DATABASE: &str = "records.db";
+/// Where the record files of versions before the database are kept once imported.
+const OLD_FILES: &str = "before-database";
+
+impl Database {
+    pub fn open(dir: &Path) -> Result<Database, String> {
+        let path = dir.join(DATABASE);
+        private_dir(dir)
+            .and_then(|()| private_file().append(true).create(true).open(&path))
+            .map_err(|e| format!("cannot open data dir {}: {e}", dir.display()))?;
+        let open = || -> rusqlite::Result<Connection> {
+            let db = Connection::open(&path)?;
+            // A reload opens the folder again while the server is using it.
+            db.busy_timeout(std::time::Duration::from_secs(10))?;
+            db.execute_batch(
+                "pragma journal_mode = wal; pragma synchronous = full; pragma secure_delete = on;
+                 create table if not exists records (key text primary key, value text not null) without rowid;",
+            )?;
+            Ok(db)
+        };
+        let db = open().map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut store = Database { db, erased: false };
+        store.import(dir)?;
+        Ok(store)
+    }
+
+    /// Takes over the record files of an older version, then moves them out of the way.
+    fn import(&mut self, dir: &Path) -> Result<(), String> {
+        let mut files = FileStore { dir: dir.to_path_buf() };
+        let mut records = Vec::new();
+        // Other files can be here too, such as the API keys'.
+        for key in files.keys("")?.into_iter().filter(|k| k.contains(['/', ':']) || is_sealed_name(k)) {
+            if let Some(text) = files.load(&key)? {
+                records.push((key, Some(text)));
+            }
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let used: bool = self.db.query_row("select exists (select 1 from records)", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+        if !used {
+            self.commit(&records)?;
+        }
+        // What is left after a crash part way is already here; anything else was written later,
+        // by an older version.
+        for (key, text) in &records {
+            if self.load(key)? != *text {
+                return Err(format!(
+                    "{} holds both {DATABASE} and record files an older tj wrote after it was made; keep one of them: move either {DATABASE} or the .json files elsewhere",
+                    dir.display()
+                ));
+            }
+        }
+        let old = dir.join(OLD_FILES);
+        let fail = |e: io::Error| format!("cannot move old records to {}: {e}", old.display());
+        private_dir(&old).map_err(fail)?;
+        for (key, _) in &records {
+            let from = files.path(key);
+            fs::rename(&from, old.join(from.file_name().expect("a record file"))).map_err(fail)?;
+        }
+        sync_dir(&old).and_then(|()| sync_dir(dir)).map_err(fail)
+    }
+}
+
+/// The folder of old record files in the data folder `dir`, if it is still there.
+pub fn old_files(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join(OLD_FILES)).filter(|old| old.is_dir())
+}
+
+impl Store for Database {
+    fn load(&mut self, key: &str) -> Result<Option<String>, String> {
+        let mut find = self.db.prepare_cached("select value from records where key = ?").map_err(|e| e.to_string())?;
+        find.query_row([key], |row| row.get(0)).optional().map_err(|e| format!("cannot read {key}: {e}"))
+    }
+
+    fn save(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.commit(&[(key.to_string(), Some(value.to_string()))])
+    }
+
+    fn remove(&mut self, key: &str) -> Result<(), String> {
+        self.commit(&[(key.to_string(), None)])
+    }
+
+    fn commit(&mut self, writes: &[(String, Option<String>)]) -> Result<(), String> {
+        let mut write = || -> rusqlite::Result<()> {
+            let turn = self.db.transaction()?;
+            for (key, value) in writes {
+                match value {
+                    Some(v) => turn.prepare_cached("insert or replace into records values (?, ?)")?.execute(params![key, v])?,
+                    None => turn.prepare_cached("delete from records where key = ?")?.execute([key])?,
+                };
+            }
+            turn.commit()
+        };
+        write().map_err(|e| format!("cannot save: {e}"))?;
+        if std::mem::take(&mut self.erased) {
+            // Saved either way. A reader in the way leaves the log to a later checkpoint.
+            let _ = self.db.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()));
+        }
+        Ok(())
+    }
+
+    fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        let list = || -> rusqlite::Result<Vec<String>> {
+            let mut find = self.db.prepare_cached("select key from records where key >= ? order by key")?;
+            let mut rows = find.query([prefix])?;
+            let mut keys = Vec::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                keys.push(key);
+            }
+            Ok(keys)
+        };
+        list().map_err(|e| format!("cannot list records: {e}"))
+    }
+
+    fn forget(&mut self, _key: &str) -> Result<(), String> {
+        self.erased = true;
+        Ok(())
+    }
+}
+
+/// One JSON file per key, written atomically and durably: a temporary file is synced to disk,
+/// renamed over the old one, and the folder is synced, so a crash leaves the old record or
+/// the new one, never a torn or lost write.
 pub struct FileStore {
     dir: PathBuf,
 }
@@ -86,7 +226,6 @@ impl FileStore {
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(format!("{}.json", encode(key)))
     }
-
 }
 
 pub fn private_dir(dir: &Path) -> io::Result<()> {
@@ -194,6 +333,83 @@ impl Store for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tj-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn some(key: &str, value: &str) -> (String, Option<String>) {
+        (key.into(), Some(value.into()))
+    }
+
+    #[test]
+    fn a_commit_is_saved_whole_or_not_at_all() {
+        let dir = folder("commit");
+        let mut s = Database::open(&dir).unwrap();
+        s.commit(&[some("Box/a", "1"), some("Box/A", "2"), some("Box/b", "3"), some("Boxes/a", "4")]).unwrap();
+        s.commit(&[("Box/b".into(), None), some("Box/a", "5")]).unwrap();
+        assert_eq!(s.keys("Box/").unwrap(), ["Box/A", "Box/a"]);
+
+        // The second record is refused: the first is not kept either.
+        s.db.execute_batch("create temp trigger full before insert on records when new.key = 'Box/z' begin select raise(abort, 'full'); end").unwrap();
+        assert!(s.commit(&[some("Box/a", "9"), ("Box/A".into(), None), some("Box/z", "9")]).unwrap_err().contains("full"));
+        drop(s);
+        let mut s = Database::open(&dir).unwrap();
+        assert_eq!((s.load("Box/a").unwrap().as_deref(), s.load("Box/A").unwrap().as_deref(), s.load("Box/z").unwrap()), (Some("5"), Some("2"), None));
+        // A reload reads the folder while the server goes on using it.
+        let mut second = Database::open(&dir).unwrap();
+        s.save("Box/a", "6").unwrap();
+        assert_eq!(second.load("Box/a").unwrap().as_deref(), Some("6"));
+        drop((s, second));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn erased_text_leaves_the_files() {
+        let dir = folder("erased");
+        let mut s = Database::open(&dir).unwrap();
+        s.save("Account/ana", "ana@example.com").unwrap();
+        let on_disk = || {
+            let files = fs::read_dir(&dir).unwrap().map(|e| fs::read(e.unwrap().path()).unwrap_or_default());
+            files.into_iter().any(|bytes| bytes.windows(15).any(|w| w == b"ana@example.com"))
+        };
+        assert!(on_disk());
+        s.forget("Account/ana").unwrap();
+        s.save("Account/ana", "").unwrap();
+        assert!(!on_disk());
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_files_of_an_older_version_are_imported_once_and_kept() {
+        let dir = folder("import");
+        let mut files = FileStore::open(&dir).unwrap();
+        files.save("Cart/Ana", "1").unwrap();
+        files.save("tj:seq", "7").unwrap();
+        fs::write(dir.join("keys.json"), "{}").unwrap();
+        let cart = files.path("Cart/Ana");
+        let mut s = Database::open(&dir).unwrap();
+        assert_eq!((s.load("Cart/Ana").unwrap().as_deref(), s.load("tj:seq").unwrap().as_deref()), (Some("1"), Some("7")));
+        let old = old_files(&dir).unwrap();
+        assert_eq!(files.keys("").unwrap(), ["keys"], "which is not a record");
+        assert!(old.join(cart.file_name().unwrap()).exists());
+
+        // A crash before every file was moved: the rest are moved on the next start.
+        fs::rename(old.join(cart.file_name().unwrap()), &cart).unwrap();
+        drop(Database::open(&dir).unwrap());
+        assert!(!cart.exists());
+
+        // An older version ran on the folder since: neither is thrown away.
+        s.save("Cart/Ana", "2").unwrap();
+        files.save("Cart/Ana", "3").unwrap();
+        assert!(Database::open(&dir).err().unwrap().contains("keep one of them"));
+        assert!(cart.exists());
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn round_trips_and_lists_keys() {

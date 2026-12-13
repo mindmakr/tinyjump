@@ -200,7 +200,11 @@ impl Runtime {
                     self.enqueue(&key, Waiter { chain: f.chain, fiber: f, reply, started: false, deadline, beat });
                 }
             }
-            Err((status, why)) => self.refuse_start(reply, status, why),
+            Err((status, why)) => {
+                #[cfg(feature = "server")]
+                self.deliver_again(f.message);
+                self.refuse_start(reply, status, why)
+            }
         }
     }
 

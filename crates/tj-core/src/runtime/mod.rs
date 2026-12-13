@@ -124,9 +124,6 @@ pub(crate) enum TimerKind {
     /// Deliver queued cross-object server messages (`objects.rs`).
     #[cfg(feature = "server")]
     Message,
-    /// Put records right that a failed save left different (`objects.rs`).
-    #[cfg(feature = "server")]
-    Mend,
     /// The start of the next minute, for a screen that shows the time.
     Clock,
 }
@@ -203,6 +200,10 @@ impl Ord for Timer {
         self.at.total_cmp(&other.at).then(self.seq.cmp(&other.seq))
     }
 }
+
+/// How many due timers one input runs. The rest are due at once (`wake`), so when many end
+/// together, requests are answered in between.
+const TIMER_BATCH: usize = 16;
 
 /// What a caller is told when the disk refused the change; nothing happened.
 pub(crate) const NOT_SAVED: &str = "the change could not be saved; try again";
@@ -290,12 +291,15 @@ pub struct Runtime {
     /// Erasures waiting for a legal hold to end: object -> when (epoch ms). Saved.
     #[cfg(feature = "server")]
     erasures: std::collections::BTreeMap<String, f64>,
-    /// Durable cross-object server messages persisted under `tj:messages`.
+    /// Durable cross-object server messages, in order, each saved until it has done its work.
     #[cfg(feature = "server")]
-    pub(crate) messages: std::collections::VecDeque<objects::DurableMessage>,
+    pub(crate) messages: Vec<objects::DurableMessage>,
     /// Messages staged during the current turn and committed atomically on `flush_from`.
     #[cfg(feature = "server")]
     pub(crate) staged_messages: Vec<objects::DurableMessage>,
+    /// Messages that leave the store with the next commit.
+    #[cfg(feature = "server")]
+    pub(crate) done_messages: Vec<u64>,
     #[cfg(feature = "server")]
     next_message_id: u64,
     /// The secret behind `caller_tag`, once read or made.
@@ -303,16 +307,6 @@ pub struct Runtime {
     /// Alarms already fired and consumed during the current turn: kept removed even if the
     /// alarm handler throws or fails an `@invariant`, so a failing alarm never re-fires forever.
     pub(crate) consumed_alarms: Vec<((u16, Rc<str>), u64)>,
-    /// Objects whose record on disk is not what memory holds, after a failed save: they stay
-    /// loaded until it is. Whether `mend` may write memory's over it.
-    #[cfg(feature = "server")]
-    unsure: HashMap<(u16, Rc<str>), bool>,
-    /// A `Mend` timer is set.
-    #[cfg(feature = "server")]
-    mending: bool,
-    /// What is being saved is an erasure (`privacy.rs`).
-    #[cfg(feature = "server")]
-    erasing: bool,
     /// When `unload_idle` may look through every object again.
     #[cfg(feature = "server")]
     unload_after: f64,
@@ -424,19 +418,15 @@ impl Runtime {
             #[cfg(feature = "server")]
             erasures: std::collections::BTreeMap::new(),
             #[cfg(feature = "server")]
-            messages: std::collections::VecDeque::new(),
+            messages: Vec::new(),
             #[cfg(feature = "server")]
             staged_messages: Vec::new(),
+            #[cfg(feature = "server")]
+            done_messages: Vec::new(),
             #[cfg(feature = "server")]
             next_message_id: 0,
             secret: None,
             consumed_alarms: Vec::new(),
-            #[cfg(feature = "server")]
-            unsure: HashMap::new(),
-            #[cfg(feature = "server")]
-            mending: false,
-            #[cfg(feature = "server")]
-            erasing: false,
             #[cfg(feature = "server")]
             unload_after: 0.0,
             in_invariant: false,
@@ -937,15 +927,21 @@ impl Runtime {
                     (Some(_), None) => self.reply(reply, Err((fail.message, fail.field))),
                     (None, _) => self.outputs.push(Output::Error { message: fail.message, trace: fail.trace }),
                 }
-                self.flush_from(mark.out);
+                self.flush_failed(&f, mark);
                 return Some(status);
             }
         };
         if let Err((status, msg)) = self.check_turn_constraints() {
             self.abort_turn(&mut f, mark);
             self.reply_constraint_err(reply, status, msg);
-            self.flush_from(mark.out);
+            self.flush_failed(&f, mark);
             return Some(status);
+        }
+        // A message leaves the store with the first thing its method saves. One that only
+        // waits for a busy object so far stays: after a crash it is delivered again.
+        #[cfg(feature = "server")]
+        if !matches!(ok, Run::Blocked(_)) || self.changed_since_mark(mark) {
+            self.message_done(f.message);
         }
         match ok {
             Run::Done(v) => {
@@ -960,7 +956,7 @@ impl Runtime {
                     if !saved {
                         // A message queues its calls again when it is delivered again.
                         self.drop_queued(mark);
-                        self.deliver_again(f.message.take());
+                        self.deliver_again(f.message);
                     }
                     match reply {
                         Some(_) if !saved => self.reply_status(reply, 503, NOT_SAVED.into()),
@@ -980,7 +976,7 @@ impl Runtime {
             Run::Await(_) | Run::Blocked(_) if !self.flush_from(mark.out) => {
                 self.abort_turn(&mut f, mark);
                 #[cfg(feature = "server")]
-                self.deliver_again(f.message.take());
+                self.deliver_again(f.message);
                 if reply.is_some() {
                     #[cfg(feature = "server")]
                     {
@@ -997,21 +993,40 @@ impl Runtime {
             }
             Run::Await(p) => {
                 #[cfg(feature = "server")]
-                {
-                    f.message = None;
-                }
+                self.message_left(&mut f);
                 self.waiting.insert(p, (f, reply));
                 None
             }
             Run::Blocked(key) => {
                 #[cfg(feature = "server")]
-                {
-                    f.message = None;
-                }
+                self.message_left(&mut f);
                 self.park(key, f, reply);
                 None
             }
         }
+    }
+
+    /// Saves what stays of a turn that failed: a fired alarm, and a message, are not repeated.
+    fn flush_failed(&mut self, _f: &Fiber, mark: TurnMark) {
+        #[cfg(feature = "server")]
+        self.message_done(_f.message);
+        let _saved = self.flush_from(mark.out);
+        #[cfg(feature = "server")]
+        if !_saved {
+            self.deliver_again(_f.message);
+        }
+    }
+
+    /// Whether the turn that began at `mark` has anything to save, send or run.
+    #[cfg(feature = "server")]
+    fn changed_since_mark(&self, mark: TurnMark) -> bool {
+        !self.touched.is_empty() || !self.staged_messages.is_empty() || self.outputs.len() > mark.out || self.invocations.len() > mark.inv || self.outbox_len() > mark.outbox
+    }
+
+    /// Forgets the message of a call that goes on waiting, once the store has let it go.
+    #[cfg(feature = "server")]
+    fn message_left(&self, f: &mut Fiber) {
+        f.message = f.message.filter(|id| self.messages.iter().any(|m| m.id == *id));
     }
 
     fn check_turn_constraints(&mut self) -> Result<(), (u16, String)> {
@@ -1180,12 +1195,14 @@ impl Runtime {
         // save gets seq > cutoff and retries on the next tick instead of looping forever.
         let cutoff = self.seq;
         let mut deferred = Vec::new();
-        while self.timers.peek().is_some_and(|Reverse(t)| t.at <= self.now) {
+        let mut left = TIMER_BATCH;
+        while left > 0 && self.timers.peek().is_some_and(|Reverse(t)| t.at <= self.now) {
             let Some(Reverse(t)) = self.timers.pop() else { break };
             if t.seq > cutoff {
                 deferred.push(Reverse(t));
                 continue;
             }
+            left -= 1;
             match t.kind {
                 // A deleted object's timers stop.
                 TimerKind::Every { obj, .. } if self.is_gone(&obj) => {}
@@ -1242,13 +1259,6 @@ impl Runtime {
                 TimerKind::Retain => self.retain_step(),
                 #[cfg(feature = "server")]
                 TimerKind::Message => self.deliver_pending_messages(),
-                #[cfg(feature = "server")]
-                TimerKind::Mend => {
-                    self.mending = !self.mend();
-                    if self.mending {
-                        self.push_timer(self.now + 1000.0, TimerKind::Mend);
-                    }
-                }
             }
         }
         for t in deferred {

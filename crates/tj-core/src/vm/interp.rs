@@ -46,7 +46,7 @@ pub struct Fiber {
     /// The durable message this call answers, until its first change is saved: if that fails,
     /// the message is delivered again.
     #[cfg(feature = "server")]
-    pub(crate) message: Option<Box<crate::runtime::objects::DurableMessage>>,
+    pub(crate) message: Option<u64>,
 }
 
 pub struct Frame {
