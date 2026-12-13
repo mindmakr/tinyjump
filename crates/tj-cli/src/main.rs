@@ -823,7 +823,9 @@ fn store_rekey(args: &Args) -> Result<(), String> {
     if args.file.as_deref() != Some(Path::new("rekey")) {
         return Err(usage.into());
     }
-    print!("{}", sealed::rekey(args.data.as_deref().ok_or(usage)?)?);
+    let data = args.data.as_deref().ok_or(usage)?;
+    let _claim = store::claim(data)?;
+    print!("{}", sealed::rekey(data)?);
     Ok(())
 }
 
@@ -875,6 +877,8 @@ fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
         return Err("--as is for `tj dev` on this machine only (with --host 127.0.0.1)".into());
     }
     let identity = identity::Identity::new(args.as_user.as_deref())?;
+    // Before the plugins, which may need what the other server's are using.
+    let _claim = store::claim(&data)?;
     // In dev mode the browser runs the UI; the server keeps the backend objects. Dev also
     // explains refusals, which a real server must not.
     let plugins = Arc::new(plugins::load(file, &args.plugins)?);
@@ -1083,6 +1087,7 @@ fn serve_embedded(bytecode: &[u8], raw_args: &[String]) -> Result<(), String> {
     };
     let source = tj_core::vm::bytecode::bundle_from_bytes(bytecode);
     let identity = identity::Identity::new(None)?;
+    let _claim = store::claim(&opts.data)?;
     let (_, storage) = sealed::open_store(&opts.data, &[])?;
     let (audit, audit_key) = audit::Audit::start(&opts.data)?;
     let plugins = Arc::new(plugins::Plugins::default());

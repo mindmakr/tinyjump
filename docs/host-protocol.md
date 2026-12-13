@@ -142,6 +142,8 @@ over at the first start.
 server's user only; the web host uses `localStorage`.
 
 - **Keep the data folder on storage that outlives a deploy** ([deploying](deploying.md)).
+- **One server per data folder.** The server holds a lock on `<data>/server.lock` while it runs. The system releases it
+  when the server ends, also after a crash, so the file itself can stay.
 - **Keep the data folder on a local disk.** SQLite's write-ahead log does not work over
   network shares.
 - **To back up a running server,** use `sqlite3 <data>/records.db "VACUUM INTO 'copy.db'"`. Copying

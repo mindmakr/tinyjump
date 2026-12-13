@@ -27,8 +27,10 @@ Keeping only the key file, for example as a single mounted secret, is not enough
   no disk, such as most serverless ones, cannot run a TinyJump server.
 
 The data folder needs a local disk, not a network share, and **one server at a time**. Stop the old server before the new
-one starts: turn off rolling or overlapping deploys, and run one instance. Nothing stops a second server today, and the
-two would overwrite each other's changes.
+one starts: turn off rolling or overlapping deploys, and run one instance. Two would overwrite each other's changes, so a
+second server on the same folder waits two seconds and then refuses to start. A deploy that waits for the new server
+before it stops the old one therefore never finishes. Phones and browsers keep working offline during the short
+pause, and send what was waiting when the server is back.
 
 ## Before each deploy
 
