@@ -1023,7 +1023,8 @@ impl Runtime {
         for key in &keys {
             let Ok(o) = self.resolve_object(key) else { continue };
             let seq = self.inst(&o).seq;
-            if !has(key, seq) {
+            // 0: never saved, so there is nothing to send.
+            if seq > 0 && !has(key, seq) {
                 let state = if self.is_gone(&o) { Ok(Json::Null) } else { self.object_state(&o) };
                 if let Ok(state) = state {
                     out.push((seq, Output::Changed { object: o.key(), state, seq }));

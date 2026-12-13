@@ -4071,7 +4071,7 @@ export async function callInner(obj: string, m: string, args: any[]): any {
     assert!(!m_out.iter().any(|o| matches!(o, Output::Error { .. })), "reply.is_some() 503 must not also emit Output::Error: {m_out:?}");
     assert_eq!(state(&mut mrt, 3.0, "BoxObj/a")["v"], json!(0), "earlier saved object A must be reverted in memory");
     assert!(!multi_store.0.borrow().data.contains_key("BoxObj/a"), "earlier saved new object A must be removed from disk");
-    assert!(mrt.changed_unless(&["BoxObj/a".into()], |_, _| false).is_empty(), "rolled-back object A must have seq restored so changed_since does not broadcast it");
+    assert!(mrt.changed_unless(&["BoxObj/a".into()], |_, _| false).is_empty(), "rolled-back object A must have seq restored so it is not broadcast");
     // reply.is_none() emits exactly ONE Output::Error (the specific save error, no duplicate).
     let m_noreply = mrt.handle(4.0, Input::Call { object: "BoxObj/a".into(), method: "touchTwoAndWait".into(), args: vec![], reply: None, call: None, caller: who("alice", &[]) });
     assert_eq!(m_noreply.iter().filter(|o| matches!(o, Output::Error { .. })).count(), 1, "reply.is_none() must emit exactly 1 Output::Error: {m_noreply:?}");
