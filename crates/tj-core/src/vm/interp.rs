@@ -47,6 +47,9 @@ pub struct Fiber {
     /// the message is delivered again.
     #[cfg(feature = "server")]
     pub(crate) message: Option<u64>,
+    /// That message itself until the call ends, to list it if the call fails.
+    #[cfg(feature = "server")]
+    pub(crate) sent: Option<Rc<crate::runtime::objects::DurableMessage>>,
 }
 
 pub struct Frame {

@@ -126,6 +126,8 @@ answer, a tell and a post:
   crash neither loses the call nor repeats it. **Known limit:** an `async` method that a crash
   stops at an `await` is not started again. Keep such a target short: record the answer, then
   `this.schedule` the rest. The answer is also in the sender's inbox and in `askState(id)`.
+  When `target.method` throws, the answer is not lost: `tj messages send` delivers it again
+  (`docs/host-protocol.md`, "Failed messages").
 
 ## Not in version 1
 

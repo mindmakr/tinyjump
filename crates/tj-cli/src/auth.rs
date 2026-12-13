@@ -4,9 +4,9 @@
 //! explicitly. `tj serve` accepts either:
 //! - the legacy full-access admin key (`TJ_ADMIN_KEY`, 24+ characters), or
 //! - named, scoped operational keys in `TJ_KEYS` (`tj key <name> --keys <file> --ops observe|test|maintain`):
-//!   - `observe`: read-only (`/_tj/manifest`, `/_tj/metrics`, `/_tj/inspect` with `@pii` masked, `/_tj/leases` + own observe leases).
+//!   - `observe`: read-only (`/_tj/manifest`, `/_tj/metrics`, `/_tj/inspect` with `@pii` masked, `GET /_tj/messages`, `/_tj/leases` + own observe leases).
 //!   - `test`: everything in `observe`, plus `POST /_tj/input` on `tj dev` only (never mutating a live `tj serve` store), plus own observe/test leases.
-//!   - `maintain`: everything, including `POST /_tj/input`, `POST /_tj/privacy`, unfiltered `/api/events` and releasing any lease.
+//!   - `maintain`: everything, including `POST /_tj/input`, `POST /_tj/privacy`, `POST /_tj/messages`, unfiltered `/api/events` and releasing any lease.
 //!
 //! Each scoped key is audited under its own name (`ops:<name>`). Without `TJ_ADMIN_KEY` or
 //! `TJ_KEYS`, automation fails closed (`403`).
@@ -196,6 +196,27 @@ pub fn client_header() -> Option<String> {
         .into_iter()
         .find_map(|env| std::env::var(env).ok().filter(|k| !k.is_empty()))
         .map(|k| format!("Bearer {k}"))
+}
+
+/// Sends a request to a running server's `/_tj/*` with those credentials, and returns its `ok`.
+pub fn ask(mut req: ureq::Request, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let url = req.url().to_string();
+    if let Some(h) = client_header() {
+        req = req.set("Authorization", &h);
+    }
+    let resp = match body {
+        Some(j) => req.set("Content-Type", "application/json").send_string(&j.to_string()),
+        None => req.call(),
+    };
+    let text = match resp {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_string().map_err(|e| e.to_string())?,
+        Err(e) => return Err(format!("cannot reach {url}: {e}")),
+    };
+    let mut reply: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("bad reply from {url}: {e}"))?;
+    if let Some(e) = reply["error"].as_str() {
+        return Err(e.to_string());
+    }
+    Ok(reply["ok"].take())
 }
 
 /// Compares in constant time, so the time taken does not reveal how much of a key matched.

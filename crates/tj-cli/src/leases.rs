@@ -261,25 +261,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let base = target.trim_end_matches('/');
-    let auth = crate::auth::client_header();
-    let send = |mut req: ureq::Request, body: Option<Json>| -> Result<Json, String> {
-        if let Some(h) = &auth {
-            req = req.set("Authorization", h);
-        }
-        let resp = match body {
-            Some(j) => req.set("Content-Type", "application/json").send_string(&j.to_string()),
-            None => req.call(),
-        };
-        let text = match resp {
-            Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_string().map_err(|e| e.to_string())?,
-            Err(e) => return Err(format!("cannot reach {base}: {e}")),
-        };
-        let reply: Json = serde_json::from_str(&text).map_err(|e| format!("bad reply from {base}: {e}"))?;
-        if let Some(e) = reply["error"].as_str() {
-            return Err(e.to_string());
-        }
-        Ok(reply["ok"].clone())
-    };
+    let send = crate::auth::ask;
     match sub {
         "list" => {
             let ok = send(ureq::get(&format!("{base}/_tj/leases")), None)?;

@@ -61,6 +61,12 @@ pub(crate) struct Ready {
     reserved: Option<Key>,
 }
 
+/// The calls that wait for an object, or are about to go on.
+#[cfg(feature = "server")]
+pub(crate) fn waiting_fibers<'a>(locks: &'a mut [Lock], ready: &'a mut [Ready]) -> impl Iterator<Item = &'a mut Fiber> {
+    locks.iter_mut().flat_map(|l| &mut l.queue).map(|w| &mut w.fiber).chain(ready.iter_mut().map(|r| &mut r.fiber))
+}
+
 impl Runtime {
     fn is_exclusive(&self, class: u16, method: &str) -> bool {
         self.any_exclusive && self.program.objects[class as usize].methods.get(method).is_some_and(|m| m.exclusive)

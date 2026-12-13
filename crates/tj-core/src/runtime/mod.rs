@@ -4,6 +4,8 @@
 pub mod access;
 mod calls;
 pub(crate) mod exclusive;
+#[cfg(feature = "server")]
+mod failed;
 pub(crate) mod objects;
 pub mod protocol;
 mod render;
@@ -124,6 +126,9 @@ pub(crate) enum TimerKind {
     /// Deliver queued cross-object server messages (`objects.rs`).
     #[cfg(feature = "server")]
     Message,
+    /// Drop failed messages that nobody sent again (`failed.rs`).
+    #[cfg(feature = "server")]
+    Failed,
     /// The start of the next minute, for a screen that shows the time.
     Clock,
 }
@@ -305,6 +310,14 @@ pub struct Runtime {
     pub(crate) done_messages: Vec<u64>,
     #[cfg(feature = "server")]
     next_message_id: u64,
+    /// Saved messages whose method failed, by id, without their arguments (`failed.rs`).
+    #[cfg(feature = "server")]
+    failed: std::collections::BTreeMap<u64, failed::FailedMessage>,
+    /// Those that join or leave `failed` with the next commit.
+    #[cfg(feature = "server")]
+    failing: Vec<failed::FailedMessage>,
+    #[cfg(feature = "server")]
+    unlisted: Vec<u64>,
     /// The secret behind `caller_tag`, once read or made.
     secret: Option<Rc<str>>,
     /// Alarms already fired and consumed during the current turn: kept removed even if the
@@ -430,6 +443,12 @@ impl Runtime {
             done_messages: Vec::new(),
             #[cfg(feature = "server")]
             next_message_id: 0,
+            #[cfg(feature = "server")]
+            failed: std::collections::BTreeMap::new(),
+            #[cfg(feature = "server")]
+            failing: Vec::new(),
+            #[cfg(feature = "server")]
+            unlisted: Vec::new(),
             secret: None,
             consumed_alarms: Vec::new(),
             #[cfg(feature = "server")]
@@ -921,6 +940,8 @@ impl Runtime {
                     _ => self.count_error(f.stat),
                 }
                 #[cfg(feature = "server")]
+                self.message_failed(&f, &fail.message);
+                #[cfg(feature = "server")]
                 let effective_status = if fail.status.is_none() && fail.fault && self.server { Some(500) } else { fail.status };
                 #[cfg(not(feature = "server"))]
                 let effective_status = fail.status;
@@ -938,6 +959,8 @@ impl Runtime {
         };
         if let Err((status, msg)) = self.check_turn_constraints() {
             self.abort_turn(&mut f, mark);
+            #[cfg(feature = "server")]
+            self.message_failed(&f, &msg);
             self.reply_constraint_err(reply, status, msg);
             self.flush_failed(&f, mark);
             return Some(status);
@@ -961,7 +984,7 @@ impl Runtime {
                     if !saved {
                         // A message queues its calls again when it is delivered again.
                         self.drop_queued(mark);
-                        self.deliver_again(f.message);
+                        self.message_not_saved(&f);
                     }
                     match reply {
                         Some(_) if !saved => self.reply_status(reply, 503, NOT_SAVED.into()),
@@ -981,7 +1004,7 @@ impl Runtime {
             Run::Await(_) | Run::Blocked(_) if !self.flush_from(mark.out) => {
                 self.abort_turn(&mut f, mark);
                 #[cfg(feature = "server")]
-                self.deliver_again(f.message);
+                self.message_not_saved(&f);
                 if reply.is_some() {
                     #[cfg(feature = "server")]
                     {
@@ -1011,7 +1034,8 @@ impl Runtime {
         }
     }
 
-    /// Saves what stays of a turn that failed: a fired alarm, and a message, are not repeated.
+    /// Saves what stays of a turn that failed: a fired alarm is not repeated, and a message
+    /// moves to the list of failed ones.
     fn flush_failed(&mut self, _f: &Fiber, mark: TurnMark) {
         #[cfg(feature = "server")]
         self.message_done(_f.message);
@@ -1264,6 +1288,8 @@ impl Runtime {
                 TimerKind::Retain => self.retain_step(),
                 #[cfg(feature = "server")]
                 TimerKind::Message => self.deliver_pending_messages(),
+                #[cfg(feature = "server")]
+                TimerKind::Failed => self.expire_failed(),
             }
         }
         for t in deferred {

@@ -6698,8 +6698,9 @@ fn an_erased_record_back_from_a_backup_does_not_stop_the_server() {
 
 const ROOMS: &str = r#"@server @read("member", "staff") object Room {
   members: string[] = []
+  opened: boolean = false
   log: string[] = []
-  @allow("signedIn") open() { check(this.members.length === 0, "members", "taken"); this.members.push(caller.id) }
+  @allow("signedIn") open() { check(!this.opened, "opened", "taken"); this.opened = true; this.members.push(caller.id) }
   @allow("member") add(who: string) { this.members.push(who) }
   @allow("member") leave() { this.members = this.members.filter(m => m !== caller.id) }
   @allow("member") say(text: string) { this.log.push(text) }
@@ -6844,4 +6845,190 @@ fn a_member_rule_needs_the_list_it_goes_by() {
         let e = compile(src).err().unwrap();
         assert!(e.iter().any(|d| d.message.contains("lists in `members`") && d.hint.as_deref().is_some_and(|h| h.contains("members: string[] = []"))), "{e:?}");
     }
+}
+
+/// A target that fails until `open` is called, in each way a message can fail.
+const DESK: &str = r#"@server @read("anyone") object Desk {
+  ready: boolean = false
+  got: string[] = []
+  keys: string[] = []
+  @allow("anyone") open() { this.ready = true }
+  @allow("anyone") send(to: string, method: string, text: string) {
+    if (method === "put") { this.deliver(Desk.get(to), "put", text) }
+    if (method === "late") { this.deliver(Desk.get(to), "late", text) }
+    if (method === "person") { this.deliver(Desk.get(to), "person", { by: text, rooms: [`Room/${text}`] }) }
+  }
+  put(text: string) { this.got.push(text); check(this.ready, "ready", "the desk is closed") }
+  async late(text: string) {
+    this.keys.push(crypto.idempotencyKey("pay"))
+    await fetch("https://x.test/")
+    check(this.ready, "ready", "the desk is closed")
+    this.got.push(text)
+  }
+  person(who: any) { check(this.ready, "ready", "the desk is closed"); this.got.push(who.by) }
+}
+@server @read("owner") object Mine { n: number = 0 }"#;
+
+fn desk(store: &Flaky, now: f64) -> Runtime {
+    Runtime::boot(compile(DESK).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(now, 7) }).unwrap().0
+}
+
+fn failed(rt: &Runtime) -> Vec<Json> {
+    rt.failed_messages()["messages"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_message_whose_method_fails_is_listed_until_it_is_sent_again() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    call_as(&mut rt, 1.0, "Desk/a", "send", json!(["b", "put", "one"]), who("user:ana", &[])).unwrap();
+    rt.handle(2.0, Input::Tick);
+    let list = failed(&rt);
+    assert_eq!(list.len(), 1, "{list:?}");
+    let m = &list[0];
+    assert_eq!((&m["from"], &m["to"], &m["method"], &m["caller"], &m["partly"]), (&json!("Desk/a"), &json!("Desk/b"), &json!("put"), &json!("user:ana"), &json!(false)));
+    assert_eq!(m["error"], "the desk is closed");
+    assert!(m.get("args").is_none(), "what people wrote is not shown");
+    assert_eq!(rt.stats()["messages"], json!({ "waiting": 0, "failed": { "Desk.put": 1 } }));
+    assert!(store.0.messages().is_empty());
+    let id = m["id"].as_str().unwrap().to_string();
+
+    // It is not tried again by itself, and a restart keeps it.
+    let mut rt = desk(&store, 10.0);
+    rt.handle(100_000.0, Input::Tick);
+    assert_eq!((failed(&rt).len(), state(&mut rt, 100_001.0, "Desk/b")["got"].clone()), (1, json!([])));
+
+    // Sent again before the cause is fixed, it comes back to the list, once.
+    assert_eq!(rt.send_failed(&id), Ok(1));
+    assert_eq!(failed(&rt).len(), 0);
+    rt.handle(100_002.0, Input::Tick);
+    assert_eq!(failed(&rt).iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), [id.as_str()]);
+
+    // A list that cannot be saved changes nothing.
+    store.1.set(true);
+    assert_eq!(rt.send_failed("all").unwrap_err().0, 503);
+    store.1.set(false);
+    assert_eq!((failed(&rt).len(), store.0.messages().len()), (1, 0));
+
+    call_as(&mut rt, 100_003.0, "Desk/b", "open", json!([]), who("", &[])).unwrap();
+    assert_eq!(rt.send_failed("Desk.put"), Ok(1));
+    // A crash before it is delivered does not lose it.
+    let mut rt = desk(&store, 100_004.0);
+    rt.handle(100_005.0, Input::Tick);
+    assert_eq!((failed(&rt).len(), state(&mut rt, 100_006.0, "Desk/b")["got"].clone()), (0, json!(["one"])));
+    assert_eq!(rt.send_failed(&id).unwrap_err().0, 404);
+    assert!(!store.0 .0.borrow().data.keys().any(|k| k.starts_with("tj:failed/") || k.starts_with("tj:message/")));
+}
+
+#[test]
+fn a_message_is_never_both_waiting_and_failed() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    // It fails while the list cannot be saved, so it stays in the queue and is tried again.
+    *store.3.borrow_mut() = "tj:failed/".into();
+    call_as(&mut rt, 1.0, "Desk/a", "send", json!(["b", "put", "one"]), who("", &[])).unwrap();
+    store.3.borrow_mut().clear();
+    rt.handle(2.0, Input::Tick);
+    assert_eq!(rt.stats()["messages"], json!({ "waiting": 1, "failed": {} }));
+    rt.handle(2000.0, Input::Tick);
+    assert_eq!(rt.stats()["messages"], json!({ "waiting": 0, "failed": { "Desk.put": 1 } }));
+}
+
+#[test]
+fn a_message_that_fails_after_an_await_is_listed_and_keeps_its_idempotency_key() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    let answer = |rt: &mut Runtime, now: f64, out: &[Output]| rt.handle(now, answered(fetches(out)[0], json!({ "status": 200, "headers": {}, "body": "" })));
+    let mut sent = rt.handle(1.0, Input::Call { object: "Desk/a".into(), method: "send".into(), args: vec![json!("b"), json!("late"), json!("one")], reply: Some(1), call: None, caller: who("user:ana", &[]) });
+    sent.extend(rt.handle(2.0, Input::Tick));
+    answer(&mut rt, 3.0, &sent);
+    let list = failed(&rt);
+    assert_eq!((list.len(), &list[0]["partly"]), (1, &json!(true)), "{list:?}");
+
+    // The same when the second part cannot be saved, once the store works again.
+    rt.drop_failed("all").unwrap();
+    call_as(&mut rt, 4.0, "Desk/b", "open", json!([]), who("", &[])).unwrap();
+    let mut sent = rt.handle(5.0, Input::Call { object: "Desk/a".into(), method: "send".into(), args: vec![json!("b"), json!("late"), json!("two")], reply: Some(1), call: None, caller: who("user:ana", &[]) });
+    sent.extend(rt.handle(6.0, Input::Tick));
+    store.1.set(true);
+    answer(&mut rt, 7.0, &sent);
+    store.1.set(false);
+    rt.handle(8.0, Input::Tick);
+    assert_eq!((failed(&rt).len(), state(&mut rt, 9.0, "Desk/b")["got"].clone()), (1, json!([])));
+
+    // Sent again, it asks the payment service for the same payment.
+    rt.send_failed("all").unwrap();
+    let out = rt.handle(10.0, Input::Tick);
+    answer(&mut rt, 11.0, &out);
+    let b = state(&mut rt, 12.0, "Desk/b");
+    assert_eq!((failed(&rt).len(), &b["got"]), (0, &json!(["two"])));
+    let keys = b["keys"].as_array().unwrap();
+    assert!(keys.len() == 3 && keys[0] != keys[1] && keys[1] == keys[2], "{keys:?}");
+}
+
+#[test]
+fn a_message_to_a_method_that_is_gone_waits_for_a_version_that_has_it() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    call_as(&mut rt, 1.0, "Desk/b", "open", json!([]), who("", &[])).unwrap();
+    store.0 .0.borrow_mut().data.insert("tj:message/5".into(), json!({ "id": 5, "from": "Desk/a", "to": "Desk/b", "method": "put", "args": ["one"] }).to_string());
+    let without = DESK.replace("this.deliver(Desk.get(to), \"put\", text)", "").replace("  put(text: string) { this.got.push(text); check(this.ready, \"ready\", \"the desk is closed\") }\n", "");
+    let mut rt = Runtime::boot(compile(&without).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(2.0, 7) }).unwrap().0;
+    rt.handle(3.0, Input::Tick);
+    assert_eq!((failed(&rt).len(), &failed(&rt)[0]["id"]), (1, &json!("5")));
+    let mut rt = desk(&store, 4.0);
+    rt.send_failed("all").unwrap();
+    rt.handle(5.0, Input::Tick);
+    assert_eq!(state(&mut rt, 6.0, "Desk/b")["got"], json!(["one"]));
+}
+
+#[test]
+fn the_list_of_failed_messages_is_bounded_and_drops_old_ones() {
+    let store = Flaky::default();
+    // 1,000 of one method wait already, and one of another.
+    for id in 1..=1001 {
+        let method = if id == 1 { "person" } else { "put" };
+        let m = json!({ "message": { "id": id, "from": "Desk/a", "to": "Desk/b", "method": method, "args": ["x"] }, "error": "e", "at": 0.0 });
+        store.0 .0.borrow_mut().data.insert(format!("tj:failed/{id}"), m.to_string());
+    }
+    store.0 .0.borrow_mut().data.insert("tj:failed/9999".into(), "not a record".into());
+    let mut rt = desk(&store, 1.0);
+    assert_eq!((&rt.failed_messages()["total"], failed(&rt).len()), (&json!(1001), 200));
+    call_as(&mut rt, 2.0, "Desk/a", "send", json!(["b", "put", "new"]), who("", &[])).unwrap();
+    let out = rt.handle(3.0, Input::Tick);
+    assert_eq!(rt.stats()["messages"]["failed"], json!({ "Desk.person": 1, "Desk.put": 1000 }), "{out:?}");
+    assert!(!store.0 .0.borrow().data.contains_key("tj:failed/2") && store.0 .0.borrow().data.contains_key("tj:failed/1"));
+
+    // 30 days later the old ones go, and the log says so; the newer one has a moment left.
+    let month = 30.0 * 86_400_000.0;
+    let out = rt.handle(month, Input::Tick);
+    assert_eq!(failed(&rt).len(), 1);
+    assert!(out.iter().any(|o| matches!(o, Output::Log { message, .. } if message.contains("Desk.person was not sent again in 30 days"))));
+    rt.handle(month + 10.0, Input::Tick);
+    assert_eq!(failed(&rt).len(), 0);
+    assert_eq!(store.0 .0.borrow().data.keys().filter(|k| k.starts_with("tj:failed/")).count(), 1, "only the damaged one, which is left alone");
+}
+
+#[test]
+fn erasing_a_person_drops_the_failed_messages_that_name_them() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    // From her, about her, and about someone else.
+    for (by, method, text) in [("user:ana", "put", "hi"), ("user:bo", "person", "user:ana"), ("user:bo", "person", "user:cy")] {
+        call_as(&mut rt, 1.0, "Desk/a", "send", json!(["b", method, text]), who(by, &[])).unwrap();
+        rt.handle(2.0, Input::Tick);
+    }
+    // And one still waiting for an answer when she is erased.
+    let mut out = rt.handle(3.0, Input::Call { object: "Desk/a".into(), method: "send".into(), args: vec![json!("b"), json!("late"), json!("secret")], reply: Some(1), call: None, caller: who("user:ana", &[]) });
+    out.extend(rt.handle(4.0, Input::Tick));
+    assert_eq!(failed(&rt).len(), 3);
+    let export = rt.export_subject("user:ana").unwrap();
+    assert_eq!(export.as_object().unwrap().keys().filter(|k| k.starts_with("tj:failed/")).count(), 2, "{export}");
+
+    rt.erase_subject("user:ana", None).unwrap();
+    rt.handle(5.0, answered(fetches(&out)[0], json!({ "status": 200, "headers": {}, "body": "" })));
+    let list = failed(&rt);
+    assert_eq!((list.len(), &list[0]["caller"]), (1, &json!("user:bo")), "{list:?}");
+    let data = store.0 .0.borrow().data.clone();
+    assert!(!data.iter().any(|(k, v)| k.starts_with("tj:failed/") && (v.contains("user:ana") || v.contains("secret"))), "{data:?}");
 }

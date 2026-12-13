@@ -103,7 +103,9 @@ object Cart {
   surviving restarts and running as the caller (`caller`). Target errors never roll back the
   sender. The message is done when the target's first change is saved, in the same save: if
   that fails, or the server stops before it, the message is delivered again. A method stopped
-  at any `await` is not, so record first and `this.schedule` the rest. Use `this.deliver` for fan-out or cross-object side effects when you do not need
+  at any `await` is not, so record first and `this.schedule` the rest. When the method throws,
+  the message is not repeated: it waits in a list for `tj messages send` (docs/host-protocol.md,
+  "Failed messages"), where it has the same `crypto.idempotencyKey`s. Use `this.deliver` for fan-out or cross-object side effects when you do not need
   the target's return value synchronously.
 - `this.schedule(ms, "method", ...args)` calls the named method of this object after `ms`
   milliseconds (0 or more), with the arguments given. It survives restarts and runs once.
@@ -175,9 +177,11 @@ Without a rule, nothing can be read or called from outside the server:
   ```tsx
   @server @read("member") object Room {
     members: string[] = []
+    opened: boolean = false   // not "nobody is listed": the last member may have left
     log: string[] = []
     @allow("signedIn") open() {
-      check(this.members.length === 0, "members", "this room is taken")
+      check(!this.opened, "opened", "this room is taken")
+      this.opened = true
       this.members.push(caller.id)
     }
     @allow("member") invite(who: string) { this.members.push(who) }

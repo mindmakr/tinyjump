@@ -158,6 +158,7 @@ impl Runtime {
         for (o, field) in self.take_named(subject, false)? {
             out.insert(format!("{}#{field}", o.key()), Json::from(subject));
         }
+        self.failed_about(subject, &mut out)?;
         Ok(Json::Object(out))
     }
 
@@ -332,7 +333,7 @@ impl Runtime {
             erased.push(format!("{}#{field}", o.key()));
         }
         self.drop_alarms_of(subject, &held);
-        self.drop_messages_of(subject, &held);
+        self.drop_messages_of(subject, &held).map_err(|e| (503, e))?;
         // First the stored copies' keys, so copies in backups cannot be read either; then the
         // blank, under a new key.
         // Entries taken out of shared lists and fields naming them (`Class/id#field`) have no
@@ -384,10 +385,12 @@ impl Runtime {
 
     /// Drops pending durable cross-object messages belonging to `subject` or referencing
     /// a personal object whose id matches `subject` (except targets retained under `@legalHold`).
-    fn drop_messages_of(&mut self, subject: &str, held: &[(String, f64)]) {
+    /// Failed ones go too, also when only their arguments name the person: they can stay for weeks.
+    fn drop_messages_of(&mut self, subject: &str, held: &[(String, f64)]) -> Result<(), String> {
+        let program = self.program.clone();
         let is_person_key = |key: &str| {
             let Some((cls, id)) = key.split_once('/') else { return false };
-            id == subject && self.program.object(cls).is_some_and(|c| self.program.objects[c as usize].belongs_to_a_person())
+            id == subject && program.object(cls).is_some_and(|c| program.objects[c as usize].belongs_to_a_person())
         };
         let should_drop = |m: &super::objects::DurableMessage| {
             if held.iter().any(|(k, _)| k == &m.to) {
@@ -399,6 +402,7 @@ impl Runtime {
         self.staged_messages.retain(|m| !should_drop(m));
         let dropped: Vec<u64> = self.messages.iter().filter(|m| should_drop(m)).map(|m| m.id).collect();
         self.done_messages.extend(dropped);
+        self.drop_failed_of(subject, |m| if held.iter().any(|(k, _)| k == &m.to) { Some(false) } else { should_drop(m).then_some(true) })
     }
 
     fn save_erasures(&mut self) -> Result<(), String> {

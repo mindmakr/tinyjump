@@ -24,7 +24,7 @@ const MESSAGE_PREFIX: &str = "tj:message/";
 #[cfg(feature = "server")]
 const OLD_MESSAGES_KEY: &str = "tj:messages";
 #[cfg(feature = "server")]
-const MAX_PENDING_MESSAGES: usize = 10_000;
+pub(crate) const MAX_PENDING_MESSAGES: usize = 10_000;
 #[cfg(feature = "server")]
 const MESSAGE_BATCH_LIMIT: usize = 16;
 const MAX_ID_LEN: usize = 128;
@@ -893,8 +893,10 @@ impl Runtime {
                     self.deliver_again(Some(msg.id));
                     continue;
                 }
+                // Its class or method is gone, perhaps until the next version of the app.
                 Err(e) => {
                     self.outputs.push(Output::Error { message: format!("could not deliver message to {}.{}: {}", msg.to, msg.method, e.message()), trace: Vec::new() });
+                    self.list_failed(&msg, &e.message(), false);
                     self.message_done(Some(msg.id));
                     if !self.flush_from(self.outputs.len()) {
                         self.deliver_again(Some(msg.id));
@@ -903,7 +905,8 @@ impl Runtime {
                 }
             };
             let who = msg.caller.as_ref().map_or(Who::System, |c| Who::from_caller(c, self.server));
-            self.start(f, None, Entry { who, chain: 0, by: By::Message, call_id: None });
+            // Delivered again, it has the same `crypto.idempotencyKey`s: other services see one call.
+            self.start(f, None, Entry { who, chain: 0, by: By::Message, call_id: Some(Rc::from(format!("message:{}", msg.id))) });
         }
         if self.next_message().is_some() {
             self.push_timer(self.now, TimerKind::Message);
@@ -924,6 +927,7 @@ impl Runtime {
         }
         let mut f = self.method_fiber(target, &msg.method, msg.args.iter().map(Value::from_json).collect(), false)?;
         f.message = Some(msg.id);
+        f.sent = Some(Rc::new(msg.clone()));
         Ok(f)
     }
 
@@ -952,6 +956,8 @@ impl Runtime {
     pub(crate) fn deliver_again(&mut self, id: Option<u64>) {
         let now = self.now;
         let Some(m) = self.messages.iter_mut().find(|m| Some(m.id) == id) else { return };
+        // Still in the queue, so it has not failed yet.
+        self.failing.retain(|f| f.message.id != m.id);
         m.waited = (m.waited * 2.0).clamp(1000.0, 60_000.0);
         m.after = now + m.waited;
         m.running = false;
@@ -1435,6 +1441,10 @@ impl Runtime {
             }
             writes.extend(self.done_messages.iter().map(|id| (message_key(*id), None)));
         }
+        #[cfg(feature = "server")]
+        let failing = std::mem::take(&mut self.failing);
+        #[cfg(feature = "server")]
+        let unlisted = self.failed_writes(&failing, &mut writes);
         if self.change_seq != last_seq {
             writes.push((CHANGE_SEQ_KEY.into(), Some(self.change_seq.to_string())));
         }
@@ -1448,6 +1458,10 @@ impl Runtime {
                 }
             }
             self.undo_turn(mark, &touched, &consumed, &saves);
+            #[cfg(feature = "server")]
+            {
+                self.failing = failing;
+            }
             return false;
         }
         self.alarm_index.extend(joined);
@@ -1469,6 +1483,7 @@ impl Runtime {
         }
         #[cfg(feature = "server")]
         {
+            self.failed_saved(failing, &unlisted);
             let done = std::mem::take(&mut self.done_messages);
             if !done.is_empty() {
                 self.messages.retain(|m| !done.contains(&m.id));
@@ -1682,8 +1697,9 @@ impl Runtime {
             }
             // In the order they were sent.
             self.messages.sort_by_key(|m| m.id);
-            if let Some(last) = self.messages.last() {
-                self.next_message_id = self.next_message_id.max(last.id);
+            self.restore_failed().map_err(read)?;
+            self.next_message_id = self.messages.last().map(|m| m.id).max(self.failed.keys().next_back().copied()).unwrap_or(0);
+            if !self.messages.is_empty() {
                 self.push_timer(self.now, TimerKind::Message);
             }
         }

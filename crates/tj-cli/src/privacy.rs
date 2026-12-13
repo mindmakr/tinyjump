@@ -144,19 +144,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         _ => return Err(usage.into()),
     };
     let url = format!("{}/_tj/privacy", target.trim_end_matches('/'));
-    let mut req = ureq::post(&url).set("Content-Type", "application/json");
-    if let Some(h) = crate::auth::client_header() {
-        req = req.set("Authorization", &h);
-    }
-    let body = match req.send_string(&serde_json::json!({ "action": action, "subject": subject }).to_string()) {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_string().map_err(|e| e.to_string())?,
-        Err(e) => return Err(format!("cannot reach {url}: {e}")),
-    };
-    let reply: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("bad reply from {url}: {e}"))?;
-    if let Some(e) = reply["error"].as_str() {
-        return Err(e.to_string());
-    }
-    println!("{}", serde_json::to_string_pretty(&reply["ok"]).expect("JSON serializes"));
+    let ok = crate::auth::ask(ureq::post(&url), Some(serde_json::json!({ "action": action, "subject": subject })))?;
+    println!("{}", serde_json::to_string_pretty(&ok).expect("JSON serializes"));
     Ok(())
 }
 

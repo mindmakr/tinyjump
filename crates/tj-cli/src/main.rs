@@ -22,6 +22,7 @@ mod migrate;
 mod oci;
 mod plugin_server;
 mod plugins;
+mod messages;
 mod privacy;
 mod registry;
 mod remotes;
@@ -92,6 +93,9 @@ USAGE:
   tj stats  [--target <url>]     a running app's methods: calls, errors, refusals, VM steps and latency
   tj privacy export|erase <person id> [--target <url>]
                                  everything a running server holds about a person, or erase it
+  tj messages [send|drop <id>|<Class.method>|all] [--target <url>]
+                                 messages (`this.deliver`, `tj:ask` answers) whose method failed on a
+                                 running server: list them, send them again or drop them
   tj lease list|acquire|release  view, acquire or release operational work leases on a running server
   tj reload [<app.tj>] [--target <url>] [--trace <file.trace.jsonl>]... [--allow-breaking] [--watch-secs <n>] [--error-threshold <n>]
                                  shadow-boot, validate invariants/smoke traces and live-reload a running server
@@ -133,7 +137,7 @@ ENVIRONMENT (tj serve):
   TJ_ROLES_CLAIM  where tokens carry roles, e.g. realm_access.roles (none by default)
   TJ_KEYS         file of API key hashes (see `tj key`, including `--ops observe|test|maintain`)
   TJ_ADMIN_KEY    full-access admin key for /_tj/* (24+ chars); prefer scoped `--ops` keys in TJ_KEYS
-  TJ_OPS_KEY      client key sent by `tj review`, `tj stats`, `tj mcp`, `tj lease`, `tj privacy`,
+  TJ_OPS_KEY      client key sent by `tj review`, `tj stats`, `tj mcp`, `tj lease`, `tj privacy`, `tj messages`,
                   `tj reload`, `tj rollback` and `tj retro` (takes precedence over TJ_ADMIN_KEY)
   TJ_MAX_OBJECTS  objects remote requests may load at once (default 100000)
   TJ_MAX_OBJECT_BYTES
@@ -311,6 +315,15 @@ fn main() -> ExitCode {
     }
     if raw.get(1).map(String::as_str) == Some("privacy") {
         return match privacy::run(&raw[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw.get(1).map(String::as_str) == Some("messages") {
+        return match messages::run(&raw[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");

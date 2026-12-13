@@ -77,6 +77,8 @@ enum Msg {
     Stats(Sender<Json>),
     /// Export (`erase: false`) or erase everything held about a person.
     Privacy { subject: String, erase: bool, done: Sender<Result<Json, Failure>> },
+    /// Failed messages: lists them, or with `(send, which)` sends them again or drops them.
+    Messages { act: Option<(bool, String)>, done: Sender<Result<Json, Failure>> },
     /// Fast file-watcher reload used by `tj dev` (optionally updating resolved device permissions).
     Reload(String, Option<std::collections::BTreeMap<String, crate::device_perms::DevicePermission>>),
     /// Shadow-booted, compatibility- and invariant-checked live reload (`POST /_tj/reload`).
@@ -395,6 +397,22 @@ impl Engine {
     pub fn privacy(&self, subject: String, erase: bool) -> Result<Json, Failure> {
         let (done, r) = channel();
         self.tx.send(Msg::Privacy { subject, erase, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
+        Self::wait(&r)?
+    }
+
+    /// The messages whose method failed (docs/host-protocol.md, "Failed messages").
+    pub fn failed_messages(&self) -> Result<Json, Failure> {
+        self.messages(None)
+    }
+
+    /// Sends failed messages again, or drops them: an id, a method or `all`.
+    pub fn settle_failed(&self, send: bool, which: String) -> Result<Json, Failure> {
+        self.messages(Some((send, which)))
+    }
+
+    fn messages(&self, act: Option<(bool, String)>) -> Result<Json, Failure> {
+        let (done, r) = channel();
+        self.tx.send(Msg::Messages { act, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
         Self::wait(&r)?
     }
 
@@ -726,6 +744,14 @@ fn run(
                         continue;
                     }
                 }
+            }
+            Ok(Msg::Messages { act, done }) => {
+                let _ = done.send(match act {
+                    None => Ok(rt.failed_messages()),
+                    Some((true, which)) => rt.send_failed(&which).map(|n| json!({ "sent": n })),
+                    Some((false, which)) => rt.drop_failed(&which).map(|n| json!({ "dropped": n })),
+                });
+                rt.handle(now_ms(), Input::Tick)
             }
             Ok(Msg::EffectDone(gen, id, result)) => {
                 if gen != d.generation {
@@ -1478,8 +1504,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let source = r#"@server @read("member") object Room {
   members: string[] = []
+  opened: boolean = false
   log: string[] = []
-  @allow("signedIn") open() { check(this.members.length === 0, "members", "taken"); this.members.push(caller.id) }
+  @allow("signedIn") open() { check(!this.opened, "opened", "taken"); this.opened = true; this.members.push(caller.id) }
   @allow("member") add(who: string) { this.members.push(who) }
   @allow("member") drop(who: string) { this.members = this.members.filter(m => m !== who); this.emit("left", { who }) }
   @allow("member") say(text: string) { this.log.push(text); this.emit("said", { text }) }
