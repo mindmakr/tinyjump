@@ -10,7 +10,7 @@ rustup target add "${targets[@]}" >/dev/null
 mkdir -p target/dist
 target_dir=${CARGO_TARGET_DIR:-target}
 for t in "${targets[@]}"; do
-  cargo zigbuild --release -p tj-cli --target "$t"
+  cargo zigbuild --locked --release -p tj-cli --target "$t"
   cp "$target_dir/$t/release/tj" "target/dist/tj-$t"
 done
 ls -l target/dist

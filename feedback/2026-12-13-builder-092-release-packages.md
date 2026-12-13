@@ -24,6 +24,9 @@ looked for the web host and runtime in the folder it was compiled in.
 Each package was unpacked elsewhere. Windows and Linux x86_64 served a changed `index.html` from their own
 folder; Windows also built a web app. The ARM ones only printed their version, under emulation.
 
+An independent review found that an untracked file in `hosts/web` would have been packed and published. The
+packages now take those files from git: one was left there on purpose, and it was in none of the four.
+
 ## Case against
 
 - **Built on one PC, not by a workflow**, so a release rests on that PC. It costs no CI and adds no

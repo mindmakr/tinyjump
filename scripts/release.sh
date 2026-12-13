@@ -12,16 +12,17 @@ cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 TJ_COMMIT=$(git rev-parse --short=12 HEAD)
 export TJ_COMMIT
+clean() { [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "commit your changes first" >&2; exit 1; }; }
 if [[ "${1:-}" == "--publish" ]]; then
   git fetch -q origin main --tags
-  [[ -z "$(git status --porcelain --untracked-files=no)" ]] || { echo "commit your changes first" >&2; exit 1; }
+  clean
   [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] || { echo "publish from the latest main" >&2; exit 1; }
   [[ -z "$(git tag -l "v$version")" ]] || { echo "v$version is published; raise the version in Cargo.toml" >&2; exit 1; }
 fi
 
-cargo web
-cargo web-aot
-cargo build --release -p tj-cli
+cargo web --locked
+cargo web-aot --locked
+cargo build --locked --release -p tj-cli
 # As input, because WSL reads a command line twice and Windows paths hold spaces.
 WSLENV=TJ_COMMIT wsl -d "${TJ_WSL:-Ubuntu-24.04}" -- bash -l <<'LINUX'
 export PATH="$HOME/.local/zig:$PATH" CARGO_TARGET_DIR="$HOME/.cache/tj-target"
@@ -31,12 +32,11 @@ LINUX
 # pack <name> <binary>: the same folders as a checkout, which is where `tj` looks.
 pack() {
   local dir="$stage/$1" wasm=wasm32-unknown-unknown/small
-  mkdir -p "$dir/hosts" "$dir/target/$wasm" "$dir/target/aot/$wasm"
+  mkdir -p "$dir/target/$wasm" "$dir/target/aot/$wasm"
   cp "$2" "$dir/"
-  cp -r hosts/web "$dir/hosts/"
+  git archive HEAD hosts/web LICENSE-APACHE LICENSE-MIT NOTICE | tar -x -C "$dir" # never a stray local file
   cp "target/$wasm/tj_wasm.wasm" "$dir/target/$wasm/"
   cp "target/aot/$wasm/tj_wasm.wasm" "$dir/target/aot/$wasm/"
-  cp LICENSE-APACHE LICENSE-MIT NOTICE "$dir/"
 }
 
 stage=$(mktemp -d)
@@ -49,10 +49,11 @@ for t in x86_64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl armv7
   name=tinyjump-$version-linux-${t%%:*}
   cp "target/dist/tj-${t#*:}" "$stage/tj"
   pack "$name" "$stage/tj"
-  tar -C "$stage" --mode=755 -czf "$out/$name.tar.gz" "$name"
+  tar -C "$stage" --mode=755 --owner=0 --group=0 -czf "$out/$name.tar.gz" "$name"
 done
 (cd "$out" && sha256sum tinyjump-"$version"-* > SHA256SUMS)
 ls -l "$out"
 
 [[ "${1:-}" == "--publish" ]] || exit 0
+clean # nothing changed while it was building
 gh release create "v$version" "$out"/tinyjump-"$version"-* "$out/SHA256SUMS" --target "$(git rev-parse HEAD)" --title "tinyjump $version" --generate-notes
