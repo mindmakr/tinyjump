@@ -170,7 +170,7 @@ As built (`crates/tj-cli/src/sealed.rs`), corrected after a closer look:
   plain records it replaces are deleted, but the disk may still hold their old contents.
 - **Fails closed.** A record that cannot be read or decrypted fails the call (503); it is
   never treated as missing, on any store. The server refuses to start on a folder that
-  mixes plain and sealed records, so a forgotten `TJ_KEY_FILE` cannot write plain records
+  mixes plain and sealed records, or whose keys are missing or not the right ones, so a forgotten `TJ_KEY_FILE` cannot write plain records
   next to encrypted ones. Data files are readable by the server's user only.
 - **Not yet:** the audit log and the pseudonym mapping are not encrypted (they hold no
   values, and the log is keyed).

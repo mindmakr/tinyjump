@@ -423,8 +423,18 @@ fn open_over<S: Store + 'static>(mut records: S, data: &Path, personal: &[String
             if names.iter().any(|n| !is_sealed_name(n)) {
                 return Err(format!("{} holds records that are not encrypted; with the server stopped, run `tj store rekey --data {}` to encrypt them", data.display(), data.display()));
             }
-            let (keys, created) = Keyring::load(path)?;
             let own = own_keys_dir(path);
+            // A new key or an empty key folder would hide what is stored, as if there were nothing.
+            if !names.is_empty() && !path.exists() {
+                return Err(format!("{} is encrypted, but its key file {} is missing; put it back, as without it the data cannot be read", data.display(), path.display()));
+            }
+            if !own.exists() && any_record(&mut records, &names, |_, text| is_under_own_key(text))? {
+                return Err(format!("{} holds objects with keys of their own, but the folder of those keys, {}, is missing; put it back, as without it they cannot be read (make it, empty, to go on without them)", data.display(), own.display()));
+            }
+            let (keys, created) = Keyring::load(path)?;
+            if !opens_with(&keys, &mut records, &names)? {
+                return Err(format!("{} is encrypted with another key than the ones in {}; put the right key file back", data.display(), path.display()));
+            }
             let own_store = FileStore::open(&own).map_err(|e| format!("cannot open {}: {e}", own.display()))?;
             let mut about = format!("encrypted (key file {}; objects' own keys in {}", path.display(), own.display());
             if created {
@@ -439,6 +449,27 @@ fn open_over<S: Store + 'static>(mut records: S, data: &Path, personal: &[String
             Ok((Box::new(records), format!("not encrypted (set {KEY_FILE_ENV} to encrypt)")))
         }
     }
+}
+
+fn is_under_own_key(text: &str) -> bool {
+    serde_json::from_str::<Json>(text).is_ok_and(|e| e["own"].is_string())
+}
+
+fn any_record(records: &mut impl Store, names: &[String], is: impl Fn(&str, &str) -> bool) -> Result<bool, String> {
+    for name in names {
+        if records.load(name)?.is_some_and(|text| is(name, &text)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether these are the keys of the records. One that opens is enough, as others may be
+/// damaged; objects with keys of their own do not tell, as an erased person's never opens.
+fn opens_with(keys: &Keyring, records: &mut impl Store, names: &[String]) -> Result<bool, String> {
+    let opens = |name: &str, text: &str| keys.open_record(name, text, None).is_ok_and(|(key, _)| keys.name(&key) == name);
+    // A server's data always has this one, so the rest is rarely read.
+    Ok(any_record(records, &[keys.name("tj:seq")], opens)? || any_record(records, names, opens)? || !any_record(records, names, |_, text| !is_under_own_key(text))?)
 }
 
 /// Where objects' own keys are kept: beside the key file, apart from the data.
@@ -653,6 +684,46 @@ mod tests {
         assert!(open_store(&data, &[]).err().unwrap().contains("is encrypted"));
         drop((plain, s));
         fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_lost_or_wrong_key_stops_the_server_instead_of_showing_no_data() {
+        let dir = std::env::temp_dir().join(format!("tj-sealed-lost-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (data, key, kept) = (dir.join("data"), dir.join("app.key"), dir.join("kept"));
+        let personal = ["Customer".to_string()];
+        let open = || open_store_at(&data, &personal, Some(&key));
+        let (mut s, about) = open().unwrap();
+        assert!(about.contains("new: back the key file up"), "{about}");
+        s.save("Customer/user:ana", r#"{"n":1}"#).unwrap();
+        // Only records that do not tell: this is not a reason to refuse.
+        drop(s);
+        drop(open().unwrap());
+        let (mut s, _) = open().unwrap();
+        s.save("Cart/bo", r#"{"n":2}"#).unwrap();
+        drop(s);
+
+        fs::rename(&key, &kept).unwrap();
+        assert!(open().err().unwrap().contains("app.key is missing"));
+        assert!(!key.exists(), "no new key is made");
+        fs::write(&key, format!("names {}\nk1 {}\n", "11".repeat(32), "22".repeat(32))).unwrap();
+        assert!(open().err().unwrap().contains("another key"));
+        // The right key-encryption key, but another `names` line, would find nothing.
+        let text = fs::read_to_string(&kept).unwrap();
+        fs::write(&key, format!("names {}\n{}", "11".repeat(32), text.lines().nth(1).unwrap())).unwrap();
+        assert!(open().err().unwrap().contains("another key"));
+        fs::copy(&kept, &key).unwrap();
+
+        let (own, own_kept) = (own_keys_dir(&key), dir.join("own-kept"));
+        fs::rename(&own, &own_kept).unwrap();
+        assert!(open().err().unwrap().contains("app.key.own, is missing"));
+        assert!(!own.exists());
+        fs::rename(&own_kept, &own).unwrap();
+        let (mut s, _) = open().unwrap();
+        assert_eq!(s.load("Customer/user:ana").unwrap().as_deref(), Some(r#"{"n":1}"#));
+        assert_eq!(s.load("Cart/bo").unwrap().as_deref(), Some(r#"{"n":2}"#));
+        drop(s);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

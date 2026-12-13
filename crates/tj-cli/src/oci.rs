@@ -340,6 +340,8 @@ pub fn build_oci_image(opts: &OciOptions<'_>) -> Result<OciOutput, String> {
             "platform": platform,
             "annotations": {
                 "org.opencontainers.image.ref.name": format!("{bin_name}:{}", opts.version),
+                // Docker looks an image up by its full name.
+                "io.containerd.image.name": format!("docker.io/library/{bin_name}:{}", opts.version),
             },
         }],
     });
@@ -424,6 +426,7 @@ pub fn render_containerfile(bin_name: &str, title: &str, version: &str, app_sha2
          ENV TJ_DATA=/data TJ_DEFAULT_PORT={port}\n\
          WORKDIR /app\n\
          USER 65532:65532\n\
+         # The app's data. Mount a volume here (`-v {bin_name}-data:/data`), or each redeploy starts empty.\n\
          VOLUME [\"/data\"]\n\
          EXPOSE {port}\n\
          ENTRYPOINT [\"/app/{bin_name}\"]\n\
