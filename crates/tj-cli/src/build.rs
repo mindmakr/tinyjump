@@ -444,15 +444,17 @@ fn escape_shell_single(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn workspace_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("TJ_HOME") {
-        let p = PathBuf::from(home);
-        if p.join("hosts").is_dir() {
-            return fs::canonicalize(&p).unwrap_or(p);
-        }
-    }
-    let fallback = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    fs::canonicalize(&fallback).unwrap_or(fallback)
+/// Where the hosts and the web runtime are: `TJ_HOME`, the folder of `tj` itself (a release
+/// package, scripts/release.sh), or the checkout it was built in.
+pub fn workspace_dir() -> PathBuf {
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let found = home(std::env::var_os("TJ_HOME").map(PathBuf::from), beside);
+    fs::canonicalize(&found).unwrap_or(found)
+}
+
+/// The first of these that has the hosts, or else the checkout.
+fn home(named: Option<PathBuf>, beside: Option<PathBuf>) -> PathBuf {
+    [named, beside].into_iter().flatten().find(|p| p.join("hosts").is_dir()).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
 fn find_web_file(rel: &str) -> Option<PathBuf> {
@@ -1598,6 +1600,20 @@ pub fn embedded_app() -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_package_uses_the_files_beside_it() {
+        let dir = std::env::temp_dir().join(format!("tj-home-{}", std::process::id()));
+        let (package, empty) = (dir.join("package"), dir.join("empty"));
+        fs::create_dir_all(package.join("hosts")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(home(None, Some(package.clone())), package);
+        assert_eq!(home(Some(package.clone()), Some(empty.clone())), package, "TJ_HOME comes first");
+        assert_eq!(home(Some(empty.clone()), Some(empty.clone())), checkout, "neither has the hosts");
+        assert_eq!(home(None, None), checkout);
+        let _ = fs::remove_dir_all(&dir);
+    }
     use crate::compat;
     use crate::manifest::Manifest;
     use tj_core::vm::program::Program;

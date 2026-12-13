@@ -46,6 +46,7 @@ cargo tj bench examples/todo/app.tj      # compile, boot and tick timings, VM st
 bash scripts/budget.sh                   # size and speed budget; run before merging
 cd hosts/android && ./gradlew :demo:installDebug   # Android (needs SDK, NDK, cargo-ndk)
 bash scripts/site.sh --publish           # rebuild and publish GitHub Pages
+bash scripts/release.sh [--publish]      # pack (and publish) tj for Windows and Linux
 ```
 
 The Android host is plain Java with no AndroidX or Kotlin, so APKs stay small for old devices.
