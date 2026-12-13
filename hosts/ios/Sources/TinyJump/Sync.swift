@@ -137,7 +137,7 @@ final class Sync: NSObject, URLSessionDataDelegate {
         generation += 1
         stream?.cancel()
         buffer = Data()
-        let query = replicas.keys.map { "object=" + Sync.encode($0) }.joined(separator: "&")
+        let query = replicas.map { "object=" + Sync.encode($0.key) + "&seq=\($0.value)" }.joined(separator: "&")
         guard let url = URL(string: (server ?? "") + "/api/events?" + query + "&since=\(cursor)") else { return }
         var req = URLRequest(url: url)
         authorize(&req)

@@ -190,7 +190,7 @@ impl SyncClient {
         let gen = self.gen.clone();
         let token = self.token.clone();
         let wake = self.wake.clone();
-        let objects: Vec<String> = self.replicas.keys().cloned().collect();
+        let objects = self.replicas.clone();
         let mut cursor = self.cursor;
         if objects.is_empty() {
             return;
@@ -198,7 +198,7 @@ impl SyncClient {
         thread::spawn(move || {
             let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(60)).build();
             while gen.load(Ordering::SeqCst) == my_gen {
-                let query = objects.iter().map(|o| format!("object={}", percent_encode(o))).collect::<Vec<_>>().join("&");
+                let query = objects.iter().map(|(o, seq)| format!("object={}&seq={seq}", percent_encode(o))).collect::<Vec<_>>().join("&");
                 let url = format!("{base}/api/events?{query}&since={cursor}");
                 let mut req = agent.get(&url);
                 if let Ok(Some(ref t)) = token.lock().map(|g| g.clone()) {

@@ -270,8 +270,9 @@ export async function start(opts) {
 
   const objectUrl = (key) => server + '/api/' + key.split('/').map(encodeURIComponent).join('/');
 
-  // One realtime stream for all replicas, reopened when the set changes. It resumes from the
-  // oldest replica's change number, so the server sends only what this device missed. Without
+  // One realtime stream for all replicas, reopened when the set changes. It names the change
+  // number of each, so the server sends only what this device missed (`since`, the lowest, is
+  // for a server that does not read them). Without
   // a token, the browser reconnects by itself from the last event id. With one, EventSource
   // cannot send it, so the page gets a one-time ticket first, and reconnects itself (a used
   // ticket cannot be reused).
@@ -280,13 +281,13 @@ export async function start(opts) {
     events = null;
     if (!replicas.size) return;
     let since = Infinity;
-    const keys = [];
-    replicas.forEach((seq, k) => { since = Math.min(since, seq); keys.push(k); });
+    const keys = [], seqs = [];
+    replicas.forEach((seq, k) => { since = Math.min(since, seq); keys.push(k); seqs.push(seq); });
     if (!token) {
-      openStream(server + '/api/events?' + keys.map((k) => 'object=' + encodeURIComponent(k)).join('&') + '&since=' + since);
+      openStream(server + '/api/events?' + keys.map((k, i) => 'object=' + encodeURIComponent(k) + '&seq=' + seqs[i]).join('&') + '&since=' + since);
       return;
     }
-    fetch(server + '/api/events/ticket', { method: 'POST', headers: auth({ 'content-type': 'application/json' }), body: JSON.stringify({ objects: keys }) })
+    fetch(server + '/api/events/ticket', { method: 'POST', headers: auth({ 'content-type': 'application/json' }), body: JSON.stringify({ objects: keys, seqs }) })
       .then((r) => {
         if (r.status === 401) tokenExpired();
         return r.json();

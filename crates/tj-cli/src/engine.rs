@@ -70,7 +70,7 @@ enum Msg {
     EffectDone(u64, u32, Result<Json, (String, Option<String>, bool)>),
     /// `caller: None` is the admin: every object, unchecked. Answers with those the caller is
     /// no member of.
-    Subscribe { events: Arc<Mailbox>, objects: Vec<String>, since: u64, caller: Option<Caller>, done: Sender<Result<Vec<String>, Failure>> },
+    Subscribe { events: Arc<Mailbox>, objects: Vec<String>, resume: Resume, caller: Option<Caller>, done: Sender<Result<Vec<String>, Failure>> },
     /// Which of `objects` a stream for `caller` may list.
     MayFollow { objects: Vec<String>, caller: Caller, done: Sender<Result<Vec<String>, Failure>> },
     /// The core's statistics (`Runtime::stats`).
@@ -85,6 +85,28 @@ enum Msg {
     SafeReload { req: ReloadRequest, done: Sender<Result<Json, Failure>> },
     /// Roll back to the previous known-good bundle (`POST /_tj/rollback`).
     Rollback { actor: Actor, done: Sender<Result<Json, Failure>> },
+}
+
+/// Where a client's stream resumes: after change `since`, less what it already has.
+#[derive(Default)]
+pub struct Resume {
+    pub since: u64,
+    /// The change number of its copy of each object, or of the latest it got from a pattern
+    /// (`Class/*`). One object that rarely changes then does not bring back all the others.
+    pub have: HashMap<String, u64>,
+}
+
+impl From<u64> for Resume {
+    fn from(since: u64) -> Resume {
+        Resume { since, ..Resume::default() }
+    }
+}
+
+impl Resume {
+    fn has(&self, object: &str, seq: u64) -> bool {
+        self.have.get(object).is_some_and(|have| *have >= seq)
+            || self.have.iter().any(|(k, have)| *have >= seq && k.strip_suffix('*').is_some_and(|prefix| object.starts_with(prefix)))
+    }
 }
 
 #[derive(Clone)]
@@ -363,7 +385,7 @@ impl Engine {
     /// with the current state of each of `objects` that changed after change number `since`,
     /// so a client that reconnects resumes where it left off instead of refetching.
     /// Also returns the listed objects the caller may not read, for the audit log.
-    pub fn subscribe(&self, objects: Vec<String>, since: u64, caller: Option<Caller>) -> Result<(Arc<Mailbox>, Vec<String>), Failure> {
+    pub fn subscribe(&self, objects: Vec<String>, resume: impl Into<Resume>, caller: Option<Caller>) -> Result<(Arc<Mailbox>, Vec<String>), Failure> {
         let reader = caller.clone().filter(|c| matches!(c, Caller::Remote { .. }));
         // Only what the caller may read goes into the mailbox, so no change to anything else
         // can reach it. Objects refused are named, so the device stops asking for them. One that
@@ -380,7 +402,7 @@ impl Engine {
             events.push(Event::new(String::new(), None, format!("event: refused\ndata: {}\n\n", json!({ "objects": refused }))));
         }
         let (done, r) = channel();
-        self.tx.send(Msg::Subscribe { events: events.clone(), objects: readable, since, caller, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
+        self.tx.send(Msg::Subscribe { events: events.clone(), objects: readable, resume: resume.into(), caller, done }).map_err(|_| (503, "runtime stopped".to_string()))?;
         refused.extend(Self::wait(&r)??);
         Ok((events, refused))
     }
@@ -767,7 +789,7 @@ fn run(
                 let _ = done.send(Ok(may_follow(&rt, &objects, &caller)));
                 continue;
             }
-            Ok(Msg::Subscribe { events, objects, since, caller, done }) => {
+            Ok(Msg::Subscribe { events, objects, resume, caller, done }) => {
                 // Checked again here, in turn with every change: `objects` were all readable
                 // when `subscribe` asked, and a rule may have changed since.
                 if caller.as_ref().is_some_and(|c| !objects.iter().all(|o| rt.may_follow(o, c))) {
@@ -798,8 +820,11 @@ fn run(
                 }
                 // Catch-up and live changes come from this one thread, so the client sees every
                 // change once, in order.
-                for o in rt.changed_since(&objects, since) {
+                for o in rt.changed_since(&objects, resume.since) {
                     if let Output::Changed { object, state, seq } = o {
+                        if resume.has(&object, seq) {
+                            continue;
+                        }
                         let hidden = rt.hidden_from(&object, &state, events.reader());
                         events.push(changed_event(&object, &rt.without(&object, &state, &hidden), seq));
                     }

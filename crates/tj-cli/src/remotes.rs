@@ -437,17 +437,18 @@ fn run_sse_worker(
                 let _ = stream.wake.wait_timeout(objs, Duration::from_millis(200));
                 continue;
             }
-            let list: Vec<String> = objs.keys().cloned().collect();
+            let list: Vec<(String, u64)> = objs.iter().map(|(o, seq)| (o.clone(), *seq)).collect();
             let min_seq = objs.values().copied().min().unwrap_or(0);
             (list, min_seq)
         };
         let mut query = String::new();
-        for o in &objects {
+        for (o, seq) in &objects {
             if !query.is_empty() {
                 query.push('&');
             }
             query.push_str("object=");
             query.push_str(&percent_encode(o));
+            query.push_str(&format!("&seq={seq}"));
         }
         query.push_str(&format!("&since={since}"));
         let url = format!("{}/api/events?{query}", target.url);

@@ -246,15 +246,17 @@ Every persisted change of an object gets a **change number** (`seq`). Numbers gr
 every change the runtime makes and keep growing across restarts. The counter is stored,
 and it starts from the clock, so it grows even if the store is lost.
 
-`GET /api/events?object=Class/id&object=…&since=N` (each `object` may also be a wildcard
-`Class/*` or `Class/prefix*`) first sends a `changed` event for each matching object whose
-current state is newer than `N`, oldest first. Then it streams live changes. Each `changed`
+`GET /api/events?object=Class/id&seq=M&object=…&seq=…&since=N` (each `object` may also be a
+wildcard `Class/*` or `Class/prefix*`) first sends a `changed` event for each matching object
+whose current state is newer than both `N` and its own `M`, oldest first. The `seq`s are
+optional, all or none, in the order of the objects. Then it streams live changes. Each `changed`
 event has `id: <seq>`, so a browser's `EventSource` resumes by itself (`Last-Event-ID` wins
 over `since`). `GET /api/Class/prefix*` is refused (`400`; stream wildcards via `/api/events`).
 
 A host keeps one stream for all its replicas:
 
-- Start it from the lowest `seq` among them.
+- Send the `seq` of each, and the lowest as `since`. With `since` alone, one object that has not
+  changed for long brings all the others back at each start.
 - Advance the cursor with each event (the stream is in change order), and reconnect from
   the cursor.
 - Pass every event on as `sync`, with its `seq`.
