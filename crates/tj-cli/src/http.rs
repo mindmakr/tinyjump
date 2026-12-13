@@ -6,7 +6,7 @@
 //!                                     -> {"ok": result} | {"error": msg}; an Idempotency-Key
 //!                                     header makes repeats return the first result
 //!   GET  /api/{Class}/{id}            -> {"ok": state}
-//!   GET  /api/events?object=Class/id&since=N
+//!   GET  /api/events?object=Class/id&seq=M&since=N
 //!                                     -> SSE stream of `emit` and `changed`; it starts with
 //!                                        the listed objects changed after N (or after the
 //!                                        `Last-Event-ID` header), then streams live
@@ -37,7 +37,7 @@
 
 use crate::audit::{Actor, Audit, Entry};
 use crate::auth::{Automation, OpsAccess, OpsScope};
-use crate::engine::{CallFailure, Engine, Failure, ReloadRequest};
+use crate::engine::{CallFailure, Engine, Failure, ReloadRequest, Resume};
 use crate::bytes::{hex, random};
 use crate::identity::{sha256_hex, Identity};
 use crate::leases::Leases;
@@ -252,6 +252,7 @@ impl Dev {
 struct Ticket {
     caller: Caller,
     objects: Vec<String>,
+    have: HashMap<String, u64>,
     credential: Option<String>,
     expires: Instant,
 }
@@ -1048,6 +1049,20 @@ fn classes(objects: &[String]) -> String {
     classes.join(" ")
 }
 
+/// The change number a client has of each object it lists: `seq`, as many and in the same
+/// order. Without any (an older device), everything after `since` is sent.
+fn have(objects: &[String], seqs: &[u64]) -> Result<HashMap<String, u64>, Failure> {
+    if !seqs.is_empty() && seqs.len() != objects.len() {
+        return Err((400, "give one seq for each object, in the same order, or none".into()));
+    }
+    let mut have = HashMap::new();
+    for (object, seq) in objects.iter().zip(seqs) {
+        let lowest = have.entry(object.clone()).or_insert(*seq);
+        *lowest = (*lowest).min(*seq);
+    }
+    Ok(have)
+}
+
 /// The objects a stream asks for, each once.
 fn listed(mut objects: Vec<String>) -> Result<Vec<String>, Failure> {
     objects.sort();
@@ -1062,7 +1077,14 @@ fn listed(mut objects: Vec<String>) -> Result<Vec<String>, Failure> {
 /// the caller and those objects, stored only by its hash.
 fn ticket(req: &mut Request, front: &Front, authorization: Option<&str>, verified: Option<Result<crate::identity::Verified, Failure>>) -> Result<Json, Failure> {
     let body = read_json(req)?;
-    let objects = listed(body["objects"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default())?;
+    let listed_in = |field: &str| body[field].as_array().map(Vec::as_slice).unwrap_or_default();
+    let objects: Option<Vec<String>> = listed_in("objects").iter().map(|o| o.as_str().map(str::to_string)).collect();
+    let seqs: Option<Vec<u64>> = listed_in("seqs").iter().map(Json::as_u64).collect();
+    let (Some(objects), Some(seqs)) = (objects, seqs) else {
+        return Err((400, "`objects` holds names such as \"Class/id\", and `seqs` change numbers".into()));
+    };
+    let have = have(&objects, &seqs)?;
+    let objects = listed(objects)?;
     if objects.is_empty() {
         return Err((400, "list the objects to stream: {\"objects\": [\"Class/id\", ...]}".into()));
     }
@@ -1084,7 +1106,7 @@ fn ticket(req: &mut Request, front: &Front, authorization: Option<&str>, verifie
         return Err((503, "too many pending stream tickets; try again shortly".into()));
     }
     let credential = authorization.map(str::to_string);
-    tickets.insert(sha256_hex(&value), Ticket { caller: verified.caller, objects, credential, expires: Instant::now() + TICKET_LIFETIME });
+    tickets.insert(sha256_hex(&value), Ticket { caller: verified.caller, objects, have, credential, expires: Instant::now() + TICKET_LIFETIME });
     Ok(json!({ "ticket": value }))
 }
 
@@ -1108,14 +1130,17 @@ fn stream(req: Request, front: &Front, authorization: Option<String>, mut api_ve
         let since_header = header_value(&req, "Last-Event-ID");
         let since = since_header.into_iter().chain(query_values(req.url(), "since")?).find_map(|s| s.trim().parse().ok()).unwrap_or(0);
         let ticket = query_values(req.url(), "ticket")?.into_iter().next();
-        let (caller, objects, auth) = match ticket {
+        let (caller, objects, have, auth) = match ticket {
             Some(value) => {
                 let t = front.tickets.lock().ok().and_then(|mut m| m.remove(&sha256_hex(&value))).filter(|t| t.expires > Instant::now());
                 let t = t.ok_or((401, "this stream ticket is unknown, used or expired; get a new one".to_string()))?;
-                (Some(t.caller), t.objects, t.credential.map(StreamAuth::User))
+                (Some(t.caller), t.objects, t.have, t.credential.map(StreamAuth::User))
             }
             None => {
-                let objects = listed(query_values(req.url(), "object")?)?;
+                let objects = query_values(req.url(), "object")?;
+                let seqs = query_values(req.url(), "seq")?.iter().map(|s| s.parse().map_err(|_| (400, format!("bad seq {s:?}: a change number")))).collect::<Result<Vec<u64>, _>>()?;
+                let have = have(&objects, &seqs)?;
+                let objects = listed(objects)?;
                 if objects.is_empty() {
                     // Every object, unfiltered, requires `maintain` or the admin key.
                     let ops = front.automation.authenticate(authorization.as_deref(), &front.identity).map_err(|_| (403, "list the objects to stream: ?object=Class/id".to_string()))?;
@@ -1123,10 +1148,10 @@ fn stream(req: Request, front: &Front, authorization: Option<String>, mut api_ve
                     ops.require(OpsScope::Maintain, front.dev.is_some(), "unfiltered /api/events").map_err(|_| (403, "list the objects to stream: ?object=Class/id".to_string()))?;
                     front.audit.security(Entry::new("admin").who(ops.actor()).text("request", "stream"))?;
                     let auth = matches!(ops, OpsAccess::Scoped { .. }).then(|| authorization.clone()).flatten().map(StreamAuth::Ops);
-                    (None, objects, auth)
+                    (None, objects, have, auth)
                 } else {
                     let v = api_verified.take().unwrap_or_else(|| front.identity.verify(authorization.as_deref()))?;
-                    (Some(v.caller), objects, authorization.clone().map(StreamAuth::User))
+                    (Some(v.caller), objects, have, authorization.clone().map(StreamAuth::User))
                 }
             }
         };
@@ -1147,7 +1172,7 @@ fn stream(req: Request, front: &Front, authorization: Option<String>, mut api_ve
             Some(Caller::Remote { id, .. }) => Some(id.clone()),
             _ => None,
         };
-        match front.engine.subscribe(objects, since, caller) {
+        match front.engine.subscribe(objects, Resume { since, have }, caller) {
             Ok((events, refused)) => {
                 // Partly refused is still a refusal, written to the audit log.
                 if !refused.is_empty() {
@@ -2391,6 +2416,82 @@ mod tests {
         assert!(!joined.contains("sec1") && !joined.contains("sec4"), "staff-only fields must stay masked: {joined}");
 
         drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_stream_sends_only_what_the_device_does_not_have() {
+        use std::io::{BufRead, BufReader};
+        let dir = std::env::temp_dir().join(format!("tj-http-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = "@server @read(\"anyone\") object Note {\n  text: string = \"\"\n  @allow(\"anyone\") set(text: string) { this.text = text }\n}".to_string();
+        let audit = Audit::start(&dir).unwrap().0;
+        let eng = Engine::start(src, dir.clone(), false, true, Arc::default(), audit.clone()).unwrap();
+        let srv = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", srv.server_addr().to_ip().unwrap().port());
+        let front = Arc::new(Front::new(eng, None, None, Automation::Open, Identity::anonymous(), audit, Leases::open(&dir), false));
+        thread::spawn(move || {
+            for req in srv.incoming_requests() {
+                let f = front.clone();
+                thread::spawn(move || handle(req, &f));
+            }
+        });
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let post = |path: &str, body: Json| agent.post(&format!("{base}/api/{path}")).set("Content-Type", "application/json").send_string(&body.to_string()).unwrap().into_string().unwrap();
+        let set = |id: &str, text: &str| post(&format!("Note/{id}/set"), json!([text]));
+        // The objects a stream starts with, and their numbers: what comes before a live change.
+        let mut n = 0;
+        let mut first = |url: &str, last_id: Option<u64>| -> Vec<(String, u64)> {
+            let mut req = agent.get(url);
+            if let Some(id) = last_id {
+                req = req.set("Last-Event-ID", &id.to_string());
+            }
+            let mut reader = BufReader::new(req.call().unwrap().into_reader());
+            n += 1;
+            set("end", &format!("end {n}"));
+            let mut got = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0, "the stream ended");
+                let Some(d) = line.strip_prefix("data: ").and_then(|d| serde_json::from_str::<Json>(d).ok()) else { continue };
+                if d["state"]["text"] == format!("end {n}") {
+                    return got;
+                }
+                if let (Some(o), Some(seq)) = (d["object"].as_str().filter(|o| *o != "Note/end"), d["seq"].as_u64()) {
+                    got.push((o.to_string(), seq));
+                }
+            }
+        };
+        for id in ["quiet", "a", "b"] {
+            set(id, "one");
+        }
+        let all = first(&format!("{base}/api/events?object=Note/*&since=0"), None);
+        let names = |got: &[(String, u64)]| got.iter().map(|(o, _)| o.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&all), ["Note/quiet", "Note/a", "Note/b"]);
+        let (quiet, a, b) = (all[0].1, all[1].1, all[2].1);
+        set("b", "two");
+
+        // `quiet` changed long before the others, and does not bring them all back.
+        let list = "object=Note/end&seq=0&object=Note/b&object=Note/quiet&object=Note/a";
+        let url = format!("{base}/api/events?{list}&seq={b}&seq={quiet}&seq={a}&since=0");
+        assert_eq!(names(&first(&url, None)), ["Note/b"]);
+        // A browser that reconnects by itself sends the same address: the later number counts.
+        assert!(first(&url, Some(b + 1000)).is_empty());
+        // Without the numbers, as an older device asks: everything after the lowest.
+        assert_eq!(names(&first(&format!("{base}/api/events?{list}&since={quiet}").replace("&seq=0", ""), None)), ["Note/a", "Note/b"]);
+        // A pattern has the number of the latest it got; an object it does not cover has its own.
+        assert_eq!(names(&first(&format!("{base}/api/events?object=Note/*&seq={b}&since=0"), None)), ["Note/b"]);
+        // The same through a ticket.
+        let t: Json = serde_json::from_str(&post("events/ticket", json!({ "objects": ["Note/end", "Note/a", "Note/b", "Note/quiet"], "seqs": [0, a, b, quiet] }))).unwrap();
+        assert_eq!(names(&first(&format!("{base}/api/events?ticket={}&since=0", t["ok"]["ticket"].as_str().unwrap()), None)), ["Note/b"]);
+        // An object's own number counts, also beside a pattern that has a later one.
+        assert_eq!(names(&first(&format!("{base}/api/events?object=Note/*&seq={}&object=Note/a&seq=0&since=0", b + 1_000_000), None)), ["Note/a"]);
+        for bad in [json!({ "objects": ["Note/a", 7, "Note/b"], "seqs": [1, 2] }), json!({ "objects": ["Note/a"], "seqs": ["x"] })] {
+            let sent = agent.post(&format!("{base}/api/events/ticket")).set("Content-Type", "application/json").send_string(&bad.to_string());
+            assert!(matches!(sent, Err(ureq::Error::Status(400, _))), "{bad}");
+        }
+        for bad in ["object=Note/a&object=Note/b&seq=1", "object=Note/a&seq=x"] {
+            assert!(matches!(agent.get(&format!("{base}/api/events?{bad}")).call(), Err(ureq::Error::Status(400, _))), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,8 +9,8 @@ import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
-import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -80,7 +80,7 @@ final class Sync {
             }
         }
         replicas.put(key, seq);
-        connect(new ArrayList<>(replicas.keySet()), Collections.min(replicas.values()));
+        connect(new HashMap<>(replicas), Collections.min(replicas.values()));
     }
 
     /**
@@ -98,7 +98,7 @@ final class Sync {
             HttpURLConnection s = stream;
             if (s != null) s.disconnect();
         } else if (!replicas.isEmpty()) {
-            connect(new ArrayList<>(replicas.keySet()), Collections.min(replicas.values()));
+            connect(new HashMap<>(replicas), Collections.min(replicas.values()));
         }
         return changed;
     }
@@ -186,10 +186,12 @@ final class Sync {
         });
     }
 
-    private void deliver(final String key, final Object state, final long seq) {
+    private void deliver(final int gen, final String key, final Object state, final long seq) {
         tj.main.post(new Runnable() {
             @Override
             public void run() {
+                // From a stream that was replaced: the new one sends it again, if it still may.
+                if (gen != generation) return;
                 // Class/topic streams (`Slot/*`, `Room/studio:*`) keep the highest change number
                 // so reconnects resume cleanly and the stream address stays short.
                 boolean matched = false;
@@ -211,10 +213,11 @@ final class Sync {
     }
 
     /**
-     * One stream for all replicas; a newer generation replaces it when the set grows. It starts
-     * after change number {@code since} and resumes from the last change it delivered.
+     * One stream for all replicas; a newer generation replaces it when the set grows. It names the
+     * change number this device has of each, starts after the lowest, {@code since}, and resumes
+     * from the last change it delivered.
      */
-    private void connect(final List<String> keys, final long since) {
+    private void connect(final Map<String, Long> have, final long since) {
         final int gen = ++generation;
         HttpURLConnection old = stream;
         if (old != null) old.disconnect();
@@ -225,7 +228,7 @@ final class Sync {
                 while (!stopped && gen == generation) {
                     try {
                         StringBuilder url = new StringBuilder(server).append("/api/events?");
-                        for (String k : keys) url.append("object=").append(encode(k)).append('&');
+                        for (Map.Entry<String, Long> e : have.entrySet()) url.append("object=").append(encode(e.getKey())).append("&seq=").append(e.getValue()).append('&');
                         url.append("since=").append(cursor);
                         HttpURLConnection c = (HttpURLConnection) new URL(url.toString()).openConnection();
                         c.setConnectTimeout(TIMEOUT_MS);
@@ -243,7 +246,7 @@ final class Sync {
                                 JSONObject d = new JSONObject(line.substring(6));
                                 long seq = d.getLong("seq");
                                 cursor = Math.max(cursor, seq); // the stream is in change order
-                                deliver(d.getString("object"), d.get("state"), seq);
+                                deliver(gen, d.getString("object"), d.get("state"), seq);
                             } else if (line.isEmpty()) {
                                 event = null;
                             }

@@ -437,17 +437,18 @@ fn run_sse_worker(
                 let _ = stream.wake.wait_timeout(objs, Duration::from_millis(200));
                 continue;
             }
-            let list: Vec<String> = objs.keys().cloned().collect();
+            let list: Vec<(String, u64)> = objs.iter().map(|(o, seq)| (o.clone(), *seq)).collect();
             let min_seq = objs.values().copied().min().unwrap_or(0);
             (list, min_seq)
         };
         let mut query = String::new();
-        for o in &objects {
+        for (o, seq) in &objects {
             if !query.is_empty() {
                 query.push('&');
             }
             query.push_str("object=");
             query.push_str(&percent_encode(o));
+            query.push_str(&format!("&seq={seq}"));
         }
         query.push_str(&format!("&since={since}"));
         let url = format!("{}/api/events?{query}", target.url);
@@ -488,7 +489,7 @@ fn run_sse_worker(
                             let l = s.trim_end_matches(['\r', '\n']);
                             if l.is_empty() {
                                 if !data_buf.is_empty() {
-                                    handle_sse_event(&event_name, &data_buf, &stream, &*sink, &target.url);
+                                    handle_sse_event(&event_name, &data_buf, &stream, &objects, &*sink, &target.url);
                                 }
                                 event_name.clear();
                                 data_buf.clear();
@@ -595,7 +596,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: u
     }
 }
 
-fn handle_sse_event(event: &str, data: &str, stream: &TargetStream, sink: &dyn SyncSink, url: &str) {
+/// `asked`: what this connection listed. Anything added since keeps its own number, as this
+/// connection did not send what came before.
+fn handle_sse_event(event: &str, data: &str, stream: &TargetStream, asked: &[(String, u64)], sink: &dyn SyncSink, url: &str) {
     let Ok(j) = serde_json::from_str::<Json>(data) else { return };
     match event {
         "changed" => {
@@ -604,7 +607,7 @@ fn handle_sse_event(event: &str, data: &str, stream: &TargetStream, sink: &dyn S
             let state = j.get("state").cloned().unwrap_or(Json::Null);
             if let Ok(mut objs) = stream.objects.lock() {
                 for (pat, s) in objs.iter_mut() {
-                    if pat == obj || covers_pattern(pat, obj) {
+                    if (pat == obj || covers_pattern(pat, obj)) && asked.iter().any(|(o, _)| o == pat) {
                         *s = (*s).max(seq);
                     }
                 }
@@ -631,6 +634,26 @@ fn handle_sse_event(event: &str, data: &str, stream: &TargetStream, sink: &dyn S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use serde_json::json;
+
+    struct Deaf;
+    impl SyncSink for Deaf {
+        fn on_sync(&self, _: String, _: Json, _: u64) {}
+        fn on_online(&self) {}
+    }
+
+    #[test]
+    fn a_list_added_while_a_stream_is_open_is_asked_for_from_its_own_start() {
+        let stream = TargetStream { objects: Mutex::new(BTreeMap::from([("Stock/a".into(), 5)])), version: AtomicU64::new(0), wake: Condvar::new() };
+        let asked = [("Stock/a".to_string(), 5)];
+        assert!(register_subscription(&mut stream.objects.lock().unwrap(), "Stock/*".into(), 0));
+        let change = |seq: u64| json!({ "object": "Stock/a", "state": {}, "seq": seq }).to_string();
+        handle_sse_event("changed", &change(9), &stream, &asked, &Deaf, "");
+        assert_eq!(stream.objects.lock().unwrap()["Stock/*"], 0, "the old connection did not send the others");
+        handle_sse_event("changed", &change(9), &stream, &[("Stock/*".into(), 0)], &Deaf, "");
+        assert_eq!(stream.objects.lock().unwrap()["Stock/*"], 9);
+    }
 
     #[test]
     fn validates_remotes_json_and_blocks_raw_secrets_and_plain_http() {

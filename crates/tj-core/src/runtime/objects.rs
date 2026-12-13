@@ -991,12 +991,13 @@ impl Runtime {
         self.change_seq
     }
 
-    /// For a server resuming a client's stream: the current state of each of `objects` that
-    /// changed after change number `since`, oldest change first. Unknown objects are skipped.
-    pub fn changed_since(&mut self, objects: &[String], since: u64) -> Vec<Output> {
+    /// For a server resuming a client's stream: the current state of each of `objects`, oldest
+    /// change first, unless the client `has` it as of its change number. Unknown objects are
+    /// skipped.
+    pub fn changed_unless(&mut self, objects: &[String], has: impl Fn(&str, u64) -> bool) -> Vec<Output> {
         let mut out = Vec::new();
         // A class/topic stream (`Slot/*` or `Room/studio:*`) starts with matching objects that
-        // changed: the most recent CLASS_STREAM_CAP of them, so a client resuming never misses a change.
+        // changed: the most recent CLASS_STREAM_CAP of each stream.
         let mut keys: Vec<String> = Vec::new();
         let mut streamed: Vec<String> = Vec::new();
         for key in objects {
@@ -1022,22 +1023,28 @@ impl Runtime {
         for key in &keys {
             let Ok(o) = self.resolve_object(key) else { continue };
             let seq = self.inst(&o).seq;
-            if seq > since {
+            // 0: never saved, so there is nothing to send.
+            if seq > 0 && !has(key, seq) {
                 let state = if self.is_gone(&o) { Ok(Json::Null) } else { self.object_state(&o) };
                 if let Ok(state) = state {
                     out.push((seq, Output::Changed { object: o.key(), state, seq }));
                 }
             }
         }
-        out.sort_by_key(|(seq, _)| *seq);
-        // Over the cap: drop the oldest changes of class streams, never a listed object.
-        let in_class = |o: &Output| matches!(o, Output::Changed { object, .. } if streamed.iter().any(|p| object.starts_with(p.as_str())));
-        let mut extra = out.iter().filter(|(_, o)| in_class(o)).count().saturating_sub(CLASS_STREAM_CAP);
+        // Over the cap: the oldest changes of a class stream are dropped, never a listed object.
+        out.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        let mut room = vec![CLASS_STREAM_CAP; streamed.len()];
         out.retain(|(_, o)| {
-            let drop = extra > 0 && in_class(o);
-            extra -= usize::from(drop);
-            !drop
+            let Output::Changed { object, .. } = o else { return true };
+            if objects.contains(object) {
+                return true;
+            }
+            let Some(i) = streamed.iter().position(|p| object.starts_with(p.as_str())) else { return true };
+            let keep = room[i] > 0;
+            room[i] -= usize::from(keep);
+            keep
         });
+        out.reverse();
         out.into_iter().map(|(_, o)| o).collect()
     }
 

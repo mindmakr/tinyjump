@@ -315,7 +315,7 @@ can come later, as a plugin.
   embedding app, which refreshes the token. **A `403`** is a final error for that call.
 - **Web:** calls send `Authorization`. `EventSource` cannot send headers, so with a token
   the page first gets a stream ticket: `POST /api/events/ticket` with `Authorization` and
-  the object list.
+  `{ objects, seqs }`: the object list, and the change number the page has of each.
   - A ticket is bound to the caller and those objects, stored only as a hash, valid for
     60 seconds and usable once.
   - The page then opens `/api/events?ticket=…&since=…`.

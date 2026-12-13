@@ -78,6 +78,13 @@ impl SyncClient {
         }
     }
 
+    /// Takes the number of the stream off a `sync` input. False when that stream was replaced:
+    /// the new one sends the change again, if it still may.
+    pub fn is_current(&self, input: &mut Json) -> bool {
+        let stream = input.as_object_mut().and_then(|o| o.remove("stream")).and_then(|s| s.as_u64());
+        stream.map_or(true, |s| s == self.gen.load(Ordering::SeqCst))
+    }
+
     pub fn record_seq(&mut self, key: &str, seq: u64) {
         self.cursor = self.cursor.max(seq);
         for (entry, have) in &mut self.replicas {
@@ -190,7 +197,7 @@ impl SyncClient {
         let gen = self.gen.clone();
         let token = self.token.clone();
         let wake = self.wake.clone();
-        let objects: Vec<String> = self.replicas.keys().cloned().collect();
+        let objects = self.replicas.clone();
         let mut cursor = self.cursor;
         if objects.is_empty() {
             return;
@@ -198,7 +205,7 @@ impl SyncClient {
         thread::spawn(move || {
             let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(60)).build();
             while gen.load(Ordering::SeqCst) == my_gen {
-                let query = objects.iter().map(|o| format!("object={}", percent_encode(o))).collect::<Vec<_>>().join("&");
+                let query = objects.iter().map(|(o, seq)| format!("object={}&seq={seq}", percent_encode(o))).collect::<Vec<_>>().join("&");
                 let url = format!("{base}/api/events?{query}&since={cursor}");
                 let mut req = agent.get(&url);
                 if let Ok(Some(ref t)) = token.lock().map(|g| g.clone()) {
@@ -224,6 +231,7 @@ impl SyncClient {
                                                     cursor = cursor.max(seq);
                                                     (wake)(json!({
                                                         "type": "sync",
+                                                        "stream": my_gen,
                                                         "object": key,
                                                         "state": d.get("state").cloned().unwrap_or(Json::Null),
                                                         "seq": seq

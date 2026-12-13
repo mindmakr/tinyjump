@@ -48,8 +48,11 @@ impl AppState {
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
     }
 
-    fn send(&mut self, input: Json) -> Result<(), String> {
+    fn send(&mut self, mut input: Json) -> Result<(), String> {
         if input["type"].as_str() == Some("sync") {
+            if !self.sync.is_current(&mut input) {
+                return Ok(());
+            }
             if let (Some(k), Some(seq)) = (input["object"].as_str(), input["seq"].as_u64()) {
                 self.sync.record_seq(k, seq);
             }
