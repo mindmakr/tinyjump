@@ -8,7 +8,7 @@ empty, and nothing reports an error. Every app with `@server` objects must decid
 
 | Keep | Where it is | If it is lost |
 |---|---|---|
-| **The data folder** | `--data <dir>`, or `TJ_DATA` in a packaged app. Without either, `.tj-data` next to the app | Everything in `@server` objects, waiting timers and messages, and the audit log |
+| **The data folder** | `--data <dir>`, or `TJ_DATA` in a packaged app. Without either, `.tj-data`: next to the app with `tj serve`, in the working directory for a packaged app | Everything in `@server` objects, waiting timers and messages, and the audit log |
 | **The key file** | `TJ_KEY_FILE`, if you encrypt | The data cannot be read by anyone. The server refuses to start |
 | **The folder `<TJ_KEY_FILE>.own/`** | made beside the key file | Objects that belong to a person cannot be read. The server refuses to start when the folder is missing |
 
@@ -35,7 +35,7 @@ two would overwrite each other's changes.
 1. **Back up.** The command for a running server is in [host protocol](host-protocol.md) (Storage); for the keys, see
    [personal data](privacy.md) (Backups). A volume is not a backup.
 2. **Check the new app against the one that is live:** `tj check new/app.tj --against live/app.tj`. Adding a field is safe. Renaming or
-   removing one, or changing its type, drops its stored values at the next save, and this check stops on it.
+   removing one drops its stored values at the next save, and changing its type leaves old values of the wrong type. This check stops on all three.
 3. **Once, before real people use it, prove it:** save something, deploy again, and read it back.
 
 Objects without `@server` live only on each person's device. A deploy does not touch them, and the server has no copy.

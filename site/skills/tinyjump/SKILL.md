@@ -169,8 +169,8 @@ cargo tj build path/to/app.tj --linux --out dist/my-app
 1. Put the data folder on a mounted volume or persistent disk. If `TJ_KEY_FILE` is set, keep that file **and** the folder
    `<TJ_KEY_FILE>.own/` too: without them the data cannot be read.
 2. Run one server at a time, and stop the old one before the new one starts (no rolling deploys).
-3. Back up before each deploy, and run `cargo tj check new/app.tj --against live/app.tj`: renaming, removing or retyping
-   a stored field drops its values.
+3. Back up before each deploy, and run `cargo tj check new/app.tj --against live/app.tj`: renaming or removing a
+   stored field drops its values, and changing its type leaves old values of the wrong type.
 4. **Write it in the app's own README or architecture notes**: where the data is, what must be kept, how it is backed up.
    The full guide, with a text to copy, is
    [docs/deploying.md](https://github.com/mindmakr/tinyjump/blob/main/docs/deploying.md).
