@@ -7032,3 +7032,148 @@ fn erasing_a_person_drops_the_failed_messages_that_name_them() {
     let data = store.0 .0.borrow().data.clone();
     assert!(!data.iter().any(|(k, v)| k.starts_with("tj:failed/") && (v.contains("user:ana") || v.contains("secret"))), "{data:?}");
 }
+
+/// The failed messages a store still holds that contain `text`.
+fn messages_with(store: &Flaky, text: &str) -> Vec<String> {
+    store.0 .0.borrow().data.iter().filter(|(k, v)| k.starts_with("tj:") && v.contains(text)).map(|(k, v)| format!("{k} {v}")).collect()
+}
+
+#[test]
+fn erasing_a_person_reaches_a_message_sent_again_and_an_error_that_names_them() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    call_as(&mut rt, 1.0, "Desk/a", "send", json!(["b", "person", "user:ana"]), who("user:bo", &[])).unwrap();
+    rt.handle(2.0, Input::Tick);
+    rt.send_failed("all").unwrap();
+    rt.erase_subject("user:ana", None).unwrap();
+    rt.handle(3.0, Input::Tick);
+    assert_eq!((failed(&rt).len(), messages_with(&store, "user:ana")), (0, vec![]));
+
+    let src = r#"@server @read("anyone") object Job { who: string = ""
+      @allow("anyone") go(w: string) { this.who = w; this.deliver(this, "run") }
+      run() { throw new Error(`no card for ${this.who}`) } }"#;
+    let store = Flaky::default();
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    call_as(&mut rt, 1.0, "Job/j", "go", json!(["user:ana"]), who("user:bo", &[])).unwrap();
+    rt.handle(2.0, Input::Tick);
+    assert!(rt.export_subject("user:ana").unwrap().to_string().contains("no card for"));
+    rt.erase_subject("user:ana", None).unwrap();
+    // Someone else's message stays, without the name.
+    assert_eq!((failed(&rt).len(), messages_with(&store, "card for user:ana")), (1, vec![]));
+    assert!(!rt.failed_messages().to_string().contains("user:ana"));
+}
+
+#[test]
+fn erasing_a_person_drops_a_message_to_their_object_of_a_class_that_is_gone() {
+    let store = Flaky::default();
+    let opts = |now| Options { server: true, render: false, ..Options::new(now, 7) };
+    let v1 = r#"@server @read("owner") object Customer { address: string = ""
+      move(a: string) { throw new Error("bug") } }
+    @server @read("anyone") object Shop { @allow("anyone") go(p: string, a: string) { this.deliver(Customer.get(p), "move", a) } }"#;
+    let mut rt = Runtime::boot(compile(v1).unwrap(), Box::new(store.clone()), opts(0.0)).unwrap().0;
+    for p in ["user:ana", "user:cy"] {
+        call_as(&mut rt, 1.0, "Shop/s", "go", json!([p, format!("street of {p}")]), who("user:bo", &[])).unwrap();
+        rt.handle(2.0, Input::Tick);
+    }
+    let v2 = r#"@server @read("owner") object Client { address: string = "" }"#;
+    let mut rt = Runtime::boot(compile(v2).unwrap(), Box::new(store.clone()), opts(3.0)).unwrap().0;
+    rt.erase_subject("user:ana", None).unwrap();
+    assert_eq!((failed(&rt).len(), messages_with(&store, "user:ana")), (1, vec![]));
+}
+
+#[test]
+fn messages_kept_for_a_legal_hold_go_when_it_ends() {
+    let store = Flaky::default();
+    let src = r#"@server @read("owner") @legalHold("1d") object Invoice { address: string = ""
+      @allow("owner") set(a: string) { this.address = a }
+      move(a: string) { throw new Error("bug") } }
+    @server @read("anyone") object Shop { @allow("anyone") go(p: string, a: string) { this.deliver(Invoice.get(p), "move", a) } }"#;
+    let boot = |now| Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(now, 7) }).unwrap().0;
+    let mut rt = boot(1.0);
+    call_as(&mut rt, 1.0, "Invoice/user:ana", "set", json!(["old street"]), who("user:ana", &[])).unwrap();
+    call_as(&mut rt, 2.0, "Shop/s", "go", json!(["user:ana", "12 Elm Street"]), who("user:bo", &[])).unwrap();
+    rt.handle(3.0, Input::Tick);
+    assert_eq!(rt.erase_subject("user:ana", None).unwrap().held.len(), 1);
+    assert_eq!(failed(&rt).len(), 1, "held with the invoice");
+    // With the object in memory, and after a restart.
+    let saved = store.0 .0.borrow().data.clone();
+    for restart in [false, true] {
+        if restart {
+            store.0 .0.borrow_mut().data = saved.clone();
+            rt = boot(4.0);
+        }
+        let day = 86_400_000.0;
+        let out: Vec<Output> = (0..30).flat_map(|h| rt.handle(day + h as f64 * 3_600_000.0, Input::Tick)).collect();
+        assert!(out.iter().any(|o| matches!(o, Output::Erased { forget: true, .. })));
+        assert_eq!((failed(&rt).len(), messages_with(&store, "Elm Street")), (0, vec![]), "restart: {restart}");
+    }
+}
+
+#[test]
+fn a_failed_message_that_cannot_be_read_stops_nothing_else() {
+    let store = Flaky::default();
+    let src = DESK.replace("object Mine { n: number = 0 }", "object Mine { n: number = 0\n @allow(\"owner\") set() { this.n = 5 } }");
+    let boot = |now| Runtime::boot(compile(&src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, ..Options::new(now, 7) }).unwrap().0;
+    let mut rt = boot(0.0);
+    call_as(&mut rt, 1.0, "Mine/user:ana", "set", json!([]), who("user:ana", &[])).unwrap();
+    for (by, text) in [("user:ana", "hers"), ("user:bo", "his"), ("user:bo", "other")] {
+        call_as(&mut rt, 1.0, "Desk/a", "send", json!(["b", "put", text]), who(by, &[])).unwrap();
+        rt.handle(2.0, Input::Tick);
+    }
+    let key = |text: &str| messages_with(&store, text)[0].split(' ').next().unwrap().to_string();
+    let (hers, his) = (key("hers"), key("\"his\""));
+    let good = store.0 .0.borrow().data[&hers].clone();
+    let put = |k: &str, v: &str| store.0 .0.borrow_mut().data.insert(k.into(), v.into());
+    put(&hers, "torn");
+    // Damaged while the server runs, and from before it started.
+    for restart in [false, true] {
+        if restart {
+            rt = boot(3.0);
+        }
+        assert!(rt.export_subject("user:zed").unwrap().to_string().contains("unreadable"));
+        let (status, e) = rt.erase_subject("user:ana", None).err().unwrap();
+        assert!(status == 503 && e.contains("the erasure was done") && e.contains(hers.trim_start_matches("tj:failed/")), "{e}");
+        assert_eq!(state(&mut rt, 4.0, "Mine/user:ana")["n"], json!(0));
+        assert_eq!((failed(&rt).len(), rt.failed_messages()["unreadable"].as_array().unwrap().len()), (2, 1));
+    }
+    // Restored from a backup, it is found and dropped.
+    put(&hers, &good);
+    rt.erase_subject("user:ana", None).unwrap();
+    assert_eq!(messages_with(&store, "hers"), Vec::<String>::new());
+
+    // The others are sent again; the damaged one is named, and can be dropped.
+    put(&his, "torn");
+    assert_eq!(rt.send_failed("all"), Ok(1));
+    let id = his.trim_start_matches("tj:failed/");
+    assert_eq!(rt.drop_failed(id), Ok(1));
+    assert_eq!((store.0 .0.borrow().data.contains_key(&his), rt.failed_messages()["unreadable"].clone()), (false, json!([])));
+}
+
+#[test]
+fn sending_many_again_leaves_room_for_what_the_app_sends() {
+    let store = Flaky::default();
+    for id in 1..=6000u64 {
+        let m = json!({ "message": { "id": id, "from": "Desk/a", "to": "Desk/b", "method": format!("m{}", id % 7), "args": ["x"] }, "error": "e", "at": 0.0 });
+        store.0 .0.borrow_mut().data.insert(format!("tj:failed/{id}"), m.to_string());
+    }
+    let mut rt = desk(&store, 1.0);
+    assert_eq!(rt.send_failed("all"), Ok(5000));
+    assert_eq!(rt.failed_messages()["total"], json!(1000));
+    call_as(&mut rt, 2.0, "Desk/a", "send", json!(["b", "put", "new"]), who("", &[])).unwrap();
+}
+
+#[test]
+fn a_new_version_lists_the_messages_that_were_part_way() {
+    let store = Flaky::default();
+    let mut rt = desk(&store, 0.0);
+    let mut out = rt.handle(1.0, Input::Call { object: "Desk/a".into(), method: "send".into(), args: vec![json!("b"), json!("late"), json!("one")], reply: Some(1), call: None, caller: who("user:ana", &[]) });
+    out.extend(rt.handle(2.0, Input::Tick));
+    assert_eq!(fetches(&out).len(), 1, "it waits for an answer");
+    let mut next = desk(&store, 3.0);
+    next.take_over(&mut rt);
+    drop(rt);
+    // Saved at once.
+    let next = { drop(next); desk(&store, 4.0) };
+    let list = failed(&next);
+    assert_eq!((list.len(), &list[0]["method"], &list[0]["partly"]), (1, &json!("late"), &json!(true)), "{list:?}");
+}

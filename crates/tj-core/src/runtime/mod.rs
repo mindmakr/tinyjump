@@ -318,6 +318,12 @@ pub struct Runtime {
     failing: Vec<failed::FailedMessage>,
     #[cfg(feature = "server")]
     unlisted: Vec<u64>,
+    /// Failed messages whose records cannot be read: their ids, or the store's names for them.
+    #[cfg(feature = "server")]
+    unread: std::collections::BTreeSet<String>,
+    /// Whether the timer that ends the time of the oldest failed message is set.
+    #[cfg(feature = "server")]
+    failed_timed: bool,
     /// The secret behind `caller_tag`, once read or made.
     secret: Option<Rc<str>>,
     /// Alarms already fired and consumed during the current turn: kept removed even if the
@@ -449,6 +455,10 @@ impl Runtime {
             failing: Vec::new(),
             #[cfg(feature = "server")]
             unlisted: Vec::new(),
+            #[cfg(feature = "server")]
+            unread: std::collections::BTreeSet::new(),
+            #[cfg(feature = "server")]
+            failed_timed: false,
             secret: None,
             consumed_alarms: Vec::new(),
             #[cfg(feature = "server")]

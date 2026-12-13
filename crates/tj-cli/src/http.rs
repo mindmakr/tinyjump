@@ -1393,7 +1393,7 @@ mod tests {
 
         // Failed messages: `observe` lists them, only `maintain` sends them again or drops them.
         assert_eq!(call("GET", "/_tj/messages", Some(&ana), None).0, 403);
-        assert_eq!(call("GET", "/_tj/messages", Some(&obs), None), (200, json!({ "ok": { "total": 0, "messages": [] } })));
+        assert_eq!(call("GET", "/_tj/messages", Some(&obs), None), (200, json!({ "ok": { "total": 0, "messages": [], "unreadable": [] } })));
         for action in ["send", "drop"] {
             let body = json!({ "action": action, "which": "all" });
             assert_eq!(call("POST", "/_tj/messages", Some(&obs), Some(body.clone())).0, 403);

@@ -293,7 +293,7 @@ impl<S: Store> Sealed<S> {
 
 impl<S: Store> Store for Sealed<S> {
     fn load(&mut self, key: &str) -> Result<Option<String>, String> {
-        let name = self.keys.name(key);
+        let name = self.stored_as(key);
         let Some(text) = self.inner.load(&name)? else { return Ok(None) };
         let (inside, value) = self.open(&name, &text)?;
         if inside != key {
@@ -317,7 +317,7 @@ impl<S: Store> Store for Sealed<S> {
     }
 
     fn remove(&mut self, key: &str) -> Result<(), String> {
-        self.inner.remove(&self.keys.name(key))
+        self.inner.remove(&self.stored_as(key))
     }
 
     /// Destroys the object's own key: what was stored for it, copies included, can no longer
@@ -346,8 +346,24 @@ impl<S: Store> Store for Sealed<S> {
         }
     }
 
-    /// Lists by class: `prefix` must start with `Class/`, as the runtime's always do.
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.list(prefix, false)
+    }
+
+    fn keys_and_damaged(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.list(prefix, true)
+    }
+}
+
+impl<S: Store> Sealed<S> {
+    /// `key` is already a stored name when `list` could not open the record.
+    fn stored_as(&self, key: &str) -> String {
+        if is_sealed_name(key) { key.to_string() } else { self.keys.name(key) }
+    }
+
+    /// Lists by class: `prefix` must start with `Class/`, as the runtime's always do. With
+    /// `damaged`, a record that cannot be opened is listed by its stored name.
+    fn list(&mut self, prefix: &str, damaged: bool) -> Result<Vec<String>, String> {
         let (class, _) = prefix.split_once('/').ok_or("a sealed store lists keys by class: the prefix must be `Class/...`")?;
         let mut keys = Vec::new();
         for name in self.inner.keys(&format!("{}.", self.keys.class_name(class)))? {
@@ -359,9 +375,10 @@ impl<S: Store> Store for Sealed<S> {
                     continue;
                 }
             }
-            let (key, _) = self.open(&name, &text)?;
-            if key.starts_with(prefix) {
-                keys.push(key);
+            match self.open(&name, &text) {
+                Ok((key, _)) if key.starts_with(prefix) => keys.push(key),
+                Err(_) if damaged => keys.push(name),
+                opened => _ = opened?,
             }
         }
         keys.sort();
@@ -503,6 +520,32 @@ mod tests {
         let before = s.inner.data.clone();
         s.save("Cart/bo", "{}").unwrap();
         assert_ne!(before, s.inner.data);
+    }
+
+    #[test]
+    fn one_damaged_failed_message_is_named_and_hides_no_other() {
+        let mut s = Sealed::new(MemStore::default(), Box::new(MemStore::default()), keys(""), &[]);
+        for id in [5, 6] {
+            let m = serde_json::json!({ "message": { "id": id, "from": "D/a", "to": "D/b", "method": "run", "args": [] }, "error": "e", "at": 1.0 });
+            s.save(&format!("tj:failed/{id}"), &m.to_string()).unwrap();
+        }
+        let name = s.keys.name("tj:failed/6");
+        let mut env: Json = serde_json::from_str(&s.inner.data[&name]).unwrap();
+        let mut data = unbase64(env["data"].as_str().unwrap()).unwrap();
+        data[5] ^= 1;
+        env["data"] = base64(&data).into();
+        s.inner.data.insert(name.clone(), env.to_string());
+        assert!(s.keys("tj:failed/").is_err(), "elsewhere a damaged record is an error");
+
+        // Through the store a new version is tried out with.
+        let store = Box::new(crate::store::OverlayStore::new(Box::new(s)));
+        let opts = tj_core::Options { server: true, render: false, ..tj_core::Options::new(1.0, 7) };
+        let mut rt = tj_core::Runtime::boot(tj_core::compile("@server @read(\"anyone\") object D { n: number = 0 }").unwrap(), store, opts).unwrap().0;
+        let list = rt.failed_messages();
+        assert_eq!((&list["total"], &list["unreadable"]), (&serde_json::json!(1), &serde_json::json!([name])));
+        assert!(rt.erase_subject("user:ana", None).err().unwrap().1.contains(&name));
+        assert_eq!(rt.drop_failed(&name), Ok(1));
+        assert!(rt.erase_subject("user:ana", None).is_ok());
     }
 
     #[test]

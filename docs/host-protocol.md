@@ -177,12 +177,20 @@ tj messages drop <id>
   that stays, and sending it again starts the method from the top. Make such a method skip what
   is done (`docs/retried-effects.md`).
 - A message to a class or method the app no longer has is listed too, for a version that has it.
-- A call stopped by a crash at an `await` is not listed: nothing knows how it would have ended.
-- **The arguments are not shown,** as they can hold what people wrote.
+- A new version of the app (reload, rollback) ends the calls that wait at an `await`: those of
+  messages are listed. A call stopped by a crash there is not: nothing is left to list it.
+- **The arguments are not shown,** as they can hold what people wrote. The error is: keep what
+  people wrote out of what a method throws.
+- **Sending many again** stops when half of the queue (5,000) is full, so what the app sends
+  meanwhile still fits. Send the rest when those are through.
 - **Bounded:** 1,000 for each method, the oldest dropped first, and 30 days. The log names what is
   dropped. Watch `tj_messages_failed` in `/_tj/metrics`.
-- Erasing a person drops the failed messages they sent, those to their objects, and those whose
-  arguments hold their id as a value or in an object's key (not inside a longer text).
+- Erasing a person drops the messages they sent, failed or waiting, those from or to their objects,
+  and those whose arguments hold their id as a value or in an object's key (not inside a longer
+  text). An error that names them is cleared. Those to an object under `@legalHold` go with it.
+- **One that cannot be read** is named by `tj messages` and stops nothing else. An erasure is
+  carried out but answers `503` while there is one, as it may name the person: restore it from a
+  backup or drop it, then erase again.
 
 ## Foreign-language hosts
 

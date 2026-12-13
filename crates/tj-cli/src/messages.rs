@@ -28,10 +28,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 fn report(list: &Json, now: f64) -> String {
     let messages = list["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
-    if messages.is_empty() {
-        return "no failed messages\n".into();
-    }
+    let unreadable: Vec<&str> = list["unreadable"].as_array().into_iter().flatten().filter_map(Json::as_str).collect();
     let mut out = String::new();
+    if !unreadable.is_empty() {
+        out.push_str(&format!("cannot be read: {}\n    restore them from a backup, or: tj messages drop <id>\n", unreadable.join(", ")));
+    }
+    if messages.is_empty() {
+        return if out.is_empty() { "no failed messages\n".into() } else { out };
+    }
     for m in messages {
         let s = |k: &str| m[k].as_str().unwrap_or_default();
         let minutes = ((now - m["at"].as_f64().unwrap_or(now)) / 60_000.0).max(0.0) as u64;
@@ -53,6 +57,8 @@ mod tests {
     #[test]
     fn the_report_names_each_message_and_what_to_do() {
         assert_eq!(report(&json!({ "total": 0, "messages": [] }), 0.0), "no failed messages\n");
+        let text = report(&json!({ "total": 0, "messages": [], "unreadable": ["6"] }), 0.0);
+        assert!(text.starts_with("cannot be read: 6\n") && text.contains("tj messages drop"), "{text}");
         let m = json!({ "id": "7", "from": "Ask/a1", "to": "Job/j1", "method": "answered", "error": "boom", "at": 60_000.0, "partly": true });
         let text = report(&json!({ "total": 3, "messages": [m] }), 180_000.0);
         assert!(text.starts_with("7  Job/j1.answered  from Ask/a1  2 min ago  (failed part way") && text.contains("boom\nthe latest 1 of 3\n") && text.contains("tj messages send"), "{text}");

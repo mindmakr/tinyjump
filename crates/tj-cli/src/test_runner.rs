@@ -72,6 +72,9 @@ impl Store for SharedStore {
     fn keys(&mut self, prefix: &str) -> Result<Vec<String>, String> {
         self.0.borrow_mut().keys(prefix)
     }
+    fn keys_and_damaged(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.borrow_mut().keys_and_damaged(prefix)
+    }
     fn remove(&mut self, key: &str) -> Result<(), String> {
         self.0.borrow_mut().remove(key)
     }

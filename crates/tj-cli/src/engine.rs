@@ -836,8 +836,7 @@ fn run(
                         if let Ok(mut s) = live_source.lock() {
                             *s = source;
                         }
-                        rt = new_rt;
-                        d.on_swap(&mut rt);
+                        d.swap(&mut rt, new_rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -887,8 +886,7 @@ fn run(
                         whiteboard.store(has_wb, Ordering::Relaxed);
                         gfx.store(has_gfx, Ordering::Relaxed);
                         has_frame.store(hf, Ordering::Relaxed);
-                        rt = new_rt;
-                        d.on_swap(&mut rt);
+                        d.swap(&mut rt, new_rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -950,8 +948,7 @@ fn run(
                         whiteboard.store(has_wb, Ordering::Relaxed);
                         gfx.store(has_gfx, Ordering::Relaxed);
                         has_frame.store(hf, Ordering::Relaxed);
-                        rt = new_rt;
-                        d.on_swap(&mut rt);
+                        d.swap(&mut rt, new_rt);
                         if let Ok(mut m) = manifest.lock() {
                             *m = new_manifest;
                         }
@@ -998,8 +995,7 @@ fn run(
                             whiteboard.store(has_wb, Ordering::Relaxed);
                             gfx.store(has_gfx, Ordering::Relaxed);
                             has_frame.store(hf, Ordering::Relaxed);
-                            rt = prev_rt;
-                            d.on_swap(&mut rt);
+                            d.swap(&mut rt, prev_rt);
                             if let Ok(mut m) = manifest.lock() {
                                 *m = prev_manifest;
                             }
@@ -1070,10 +1066,12 @@ fn privacy_effect(rt: &mut Runtime, d: &mut Dispatch, effect: u32, method: &str,
 }
 
 impl Dispatch {
-    /// Runs after every runtime swap: bumps `generation` so stale `EffectDone`s from the old
+    /// Puts the runtime of another version in place: bumps `generation` so stale `EffectDone`s from the old
     /// runtime are ignored, clears uncompleted replies/privacy effects, and closes any SSE
     /// subscribers whose `@read` rules tightened under the new bundle.
-    fn on_swap(&mut self, rt: &mut Runtime) {
+    fn swap(&mut self, rt: &mut Runtime, mut next: Runtime) {
+        next.take_over(rt);
+        *rt = next;
         self.generation += 1;
         self.replies.clear();
         self.privacy.clear();
