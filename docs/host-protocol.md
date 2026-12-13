@@ -102,7 +102,10 @@ their children via the optional `container` view.
 
 The core lays native screens out with CSS flexbox (`crates/tj-core/src/ui/layout.rs`),
 so Android and iOS place things exactly like the web host, whose browser uses the same
-rules. The cycle has three steps:
+rules. The root container is sized to the viewport (`width` × `height`, matching `100dvh`
+on the web) so root `<Scroll>` views and `<Column height="100%">` shells clamp to the
+screen, and direct children of `Scroll` and `List` do not shrink along the scroll axis.
+The cycle has three steps:
 
 1. After applying a `patch`, and whenever the screen size changes, send
    `layout { width, height, rtl }` in points (iOS) or dp (Android). Set `rtl` for
