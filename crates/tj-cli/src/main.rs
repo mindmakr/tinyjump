@@ -823,7 +823,9 @@ fn store_rekey(args: &Args) -> Result<(), String> {
     if args.file.as_deref() != Some(Path::new("rekey")) {
         return Err(usage.into());
     }
-    print!("{}", sealed::rekey(args.data.as_deref().ok_or(usage)?)?);
+    let data = args.data.as_deref().ok_or(usage)?;
+    let _claim = store::claim(data)?;
+    print!("{}", sealed::rekey(data)?);
     Ok(())
 }
 
@@ -881,6 +883,7 @@ fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
     plugins.start_all()?;
     // Checked before anything starts: a folder that mixes plain and sealed records, or a key
     // file that cannot be read, stops the server here.
+    let _claim = store::claim(&data)?;
     let (_, storage) = sealed::open_store(&data, &[])?;
     let flow_errs = if is_bytecode { Vec::new() } else { tj_core::check_remote_flows(&source, &remote_dests) };
     if !flow_errs.is_empty() {
@@ -1083,6 +1086,7 @@ fn serve_embedded(bytecode: &[u8], raw_args: &[String]) -> Result<(), String> {
     };
     let source = tj_core::vm::bytecode::bundle_from_bytes(bytecode);
     let identity = identity::Identity::new(None)?;
+    let _claim = store::claim(&opts.data)?;
     let (_, storage) = sealed::open_store(&opts.data, &[])?;
     let (audit, audit_key) = audit::Audit::start(&opts.data)?;
     let plugins = Arc::new(plugins::Plugins::default());

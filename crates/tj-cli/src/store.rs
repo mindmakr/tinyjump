@@ -244,6 +244,28 @@ impl FileStore {
     }
 }
 
+/// Claims the data folder for this process, until the result is dropped or the process ends,
+/// however it ends. Each server keeps objects in memory, so two on one folder would overwrite
+/// each other's changes. The lock is SQLite's, on a file of its own, as a reload opens the
+/// records again.
+pub fn claim(dir: &Path) -> Result<Connection, String> {
+    let path = dir.join("server.lock");
+    private_dir(dir)
+        .and_then(|()| private_file().append(true).create(true).open(&path))
+        .map_err(|e| format!("cannot open data dir {}: {e}", dir.display()))?;
+    let lock = || -> rusqlite::Result<Connection> {
+        let db = Connection::open(&path)?;
+        // A server that is just stopping gets a moment to finish.
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        db.execute_batch("begin exclusive")?;
+        Ok(db)
+    };
+    lock().map_err(|e| match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => format!("another server is using {}; stop it first, as two would overwrite each other's changes (or give this one its own folder with --data)", dir.display()),
+        _ => format!("{}: {e}", path.display()),
+    })
+}
+
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
@@ -358,6 +380,19 @@ mod tests {
 
     fn some(key: &str, value: &str) -> (String, Option<String>) {
         (key.into(), Some(value.into()))
+    }
+
+    #[test]
+    fn a_data_folder_is_for_one_server_at_a_time() {
+        let dir = folder("claim");
+        let held = claim(&dir).unwrap();
+        let refused = claim(&dir).unwrap_err();
+        assert!(refused.contains("another server is using") && refused.contains("--data"), "{refused}");
+        // A reload opens the records again meanwhile.
+        Database::open(&dir).unwrap().save("Box/a", "1").unwrap();
+        drop(held);
+        drop(claim(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
