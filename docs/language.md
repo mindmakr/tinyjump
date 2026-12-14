@@ -497,7 +497,9 @@ Built-in components, drawn as real native widgets:
 
 | Component | Props | Events | Content |
 |---|---|---|---|
-| `Column`, `Row`, `Scroll` | | | nodes |
+| `Column` | `disabled` | `onPress()` | nodes |
+| `Row` | `disabled`, `wrap` | `onPress()` | nodes |
+| `Scroll` | | | nodes |
 | `Spacer` | | | none |
 | `Text` | `lines` | | text |
 | `Button` | `disabled` | `onPress()` | text |
@@ -517,11 +519,15 @@ Built-in components, drawn as real native widgets:
 | `Light` | `kind`, `position`, `direction`, `intensity` | | none |
 
 Every built-in component also accepts `id` (the automation handle), `key` (list identity),
-`label` (accessibility), and the layout and style props `padding`, `margin`, `gap`,
-`align` (`start|center|end|stretch`), `justify` (`start|center|end|between|around`),
-`grow`, `width`, `height`, `color`, `background`, `radius`, `size` (font), `weight`
-(`"bold"` or `"normal"`) and `border` (a width, or `"2px #ccc"`). Numbers are pixels.
-Colors are `#rgb` or `#rrggbb`. A component may return `null` to show nothing.
+`label` (accessibility), and the layout and style props `padding`, `paddingX`, `paddingY`,
+`margin`, `gap`, `align` (`start|center|end|stretch`), `justify` (`start|center|end|between|around`),
+`grow`, `width`, `minWidth`, `maxWidth`, `height`, `color`, `background`, `radius`,
+`size` (font), `weight` (`"bold"` or `"normal"`), `border` (a width, or `"2px #ccc"`),
+`textAlign` (`"start" | "center" | "end" | "left" | "right"`), `opacity` (`0..1`) and
+`shadow` (`1..3`). Numbers are pixels. `radius` clips child views on Web and Android,
+and on iOS/macOS when `shadow` is not set (on Linux GTK 3 it rounds only the
+background/border). `Column`/`Row` accept `onPress` and `disabled` (with `wrap={true}`
+on `Row`). Colors are `#rgb` or `#rrggbb`. A component may return `null` to show nothing.
 
 - `<Tabs items={["Active", "Done"]} value={tab} onChange={t => ...} />`: native tab bar.
   Each entry in `items` is a string or `{ value, label }`.

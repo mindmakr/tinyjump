@@ -44,6 +44,36 @@ pub const CAIRO_FORMAT_ARGB32: c_int = 0;
 pub const CAIRO_STATUS_SUCCESS: c_int = 0;
 pub const G_FALSE: c_int = 0;
 pub const G_TRUE: c_int = 1;
+pub const GDK_BUTTON_RELEASE_MASK: c_int = 1 << 9;
+pub const GDK_KEY_PRESS_MASK: c_int = 1 << 10;
+pub const GTK_JUSTIFY_LEFT: c_int = 0;
+pub const GTK_JUSTIFY_RIGHT: c_int = 1;
+pub const GTK_JUSTIFY_CENTER: c_int = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GdkEventButton {
+    pub ty: c_int,
+    pub window: *mut c_void,
+    pub send_event: i8,
+    pub time: u32,
+    pub x: c_double,
+    pub y: c_double,
+    pub axes: *mut c_double,
+    pub state: c_uint,
+    pub button: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GdkEventKey {
+    pub ty: c_int,
+    pub window: *mut c_void,
+    pub send_event: i8,
+    pub time: u32,
+    pub state: c_uint,
+    pub keyval: c_uint,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -115,6 +145,7 @@ pub struct Gtk3 {
     pub gtk_fixed_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_fixed_put: unsafe extern "C" fn(*mut GtkFixed, *mut GtkWidget, c_int, c_int),
     pub gtk_fixed_move: unsafe extern "C" fn(*mut GtkFixed, *mut GtkWidget, c_int, c_int),
+    pub gtk_event_box_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_container_add: unsafe extern "C" fn(*mut GtkContainer, *mut GtkWidget),
     pub gtk_container_remove: unsafe extern "C" fn(*mut GtkContainer, *mut GtkWidget),
     pub gtk_scrolled_window_new: unsafe extern "C" fn(*mut GtkAdjustment, *mut GtkAdjustment) -> *mut GtkWidget,
@@ -132,6 +163,7 @@ pub struct Gtk3 {
     pub gtk_label_set_line_wrap_mode: unsafe extern "C" fn(*mut GtkLabel, c_int),
     pub gtk_label_set_lines: unsafe extern "C" fn(*mut GtkLabel, c_int),
     pub gtk_label_set_xalign: unsafe extern "C" fn(*mut GtkLabel, f32),
+    pub gtk_label_set_justify: unsafe extern "C" fn(*mut GtkLabel, c_int),
     pub gtk_button_new_with_label: unsafe extern "C" fn(*const c_char) -> *mut GtkWidget,
     pub gtk_button_set_label: unsafe extern "C" fn(*mut GtkButton, *const c_char),
     pub gtk_entry_new: unsafe extern "C" fn() -> *mut GtkWidget,
@@ -139,6 +171,7 @@ pub struct Gtk3 {
     pub gtk_entry_get_text: unsafe extern "C" fn(*mut GtkEntry) -> *const c_char,
     pub gtk_entry_set_placeholder_text: unsafe extern "C" fn(*mut GtkEntry, *const c_char),
     pub gtk_entry_set_visibility: unsafe extern "C" fn(*mut GtkEntry, c_int),
+    pub gtk_entry_set_alignment: unsafe extern "C" fn(*mut GtkEntry, f32),
     pub gtk_switch_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_switch_set_active: unsafe extern "C" fn(*mut GtkSwitch, c_int),
     pub gtk_toggle_button_new_with_label: unsafe extern "C" fn(*const c_char) -> *mut GtkWidget,
@@ -159,9 +192,14 @@ pub struct Gtk3 {
     pub gtk_widget_show: unsafe extern "C" fn(*mut GtkWidget),
     pub gtk_widget_destroy: unsafe extern "C" fn(*mut GtkWidget),
     pub gtk_widget_set_sensitive: unsafe extern "C" fn(*mut GtkWidget, c_int),
+    pub gtk_widget_set_can_focus: unsafe extern "C" fn(*mut GtkWidget, c_int),
+    pub gtk_widget_add_events: unsafe extern "C" fn(*mut GtkWidget, c_int),
+    pub gtk_widget_set_opacity: unsafe extern "C" fn(*mut GtkWidget, c_double),
     pub gtk_widget_set_direction: unsafe extern "C" fn(*mut GtkWidget, c_int),
     pub gtk_widget_set_name: unsafe extern "C" fn(*mut GtkWidget, *const c_char),
     pub gtk_widget_size_allocate: unsafe extern "C" fn(*mut GtkWidget, *mut GtkAllocation),
+    pub gtk_widget_get_allocated_width: unsafe extern "C" fn(*mut GtkWidget) -> c_int,
+    pub gtk_widget_get_allocated_height: unsafe extern "C" fn(*mut GtkWidget) -> c_int,
     pub gtk_widget_get_style_context: unsafe extern "C" fn(*mut GtkWidget) -> *mut GtkStyleContext,
     pub gtk_widget_draw: unsafe extern "C" fn(*mut GtkWidget, *mut CairoT),
 
@@ -215,6 +253,7 @@ pub fn load() -> Result<&'static Gtk3, String> {
                 gtk_fixed_new: sym(gtk, "gtk_fixed_new")?,
                 gtk_fixed_put: sym(gtk, "gtk_fixed_put")?,
                 gtk_fixed_move: sym(gtk, "gtk_fixed_move")?,
+                gtk_event_box_new: sym(gtk, "gtk_event_box_new")?,
                 gtk_container_add: sym(gtk, "gtk_container_add")?,
                 gtk_container_remove: sym(gtk, "gtk_container_remove")?,
                 gtk_scrolled_window_new: sym(gtk, "gtk_scrolled_window_new")?,
@@ -231,6 +270,7 @@ pub fn load() -> Result<&'static Gtk3, String> {
                 gtk_label_set_line_wrap_mode: sym(gtk, "gtk_label_set_line_wrap_mode")?,
                 gtk_label_set_lines: sym(gtk, "gtk_label_set_lines")?,
                 gtk_label_set_xalign: sym(gtk, "gtk_label_set_xalign")?,
+                gtk_label_set_justify: sym(gtk, "gtk_label_set_justify")?,
                 gtk_button_new_with_label: sym(gtk, "gtk_button_new_with_label")?,
                 gtk_button_set_label: sym(gtk, "gtk_button_set_label")?,
                 gtk_entry_new: sym(gtk, "gtk_entry_new")?,
@@ -238,6 +278,7 @@ pub fn load() -> Result<&'static Gtk3, String> {
                 gtk_entry_get_text: sym(gtk, "gtk_entry_get_text")?,
                 gtk_entry_set_placeholder_text: sym(gtk, "gtk_entry_set_placeholder_text")?,
                 gtk_entry_set_visibility: sym(gtk, "gtk_entry_set_visibility")?,
+                gtk_entry_set_alignment: sym(gtk, "gtk_entry_set_alignment")?,
                 gtk_switch_new: sym(gtk, "gtk_switch_new")?,
                 gtk_switch_set_active: sym(gtk, "gtk_switch_set_active")?,
                 gtk_toggle_button_new_with_label: sym(gtk, "gtk_toggle_button_new_with_label")?,
@@ -257,9 +298,14 @@ pub fn load() -> Result<&'static Gtk3, String> {
                 gtk_widget_show: sym(gtk, "gtk_widget_show")?,
                 gtk_widget_destroy: sym(gtk, "gtk_widget_destroy")?,
                 gtk_widget_set_sensitive: sym(gtk, "gtk_widget_set_sensitive")?,
+                gtk_widget_set_can_focus: sym(gtk, "gtk_widget_set_can_focus")?,
+                gtk_widget_add_events: sym(gtk, "gtk_widget_add_events")?,
+                gtk_widget_set_opacity: sym(gtk, "gtk_widget_set_opacity")?,
                 gtk_widget_set_direction: sym(gtk, "gtk_widget_set_direction")?,
                 gtk_widget_set_name: sym(gtk, "gtk_widget_set_name")?,
                 gtk_widget_size_allocate: sym(gtk, "gtk_widget_size_allocate")?,
+                gtk_widget_get_allocated_width: sym(gtk, "gtk_widget_get_allocated_width")?,
+                gtk_widget_get_allocated_height: sym(gtk, "gtk_widget_get_allocated_height")?,
                 gtk_widget_get_style_context: sym(gtk, "gtk_widget_get_style_context")?,
                 gtk_widget_draw: sym(gtk, "gtk_widget_draw")?,
 

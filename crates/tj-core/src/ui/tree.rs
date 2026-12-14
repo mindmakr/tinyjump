@@ -50,16 +50,58 @@ impl Tree {
 
     /// Finds a node by number, by its `id` prop, or by its visible text or label.
     pub fn find(&self, target: &Target) -> Option<u32> {
-        fn walk<'a>(nodes: &'a [Node], pred: &dyn Fn(&Node) -> bool) -> Option<&'a Node> {
-            nodes.iter().find_map(|n| if pred(n) { Some(n) } else { walk(&n.children, pred) })
+        self.find_for_event(target, "")
+    }
+
+    /// Finds the target node for `event`: for `{ text }` on `"onPress"`, if the text node has no
+    /// `onPress` handler itself, walks up to the nearest ancestor container with `onPress`.
+    pub fn find_for_event(&self, target: &Target, event: &str) -> Option<u32> {
+        fn walk<'a>(nodes: &'a [Node], pred: &dyn Fn(&Node) -> bool, ancestors: &mut Vec<u32>) -> Option<&'a Node> {
+            for n in nodes {
+                if pred(n) {
+                    return Some(n);
+                }
+                ancestors.push(n.id);
+                if let Some(found) = walk(&n.children, pred, ancestors) {
+                    return Some(found);
+                }
+                ancestors.pop();
+            }
+            None
         }
         let prop_is = |n: &Node, key: &str, want: &str| n.props.get(key).and_then(Json::as_str) == Some(want);
+        let mut ancestors = Vec::new();
         let found = match target {
-            Target::Node { node } => walk(&self.roots, &|n| n.id == *node),
-            Target::Id { id } => walk(&self.roots, &|n| prop_is(n, "id", id)),
-            Target::Text { text } => walk(&self.roots, &|n| prop_is(n, "text", text) || prop_is(n, "label", text) || prop_is(n, "placeholder", text)),
-        };
-        found.map(|n| n.id)
+            Target::Node { node } => walk(&self.roots, &|n| n.id == *node, &mut ancestors),
+            Target::Id { id } => walk(&self.roots, &|n| prop_is(n, "id", id), &mut ancestors),
+            Target::Text { text } => walk(&self.roots, &|n| prop_is(n, "text", text) || prop_is(n, "label", text) || prop_is(n, "placeholder", text), &mut ancestors),
+        }?;
+        if matches!(target, Target::Text { .. })
+            && event == "onPress"
+            && !matches!(&*found.kind, "Button" | "Input" | "Toggle" | "Tabs")
+            && self.handler(found.id, event).is_none()
+        {
+            if let Some(&ancestor) = ancestors.iter().rev().find(|&&aid| self.handler(aid, "onPress").is_some()) {
+                return Some(ancestor);
+            }
+        }
+        Some(found.id)
+    }
+
+    /// True if node `id` currently has `disabled: true`.
+    pub fn is_disabled(&self, id: u32) -> bool {
+        fn find_node(nodes: &[Node], id: u32) -> Option<&Node> {
+            for n in nodes {
+                if n.id == id {
+                    return Some(n);
+                }
+                if let Some(found) = find_node(&n.children, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        find_node(&self.roots, id).is_some_and(|n| n.props.get("disabled") == Some(&Json::Bool(true)))
     }
 
     /// The nodes the host currently shows, top level first.
@@ -192,5 +234,38 @@ mod tests {
         let ops = t.update(vec![text(Some("z"), "z"), text(Some("x"), "x")]);
         assert_eq!(ops, vec![PatchOp::Remove { id: 2 }, PatchOp::Children { id: 0, ids: vec![3, 1] }]);
         assert_eq!(t.find(&Target::Text { text: "z".into() }), Some(3));
+    }
+
+    #[test]
+    fn find_for_event_walks_up_to_pressable_row_and_stops_at_inner_button() {
+        let mut t = Tree::default();
+        let row = VNode {
+            kind: Rc::from("Row"),
+            key: None,
+            props: Map::new(),
+            handlers: vec![("onPress".into(), Value::Null)],
+            children: vec![
+                text(None, "Order 12"),
+                VNode {
+                    kind: Rc::from("Button"),
+                    key: None,
+                    props: [("text".to_string(), json!("Cancel"))].into_iter().collect(),
+                    handlers: vec![("onPress".into(), Value::Null)],
+                    children: Vec::new(),
+                },
+                VNode {
+                    kind: Rc::from("Button"),
+                    key: None,
+                    props: [("text".to_string(), json!("NoOp"))].into_iter().collect(),
+                    handlers: Vec::new(),
+                    children: Vec::new(),
+                },
+            ],
+        };
+        t.update(vec![row]);
+        assert_eq!(t.find_for_event(&Target::Text { text: "Order 12".into() }, "onPress"), Some(1));
+        assert_eq!(t.find_for_event(&Target::Text { text: "Cancel".into() }, "onPress"), Some(3));
+        assert_eq!(t.find_for_event(&Target::Text { text: "NoOp".into() }, "onPress"), Some(4));
+        assert_eq!(t.find(&Target::Text { text: "Order 12".into() }), Some(2));
     }
 }

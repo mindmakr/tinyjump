@@ -29,6 +29,11 @@ const CSS = [
   '.tj-button,.tj-input,.tj-toggle{min-height:44px;box-sizing:border-box;font:inherit}',
   '.tj-button{min-width:44px;padding:0 14px}',
   '.tj-input{padding:0 10px}',
+  '.tj-pressable{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;transition:opacity 100ms ease}',
+  '.tj-pressable:active:not([aria-disabled=true]){opacity:0.72}',
+  '.tj-pressable:focus-visible{outline:2px solid var(--tj-accent,#2563eb);outline-offset:2px}',
+  '.tj-pressable[aria-disabled=true]{cursor:default}',
+  '@media (prefers-reduced-motion:reduce){.tj-pressable{transition:none}}',
   // Each text reads in its own script's direction (English stays "3 left" in an Arabic
   // screen) while aligning to the layout's start, like Android and iOS.
   '.tj-text,.tj-input,.tj-toggle span,.tj-input::placeholder{unicode-bidi:plaintext;text-align:left}',
@@ -67,6 +72,11 @@ const ICONS = {
 };
 
 const BUILTIN_KINDS = ['Column', 'Row', 'Scroll', 'Spacer', 'Text', 'Button', 'Input', 'Toggle', 'Image', 'Time', 'Format', 'Tabs', 'Icon', 'List', 'Theme', 'Scene', 'Mesh', 'Camera', 'Light'];
+const SHADOWS = {
+  1: '0 1px 3px rgba(0,0,0,0.12),0 1px 2px rgba(0,0,0,0.08)',
+  2: '0 4px 12px rgba(0,0,0,0.15),0 2px 4px rgba(0,0,0,0.08)',
+  3: '0 10px 24px rgba(0,0,0,0.18),0 4px 8px rgba(0,0,0,0.1)',
+};
 const REGISTRY = new Map();
 const PLUGINS = new Map();
 
@@ -706,6 +716,52 @@ export async function start(opts) {
     return type === 'date' ? iso.slice(0, 10) : iso.replace(' ', 'T');
   }
 
+  function syncPad(el, st) {
+    const p = el.__pad;
+    if (!p) return;
+    const base = p.all !== undefined ? px(p.all) : '';
+    const x = p.x !== undefined ? px(p.x) : base;
+    const y = p.y !== undefined ? px(p.y) : base;
+    st.paddingTop = y;
+    st.paddingBottom = y;
+    st.paddingLeft = x;
+    st.paddingRight = x;
+  }
+
+  function syncOverflow(el, kind) {
+    if (kind === 'Scroll' || kind === 'List') return;
+    el.style.overflow = (el.__lines > 0 || el.__radius > 0) ? 'hidden' : '';
+  }
+
+  function shadowCss(v) {
+    if (v === null || v === undefined) return '';
+    const lvl = Math.round(Number(v));
+    if (!isFinite(lvl) || lvl <= 0) return '';
+    return SHADOWS[Math.min(3, lvl)] || '';
+  }
+
+  function syncPressable(el) {
+    if (!el || !el.__tj) return;
+    const kind = el.__tj.kind;
+    if (kind !== 'Column' && kind !== 'Row') return;
+    const pressable = el.__tj.events.indexOf('onPress') >= 0;
+    el.classList.toggle('tj-pressable', pressable);
+    if (pressable) {
+      el.setAttribute('role', 'button');
+      if (el.__disabled) {
+        el.removeAttribute('tabindex');
+        el.setAttribute('aria-disabled', 'true');
+      } else {
+        el.setAttribute('tabindex', '0');
+        el.removeAttribute('aria-disabled');
+      }
+    } else {
+      el.removeAttribute('role');
+      el.removeAttribute('tabindex');
+      el.removeAttribute('aria-disabled');
+    }
+  }
+
   function setProp(el, kind, k, v) {
     if (el.__gfx3d) return;
     const s = el.style;
@@ -716,20 +772,33 @@ export async function start(opts) {
       switch (k) {
         case 'id': if (none) delete el.dataset.tjId; else el.dataset.tjId = v; break;
         case 'label': if (none) el.removeAttribute('aria-label'); else el.setAttribute('aria-label', v); break;
-        case 'padding': cs.padding = none ? '' : px(v); break;
+        case 'padding': case 'paddingX': case 'paddingY':
+          if (!el.__pad) el.__pad = {};
+          el.__pad[k === 'padding' ? 'all' : (k === 'paddingX' ? 'x' : 'y')] = none ? undefined : v;
+          syncPad(el, cs);
+          break;
         case 'margin': s.margin = none ? '' : px(v); break;
         case 'gap': cs.gap = none ? '' : px(v); break;
         case 'align': cs.alignItems = none ? '' : (ALIGN[v] || v); break;
         case 'justify': cs.justifyContent = none ? '' : (JUSTIFY[v] || v); break;
         case 'grow': s.flexGrow = none ? '' : String(v); break;
         case 'width': s.width = none ? '' : px(v); break;
+        case 'minWidth': s.minWidth = none ? '' : px(v); break;
+        case 'maxWidth': s.maxWidth = none ? '' : px(v); break;
         case 'height': s.height = none ? '' : px(v); break;
         case 'color': s.color = none ? '' : v; break;
         case 'background': s.background = none ? '' : v; break;
-        case 'radius': s.borderRadius = none ? '' : px(v); break;
+        case 'radius':
+          s.borderRadius = none ? '' : px(v);
+          el.__radius = none ? 0 : (parseFloat(v) || 0);
+          syncOverflow(el, kind);
+          break;
         case 'size': s.fontSize = none ? '' : px(v); break;
         case 'weight': s.fontWeight = none ? '' : String(v); break;
         case 'border': s.border = none ? '' : (typeof v === 'number' ? v + 'px solid currentColor' : v); break;
+        case 'textAlign': s.textAlign = none ? '' : String(v); break;
+        case 'opacity': s.opacity = none ? '' : String(Math.max(0, Math.min(1, Number(v)))); break;
+        case 'shadow': s.boxShadow = none ? '' : shadowCss(v); break;
       }
       return;
     }
@@ -804,7 +873,10 @@ export async function start(opts) {
         else if (el.value !== (none ? '' : String(v))) el.value = none ? '' : String(v);
         break;
       case 'placeholder': el.placeholder = none ? '' : v; break;
-      case 'disabled': el.disabled = !!v; break;
+      case 'disabled':
+        el.__disabled = !none && !!v;
+        if ('disabled' in el) el.disabled = el.__disabled;
+        break;
       case 'secure': if (el.tagName === 'INPUT') el.type = v ? 'password' : 'text'; break;
       case 'src': el.src = none ? '' : v; break;
       case 'fit': s.objectFit = none ? '' : v; break;
@@ -812,24 +884,39 @@ export async function start(opts) {
         s.display = none ? '' : '-webkit-box';
         s.webkitLineClamp = none ? '' : String(v);
         s.webkitBoxOrient = none ? '' : 'vertical';
-        s.overflow = none ? '' : 'hidden';
+        el.__lines = none ? 0 : (Number(v) || 0);
+        syncOverflow(el, kind);
         break;
       case 'id': if (none) delete el.dataset.tjId; else el.dataset.tjId = v; break;
       case 'label': if (none) el.removeAttribute('aria-label'); else el.setAttribute('aria-label', v); break;
-      case 'padding': s.padding = none ? '' : px(v); break;
+      case 'padding': case 'paddingX': case 'paddingY':
+        if (!el.__pad) el.__pad = {};
+        el.__pad[k === 'padding' ? 'all' : (k === 'paddingX' ? 'x' : 'y')] = none ? undefined : v;
+        syncPad(el, s);
+        break;
       case 'margin': s.margin = none ? '' : px(v); break;
       case 'gap': s.gap = none ? '' : px(v); break;
       case 'align': s.alignItems = none ? '' : (ALIGN[v] || v); break;
       case 'justify': s.justifyContent = none ? '' : (JUSTIFY[v] || v); break;
       case 'grow': s.flexGrow = none ? '' : String(v); break;
       case 'width': s.width = none ? '' : px(v); break;
+      case 'minWidth': s.minWidth = none ? '' : px(v); break;
+      case 'maxWidth': s.maxWidth = none ? '' : px(v); break;
       case 'height': s.height = none ? '' : px(v); break;
+      case 'wrap': s.flexWrap = !none && v ? 'wrap' : ''; break;
       case 'color': s.color = none ? '' : v; break;
       case 'background': s.background = none ? '' : v; break;
-      case 'radius': s.borderRadius = none ? '' : px(v); break;
+      case 'radius':
+        s.borderRadius = none ? '' : px(v);
+        el.__radius = none ? 0 : (parseFloat(v) || 0);
+        syncOverflow(el, kind);
+        break;
       case 'size': s.fontSize = none ? '' : px(v); break;
       case 'weight': s.fontWeight = none ? '' : String(v); break;
       case 'border': s.border = none ? '' : (typeof v === 'number' ? v + 'px solid currentColor' : v); break;
+      case 'textAlign': s.textAlign = none ? '' : String(v); break;
+      case 'opacity': s.opacity = none ? '' : String(Math.max(0, Math.min(1, Number(v)))); break;
+      case 'shadow': s.boxShadow = none ? '' : shadowCss(v); break;
     }
   }
 
@@ -837,6 +924,26 @@ export async function start(opts) {
     const fire = (event, value) => {
       if (el.__tj.events.indexOf(event) >= 0) send({ type: 'ui', target: { node: id }, event, value });
     };
+    if (kind === 'Column' || kind === 'Row') {
+      el.addEventListener('click', (e) => {
+        if (el.__disabled || el.__tj.events.indexOf('onPress') < 0) return;
+        let cur = e.target;
+        while (cur && cur !== el) {
+          const tag = cur.tagName;
+          if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'A' || tag === 'LABEL') return;
+          if (cur.__tj && cur.__tj.events && cur.__tj.events.indexOf('onPress') >= 0) return;
+          cur = cur.parentNode;
+        }
+        fire('onPress', null);
+      });
+      el.addEventListener('keydown', (e) => {
+        if (el.__disabled || el.__tj.events.indexOf('onPress') < 0 || e.target !== el) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          fire('onPress', null);
+        }
+      });
+    }
     if (kind === 'Button') el.addEventListener('click', () => fire('onPress', null));
     if (kind === 'Input') {
       const value = () => (el.__type && el.__type !== 'text' ? typedValue(el.__type, el.__zone, el.value) : el.value);
@@ -895,6 +1002,7 @@ export async function start(opts) {
         const el = create(op.id, op.kind, op.props);
         el.__tj = { id: op.id, kind: op.kind, events: op.events };
         applyProps(el, op.kind, op.props, true);
+        syncPressable(el);
         listen(el, op.id, op.kind);
         nodes.set(op.id, el);
         break;
@@ -904,6 +1012,7 @@ export async function start(opts) {
         if (!el) break;
         if (op.events) el.__tj.events = op.events;
         applyProps(el, el.__tj.kind, op.props, false);
+        if (op.events || Object.prototype.hasOwnProperty.call(op.props, 'disabled')) syncPressable(el);
         break;
       }
       case 'children': {

@@ -155,8 +155,8 @@ impl Measure for TestMeasure {
         let char_w = (font * 0.58).max(6.0);
         let line_h = (font * 1.35).ceil();
         let pad = num_prop("padding").unwrap_or(0.0);
-        let px = num_prop("px").unwrap_or(pad);
-        let py = num_prop("py").unwrap_or(pad);
+        let px = num_prop("paddingX").unwrap_or(pad);
+        let py = num_prop("paddingY").unwrap_or(pad);
         match kind.as_str() {
             "Text" | "Time" | "Format" => {
                 let formatted;
@@ -1449,5 +1449,29 @@ function App() {
         let multi = layout_findings_multi(app, &[("phone", 390.0, 844.0, false), ("desktop", 900.0, 700.0, false)]).expect("layout_findings_multi");
         assert_eq!(multi.len(), 2);
         assert!(multi.iter().all(|(_, fs)| fs.iter().all(|f| f.severity != Severity::Error)));
+    }
+
+    #[test]
+    fn pressable_row_by_text_and_style_props_work_in_trace() {
+        let app = r#"
+object Ui { picks: number = 0; rowPick() { this.picks += 1 } }
+function App() {
+  const ui = Ui.get("main")
+  return <Column padding={16} gap={8}>
+    <Row onPress={() => ui.rowPick()} paddingX={12} paddingY={10} wrap={true} shadow={1} opacity={0.9}>
+      <Text id="order">Order 12</Text>
+      <Text id="count">{`${ui.picks}`}</Text>
+    </Row>
+  </Column>
+}
+"#;
+        let trace = r#"
+{"do": "boot", "server": false}
+{"do": "ui", "target": "Order 12", "event": "onPress"}
+{"do": "assertScreen", "contains": ["1"]}
+{"do": "assertLayout", "width": 390, "height": 844, "review": true}
+"#;
+        let r = run_trace(Path::new("."), app, "tappable.trace.jsonl", trace, HashMap::new());
+        assert!(r.passed(), "tappable trace failed: {:?}", r.error);
     }
 }

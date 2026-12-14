@@ -15,6 +15,88 @@ class FlippedView: NSView {
     }
 }
 
+/// Container view for Column/Row supporting click, Space/Return, focus ring, accessibility, and opacity feedback.
+final class PressableView: FlippedView {
+    var isPressable = false
+    var isPressDisabled = false
+    var rowLabel: String?
+    var baseOpacity: CGFloat = 1.0
+    var onPress: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { isPressable && !isPressDisabled }
+    override var focusRingType: NSFocusRingType {
+        get { isPressable ? .exterior : .none }
+        set {}
+    }
+    override var focusRingMaskBounds: NSRect { isPressable ? bounds : .zero }
+
+    override func drawFocusRingMask() {
+        if isPressable { bounds.fill() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isPressable && !isPressDisabled else {
+            super.mouseDown(with: event)
+            return
+        }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            alphaValue = baseOpacity * 0.72
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isPressable && !isPressDisabled else {
+            super.mouseUp(with: event)
+            return
+        }
+        alphaValue = baseOpacity
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onPress?()
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if isPressable && !isPressDisabled, event.characters == " " || event.keyCode == 36 || event.keyCode == 76 {
+            onPress?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        isPressable ? .button : super.accessibilityRole()
+    }
+
+    override func accessibilityLabel() -> String? {
+        if let rowLabel, !rowLabel.isEmpty { return rowLabel }
+        var texts: [String] = []
+        func collect(_ v: NSView) {
+            for sub in v.subviews {
+                if let p = sub as? PaddedLabel, !p.field.stringValue.isEmpty {
+                    texts.append(p.field.stringValue)
+                } else if let a = sub.accessibilityLabel(), !a.isEmpty {
+                    texts.append(a)
+                } else {
+                    collect(sub)
+                }
+            }
+        }
+        collect(self)
+        return texts.isEmpty ? super.accessibilityLabel() : texts.joined(separator: ", ")
+    }
+
+    override func isAccessibilityEnabled() -> Bool {
+        isPressable ? !isPressDisabled : super.isAccessibilityEnabled()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isPressable && !isPressDisabled else { return false }
+        onPress?()
+        return true
+    }
+}
+
 /// Turns AppKit control events into runtime UI events for one node.
 final class EventTarget: NSObject, NSTextFieldDelegate {
     let fire: (String, Any) -> Void
@@ -380,8 +462,9 @@ final class Renderer {
                 (n.view as? PaddedLabel)?.field.stringValue = formatNumber(n.props)
             } else if n.kind == "Time" {
                 (n.view as? PaddedLabel)?.field.stringValue = Times.show(n.props, locale: localeId)
-            } else if let input = n.view as? InputView {
-                input.field.alignment = isRtl ? .right : .left
+            }
+            if n.props["textAlign"] != nil || n.view is InputView {
+                realignText(n)
             }
         }
     }
@@ -426,10 +509,14 @@ final class Renderer {
                 n.events = op["events"] as? [String] ?? []
                 nodes[id] = n
                 setProps(n, props, isCreate: true)
+                syncPressable(n)
             case "update":
                 guard let n = nodes[id] else { continue }
+                let hasEvents = op["events"] != nil
                 if let events = op["events"] as? [String] { n.events = events }
-                setProps(n, op["props"] as? [String: Any] ?? [:], isCreate: false)
+                let uProps = op["props"] as? [String: Any] ?? [:]
+                setProps(n, uProps, isCreate: false)
+                if hasEvents || uProps["disabled"] != nil || uProps["label"] != nil { syncPressable(n) }
             case "children":
                 guard let parent = nodes[id], let box = parent.container else { continue }
                 let childNodes = (op["ids"] as? [Int] ?? []).compactMap { nodes[$0] }
@@ -499,9 +586,11 @@ final class Renderer {
         case let icon as IconView:
             s = CGSize(width: icon.iconSize, height: icon.iconSize)
         case let b as NSButton:
-            let pad = CGFloat((n.props["padding"] as? Double) ?? 0)
+            let base = (n.props["padding"] as? Double) ?? 0
+            let px = CGFloat((n.props["paddingX"] as? Double) ?? base)
+            let py = CGFloat((n.props["paddingY"] as? Double) ?? base)
             let fit = b.fittingSize
-            s = CGSize(width: fit.width + pad * 2, height: max(32, fit.height + pad * 2))
+            s = CGSize(width: fit.width + px * 2, height: max(32, fit.height + py * 2))
         default:
             s = n.view.fittingSize
         }
@@ -517,7 +606,10 @@ final class Renderer {
 
     private func create(id: Int, kind: String, props: [String: Any]) -> Node {
         switch kind {
-        case "Column", "Row", "Theme":
+        case "Column", "Row":
+            let box = PressableView()
+            return Node(id: id, kind: kind, view: box, container: box)
+        case "Theme":
             let box = FlippedView()
             return Node(id: id, kind: kind, view: box, container: box)
         case "Scroll":
@@ -658,7 +750,9 @@ final class Renderer {
             }
         }
         if n.kind == "Theme", props.keys.contains(where: { ["mode"].contains($0) }) { applyTheme(n) }
-        if props.keys.contains(where: { ["background", "radius", "border"].contains($0) || (n.kind == "Theme" && ["surface", "mode"].contains($0)) }) { restyle(n) }
+        if props.keys.contains(where: { ["background", "radius", "border", "shadow"].contains($0) || (n.kind == "Theme" && ["surface", "mode"].contains($0)) }) { restyle(n) }
+        if n.nativeComponent == nil, props.keys.contains(where: { ["padding", "paddingX", "paddingY"].contains($0) }) { repad(n) }
+        if n.nativeComponent == nil, props.keys.contains(where: { ["textAlign"].contains($0) }) { realignText(n) }
         if n.nativeComponent == nil, props.keys.contains(where: { ["size", "weight"].contains($0) }) { refont(n) }
     }
 
@@ -724,18 +818,56 @@ final class Renderer {
         case "id":
             view.setAccessibilityIdentifier(v as? String)
         case "label":
-            view.setAccessibilityLabel(v.map { "\($0)" })
+            let lbl = v.map { "\($0)" }
+            (view as? PressableView)?.rowLabel = lbl
+            view.setAccessibilityLabel(lbl)
         case "color":
             let c = v.flatMap { Renderer.color("\($0)") }
             label?.textColor = c ?? .labelColor
             (view as? InputView)?.field.textColor = c ?? .labelColor
             if let b = view as? NSButton { b.contentTintColor = c }
-        case "padding":
-            let p = CGFloat((v as? Double) ?? 0)
-            (view as? PaddedLabel)?.insets = NSEdgeInsets(top: p, left: p, bottom: p, right: p)
+        case "opacity":
+            let alpha = CGFloat(max(0, min(1, (v as? Double) ?? 1)))
+            view.alphaValue = alpha
+            (view as? PressableView)?.baseOpacity = alpha
         default:
             break
         }
+    }
+
+    private func repad(_ n: Node) {
+        let base = (n.props["padding"] as? Double) ?? 0
+        let px = CGFloat((n.props["paddingX"] as? Double) ?? base)
+        let py = CGFloat((n.props["paddingY"] as? Double) ?? base)
+        (n.view as? PaddedLabel)?.insets = NSEdgeInsets(top: py, left: px, bottom: py, right: px)
+    }
+
+    private func realignText(_ n: Node) {
+        let align: NSTextAlignment
+        switch n.props["textAlign"] as? String {
+        case "center": align = .center
+        case "left": align = .left
+        case "right": align = .right
+        case "end": align = rtl ? .left : .right
+        default: align = n.view is InputView ? (rtl ? .right : .left) : .natural
+        }
+        (n.view as? PaddedLabel)?.field.alignment = align
+        (n.view as? ToggleView)?.label.alignment = align
+        (n.view as? InputView)?.field.alignment = align
+    }
+
+    private func syncPressable(_ n: Node) {
+        guard let pv = n.view as? PressableView else { return }
+        let pressable = n.events.contains("onPress")
+        let disabled = (n.props["disabled"] as? Bool) ?? false
+        pv.isPressable = pressable
+        pv.isPressDisabled = disabled
+        let t = n.target ?? target(for: n)
+        pv.onPress = pressable ? { [weak t] in t?.fire("onPress", NSNull()) } : nil
+        if (!pressable || disabled), pv.window?.firstResponder === pv {
+            pv.window?.makeFirstResponder(nil)
+        }
+        pv.noteFocusRingMaskChanged()
     }
 
     private func refont(_ n: Node) {
@@ -763,8 +895,30 @@ final class Renderer {
                 n.view.layer?.backgroundColor = bg?.cgColor
             }
             let radius = CGFloat((n.props["radius"] as? Double) ?? 0)
+            let shadowLvl = Int(((n.props["shadow"] as? Double) ?? 0).rounded())
             n.view.layer?.cornerRadius = radius
-            n.view.layer?.masksToBounds = radius > 0 || n.view is NSImageView
+            n.view.layer?.masksToBounds = (radius > 0 && shadowLvl <= 0) || n.view is NSImageView
+            switch shadowLvl {
+            case 1:
+                n.view.layer?.shadowOpacity = 0.12
+                n.view.layer?.shadowRadius = 3
+                n.view.layer?.shadowOffset = CGSize(width: 0, height: -1)
+                n.view.layer?.shadowColor = NSColor.black.cgColor
+            case 2:
+                n.view.layer?.shadowOpacity = 0.16
+                n.view.layer?.shadowRadius = 8
+                n.view.layer?.shadowOffset = CGSize(width: 0, height: -4)
+                n.view.layer?.shadowColor = NSColor.black.cgColor
+            case 3...:
+                n.view.layer?.shadowOpacity = 0.22
+                n.view.layer?.shadowRadius = 16
+                n.view.layer?.shadowOffset = CGSize(width: 0, height: -8)
+                n.view.layer?.shadowColor = NSColor.black.cgColor
+            default:
+                n.view.layer?.shadowOpacity = 0
+                n.view.layer?.shadowRadius = 0
+                n.view.layer?.shadowOffset = .zero
+            }
             switch n.props["border"] ?? NSNull() {
             case let width as Double:
                 n.view.layer?.borderWidth = CGFloat(width)
