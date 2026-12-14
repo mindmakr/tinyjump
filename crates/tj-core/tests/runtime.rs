@@ -1611,6 +1611,13 @@ fn example(name: &str) -> String {
         .filter(|p| p.extension().is_some_and(|x| x == "tj"))
         .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap()))
         .collect();
+    let locales_dir = dir.join("locales");
+    if let Ok(entries) = std::fs::read_dir(&locales_dir) {
+        for p in entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+            let rel = format!("locales/{}", p.file_name().unwrap().to_string_lossy());
+            files.push((rel, std::fs::read_to_string(&p).unwrap()));
+        }
+    }
     files.sort_by_key(|(n, _)| (n != "app.tj", n.clone()));
     tj_core::modules::bundle(&files)
 }

@@ -159,7 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return try? String(contentsOf: entry, encoding: .utf8)
         }
         let others = paths.filter { $0.hasSuffix(".tj") && $0 != entryName && !$0.hasPrefix(".") }.sorted()
-        let locales = paths.filter { $0.hasPrefix("locales/") && $0.hasSuffix(".json") }.sorted()
+        let locales = paths.filter { $0.hasPrefix("locales/") && $0.hasSuffix(".json") && !$0.dropFirst(8).contains("/") }.sorted()
         let names = [entryName] + others + locales
         let texts = names.compactMap { try? String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8) }
         guard texts.count == names.count else { return nil }
@@ -170,7 +170,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func loadBundledExample(_ example: String) -> String? {
         guard let dir = Bundle.main.resourceURL?.appendingPathComponent("examples/\(example)"),
               let paths = FileManager.default.subpaths(atPath: dir.path) else { return nil }
-        let names = ["app.tj"] + paths.filter { $0.hasSuffix(".tj") && $0 != "app.tj" }.sorted()
+        let others = paths.filter { $0.hasSuffix(".tj") && $0 != "app.tj" }.sorted()
+        let locales = paths.filter { $0.hasPrefix("locales/") && $0.hasSuffix(".json") && !$0.dropFirst(8).contains("/") }.sorted()
+        let names = ["app.tj"] + others + locales
         let texts = names.compactMap { try? String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8) }
         guard texts.count == names.count else { return nil }
         if texts.count == 1 { return texts[0] }

@@ -25,7 +25,7 @@ xcrun --sdk macosx swiftc -O -D DEBUG -parse-as-library -target "$swift_target" 
 
 for dir in examples/*/; do
   name=$(basename "$dir")
-  (cd "$dir" && find . -name '*.tj') | while read -r f; do
+  (cd "$dir" && find . \( -name '*.tj' -o -path './locales/*.json' \)) | while read -r f; do
     mkdir -p "$app/Contents/Resources/examples/$name/$(dirname "$f")"
     cp "$dir/$f" "$app/Contents/Resources/examples/$name/$f"
   done
@@ -142,5 +142,22 @@ expect "$api/_tj/inspect" 'hi mac'
 curl -sf "$api/_tj/screenshot" -o "$out/chat.png"
 "$tj" review --target "$api"
 starts_left draft send
+stop_gui
+
+echo "== macOS inbox: split-pane layout, compose overlay & Arabic RTL"
+rm -rf "$out/inbox-data"
+"$bin" --example inbox --data "$out/inbox-data" --port 4702 &
+gui=$!
+wait_up
+expect "$api/_tj/inspect" 'Q4 release checklist'
+"$tj" review --target "$api"
+input '{"type":"ui","target":{"id":"new-msg-btn"},"event":"onPress"}'
+expect "$api/_tj/inspect" 'New message'
+"$tj" review --target "$api"
+input '{"type":"ui","target":{"id":"compose-cancel"},"event":"onPress"}'
+input '{"type":"locale","locale":"ar"}'
+expect "$api/_tj/inspect" 'البريد'
+curl -sf "$api/_tj/screenshot" -o "$out/inbox.png"
+"$tj" review --target "$api"
 stop_gui
 echo "macOS tests passed"

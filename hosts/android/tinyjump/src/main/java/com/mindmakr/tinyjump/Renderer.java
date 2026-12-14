@@ -555,6 +555,10 @@ final class Renderer {
                         }
                         if (p.theme != null || c.parentTheme != null) propagateTheme(c, p.theme);
                     }
+                    for (int j = p.container.getChildCount() - 1; j >= 0; j--) {
+                        View existing = p.container.getChildAt(j);
+                        if (!domChildren.contains(existing)) p.container.removeViewAt(j);
+                    }
                     for (int j = 0; j < domChildren.size(); j++) {
                         View cv = domChildren.get(j);
                         if (p.container.getChildAt(j) != cv) {
@@ -562,7 +566,6 @@ final class Renderer {
                             p.container.addView(cv, j, cv.getLayoutParams() instanceof Frame ? cv.getLayoutParams() : new Frame());
                         }
                     }
-                    while (p.container.getChildCount() > domChildren.size()) p.container.removeViewAt(p.container.getChildCount() - 1);
                     break;
                 }
                 case "remove": {

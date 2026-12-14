@@ -528,7 +528,7 @@ Every built-in component also accepts `id` (the automation handle), `key` (list 
 `shadow` (`1..3`). Numbers are pixels. `radius` clips child views on Web and Android,
 and on iOS/macOS when `shadow` is not set (on Linux GTK 3 it rounds only the
 background/border). `Column`/`Row` accept `onPress` and `disabled` (with `wrap={true}`
-on `Row`). Colors are `#rgb` or `#rrggbb`. A component may return `null` to show nothing.
+on `Row`). Colors are `#rgb`, `#rrggbb`, or `#rrggbbaa`. A component may return `null` to show nothing.
 
 - `<Tabs items={["Active", "Done"]} value={tab} onChange={t => ...} />`: native tab bar.
   Each entry in `items` is a string or `{ value, label }`.

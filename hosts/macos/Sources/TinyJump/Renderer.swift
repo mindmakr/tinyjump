@@ -656,7 +656,14 @@ final class Renderer {
                         syncOverlayModal(c)
                     }
                 }
-                if box.subviews != views { box.subviews = views }
+                for v in box.subviews where !views.contains(v) { v.removeFromSuperview() }
+                for (i, v) in views.enumerated() where box.subviews.firstIndex(of: v) != i {
+                    if i < box.subviews.count {
+                        box.addSubview(v, positioned: .below, relativeTo: box.subviews[i])
+                    } else {
+                        box.addSubview(v)
+                    }
+                }
                 if parent.themeAppearance != nil || childNodes.contains(where: { $0.parentAppearance != nil }) {
                     for c in childNodes { propagateAppearance(c, inherited: parent.themeAppearance) }
                 }
