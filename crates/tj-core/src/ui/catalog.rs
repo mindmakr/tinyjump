@@ -25,9 +25,10 @@ pub const COMMON_PROPS: &[&str] = &[
 ];
 
 pub const KINDS: &[Kind] = &[
-    Kind { name: "Column", props: &["disabled"], events: &["onPress"], content: Content::Nodes },
-    Kind { name: "Row", props: &["disabled", "wrap"], events: &["onPress"], content: Content::Nodes },
+    Kind { name: "Column", props: &["disabled", "enter"], events: &["onPress"], content: Content::Nodes },
+    Kind { name: "Row", props: &["disabled", "wrap", "enter"], events: &["onPress"], content: Content::Nodes },
     Kind { name: "Scroll", props: &[], events: &[], content: Content::Nodes },
+    Kind { name: "Overlay", props: &["modal", "enter"], events: &["onClose"], content: Content::Nodes },
     Kind { name: "Spacer", props: &[], events: &[], content: Content::None },
     Kind { name: "Text", props: &["lines"], events: &[], content: Content::Text },
     Kind { name: "Button", props: &["disabled"], events: &["onPress"], content: Content::Text },

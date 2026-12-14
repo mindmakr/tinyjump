@@ -7431,3 +7431,117 @@ function App() {
     assert_eq!(f2.y, 14.0); // centered vertically beside 32px-tall c1 on row 1
     assert!(f3.y >= f1.y + f1.h, "3rd chip (120w) must wrap onto next row: f1={f1:?}, f3={f3:?}");
 }
+
+#[test]
+fn overlay_and_enter_transitions_end_to_end() {
+    let src = r##"
+object Ui {
+  showSheet: boolean = false
+  showBanner: boolean = false
+  openSheet() { this.showSheet = true }
+  closeSheet() { this.showSheet = false }
+  showToast() { this.showBanner = true }
+}
+function App() {
+  const ui = Ui.get("main")
+  return <Column width="100%" height="100%" padding={16} gap={12}>
+    <Text>Header</Text>
+    {ui.showSheet ? (
+      <Overlay
+        id="sheet-ov"
+        justify="end"
+        background="rgba(0,0,0,0.4)"
+        enter="sheet"
+        onClose={() => ui.closeSheet()}>
+        <Column id="sheet-card" background="#ffffff" padding={16}>
+          <Text>Sheet body</Text>
+          <Button id="done-btn" onPress={() => ui.closeSheet()}>Done</Button>
+        </Column>
+      </Overlay>
+    ) : null}
+    {ui.showBanner ? (
+      <Overlay id="toast-ov" modal={false} justify="start" align="end" padding={12} enter="fade">
+        <Row id="toast-pill" background="#111827" paddingX={12} paddingY={8}>
+          <Text>Saved</Text>
+        </Row>
+      </Overlay>
+    ) : null}
+    <Button id="open-btn" onPress={() => ui.openSheet()}>Open</Button>
+    <Button id="toast-btn" onPress={() => ui.showToast()}>Toast</Button>
+  </Column>
+}
+"##;
+    let (mut rt, _) = Runtime::boot(compile(src).unwrap(), Box::new(MemStore::default()), Options::new(1.0, 1)).unwrap();
+    struct FixedMeasure;
+    impl tj_core::ui::layout::Measure for FixedMeasure {
+        fn measure(&mut self, _node: u32, _max_width: Option<f32>) -> (f32, f32) {
+            (60.0, 20.0)
+        }
+    }
+    rt.set_measure(Box::new(FixedMeasure));
+
+    let l1 = rt.handle(1.0, Input::Layout { width: 400.0, height: 700.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    let frames1 = l1.iter().find_map(|o| match o { Output::Frames { frames } => Some(frames), _ => None }).expect("frames");
+    let snap1 = rt.inspect();
+    let open_btn_id = snap1["tree"][0]["children"][1]["id"].as_u64().unwrap() as u32;
+    let open_y_before = frames1.iter().find(|f| f.id == open_btn_id).unwrap().y;
+
+    // Open modal sheet Overlay: parent Column children after Overlay stay at the exact same y.
+    let open_out = rt.handle(2.0, Input::Ui { target: tj_core::Target::Id { id: "open-btn".into() }, event: "onPress".into(), value: Json::Null, reply: Some(1) });
+    assert!(reply(&open_out).is_ok());
+    let has_sheet_props = open_out.iter().any(|o| {
+        matches!(o, Output::Patch { ops } if ops.iter().any(|op| {
+            matches!(op, tj_core::PatchOp::Create { kind, props, events, .. }
+                if kind == "Overlay"
+                && props.get("enter").and_then(|v| v.as_str()) == Some("sheet")
+                && events.iter().any(|e| e == "onClose"))
+        }))
+    });
+    assert!(has_sheet_props, "expected Overlay create with enter=sheet and onClose: {open_out:?}");
+
+    let l2 = rt.handle(3.0, Input::Layout { width: 400.0, height: 700.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    let frames2 = l2.iter().find_map(|o| match o { Output::Frames { frames } => Some(frames), _ => None }).expect("frames2");
+    let snap2 = rt.inspect();
+    let ov_node = &snap2["tree"][0]["children"][1];
+    assert_eq!(ov_node["kind"], "Overlay");
+    let ov_id = ov_node["id"].as_u64().unwrap() as u32;
+    let card_id = ov_node["children"][0]["id"].as_u64().unwrap() as u32;
+    let open_btn_id2 = snap2["tree"][0]["children"][2]["id"].as_u64().unwrap() as u32;
+    let f_ov = frames2.iter().find(|f| f.id == ov_id).unwrap();
+    let f_card = frames2.iter().find(|f| f.id == card_id).unwrap();
+    let open_y_after = frames2.iter().find(|f| f.id == open_btn_id2).unwrap().y;
+    assert_eq!((f_ov.x, f_ov.y, f_ov.w, f_ov.h), (0.0, 0.0, 400.0, 700.0));
+    assert!((f_card.y + f_card.h - 700.0).abs() < 0.5, "justify=end sheet should touch viewport bottom: {f_card:?}");
+    assert_eq!(open_y_before, open_y_after, "Overlay must take zero space in parent flow");
+
+    // Firing onClose unmounts Overlay with child removals preceding the parent Overlay removal.
+    let close_out = rt.handle(4.0, Input::Ui { target: tj_core::Target::Id { id: "sheet-ov".into() }, event: "onClose".into(), value: Json::Null, reply: Some(2) });
+    assert!(reply(&close_out).is_ok());
+    let patch_ops = close_out
+        .iter()
+        .find_map(|o| match o { Output::Patch { ops } => Some(ops), _ => None })
+        .expect("close patch");
+    let remove_order: Vec<u32> = patch_ops
+        .iter()
+        .filter_map(|op| match op {
+            tj_core::PatchOp::Remove { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let pos_card = remove_order.iter().position(|&id| id == card_id).expect("card removed");
+    let pos_ov = remove_order.iter().position(|&id| id == ov_id).expect("overlay removed");
+    assert!(pos_card < pos_ov, "child removals must precede Overlay removal: {remove_order:?}");
+
+    // Open modal={false} toast Overlay.
+    let toast_out = rt.handle(5.0, Input::Ui { target: tj_core::Target::Id { id: "toast-btn".into() }, event: "onPress".into(), value: Json::Null, reply: Some(3) });
+    assert!(reply(&toast_out).is_ok());
+    let has_nonmodal = toast_out.iter().any(|o| {
+        matches!(o, Output::Patch { ops } if ops.iter().any(|op| {
+            matches!(op, tj_core::PatchOp::Create { kind, props, .. }
+                if kind == "Overlay"
+                && props.get("modal").and_then(|v| v.as_bool()) == Some(false)
+                && props.get("enter").and_then(|v| v.as_str()) == Some("fade"))
+        }))
+    });
+    assert!(has_nonmodal, "expected modal=false enter=fade Overlay: {toast_out:?}");
+}

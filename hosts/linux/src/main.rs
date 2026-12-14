@@ -9,7 +9,7 @@ mod store;
 mod sync;
 
 use automation::AutoReq;
-use gtk3::{cstr, Gtk3, GtkWidget, GTK_WINDOW_TOPLEVEL, G_FALSE};
+use gtk3::{cstr, GdkEventKey, Gtk3, GtkWidget, GTK_WINDOW_TOPLEVEL, G_FALSE, G_TRUE};
 use renderer::SharedRenderer;
 use serde_json::{json, Value as Json};
 use std::cell::RefCell;
@@ -295,6 +295,17 @@ unsafe extern "C" fn on_window_configure(win: *mut GtkWidget, _ev: *mut c_void, 
     G_FALSE
 }
 
+unsafe extern "C" fn on_window_key_press(_win: *mut GtkWidget, event: *mut GdkEventKey, _: *mut c_void) -> c_int {
+    if event.is_null() || (*event).keyval != 0xff1b {
+        return G_FALSE;
+    }
+    let renderer = DRAIN.with(|slot| slot.borrow().as_ref().map(|d| d.state.borrow().renderer.clone_handle()));
+    if renderer.is_some_and(|r| r.handle_escape()) {
+        return G_TRUE;
+    }
+    G_FALSE
+}
+
 fn parse_args() -> HashMap<String, String> {
     let raw: Vec<String> = std::env::args().collect();
     let mut out = HashMap::new();
@@ -487,6 +498,8 @@ fn run() -> Result<(), String> {
         let tx_box = Box::into_raw(Box::new(tx.clone()));
         let sig_cfg = cstr("configure-event");
         (gtk.g_signal_connect_data)(window, sig_cfg.as_ptr(), on_window_configure as *const c_void, tx_box as *mut c_void, Some(free_tx_box), 0);
+        let sig_key = cstr("key-press-event");
+        (gtk.g_signal_connect_data)(window, sig_key.as_ptr(), on_window_key_press as *const c_void, std::ptr::null_mut(), None, 0);
     }
 
     let ui_tx = tx.clone();

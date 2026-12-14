@@ -118,6 +118,7 @@ public final class TinyJump {
         String out = Native.out();
         if (code != 0) throw new IllegalStateException(describeFailure(code, out));
         tj.apply(out);
+        tj.renderer.markBooted();
         byte[] bytes = new byte[32];
         random.nextBytes(bytes);
         StringBuilder hex = new StringBuilder();
@@ -132,6 +133,12 @@ public final class TinyJump {
             throw new IllegalStateException(e);
         }
         return tj;
+    }
+
+    /** Handles Android's back button: closes the topmost modal Overlay and returns true, or false if none. */
+    public boolean handleBack() {
+        assertMain();
+        return renderer.handleBack();
     }
 
     /** Switches the active BCP-47 locale (or "pseudo") and re-renders translations and formatters. */

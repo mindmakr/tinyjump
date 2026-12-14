@@ -23,6 +23,7 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
@@ -70,7 +71,7 @@ final class Renderer {
     }
 
     /** A container that places children exactly at their frames. */
-    static final class FrameBox extends ViewGroup {
+    static class FrameBox extends ViewGroup {
         /** Content size in pixels when this box scrolls; 0 otherwise. */
         int contentWidth;
         int contentHeight;
@@ -120,6 +121,36 @@ final class Renderer {
         @Override
         protected LayoutParams generateLayoutParams(LayoutParams p) {
             return new Frame();
+        }
+    }
+
+    /** Full-screen overlay box: passes backdrop touches through when non-modal, closes modal overlays on outside taps. */
+    static final class OverlayBox extends FrameBox {
+        boolean modal = true;
+        boolean exiting = false;
+        Runnable onBackdrop;
+
+        OverlayBox(Context c) {
+            super(c);
+        }
+
+        @Override
+        public boolean dispatchTouchEvent(MotionEvent ev) {
+            return !exiting && super.dispatchTouchEvent(ev);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (!modal || exiting) return false;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) return true;
+            if (action == MotionEvent.ACTION_UP && onBackdrop != null) {
+                if (ev.getX() >= 0 && ev.getY() >= 0 && ev.getX() <= getWidth() && ev.getY() <= getHeight()) {
+                    onBackdrop.run();
+                }
+                return true;
+            }
+            return true;
         }
     }
 
@@ -313,6 +344,7 @@ final class Renderer {
         ViewTreeObserver.OnScrollChangedListener scrollListener;
         int lastScrollExtent = -1;
         final List<Node> children = new ArrayList<>();
+        Node logicalParent;
         ThemeStyle parentTheme;
         ThemeStyle theme;
         Integer defaultTextColor;
@@ -341,7 +373,21 @@ final class Renderer {
     private final float density;
     private final Map<Integer, Node> nodes = new HashMap<>();
     final FrameBox root;
+    final FrameBox overlayLayer;
+    private final List<Node> modalStack = new ArrayList<>();
+    private boolean booted = false;
     private String locale = Locale.getDefault().toLanguageTag();
+
+    void markBooted() {
+        booted = true;
+    }
+
+    boolean handleBack() {
+        if (modalStack.isEmpty()) return false;
+        Node top = modalStack.get(modalStack.size() - 1);
+        if (top.events.contains("onClose")) fire(top, "onClose", JSONObject.NULL);
+        return true;
+    }
 
     String locale() {
         return locale;
@@ -349,7 +395,9 @@ final class Renderer {
 
     void setLocale(String tag) {
         this.locale = (tag == null || tag.trim().isEmpty()) ? Locale.getDefault().toLanguageTag() : tag.trim();
-        root.setLayoutDirection(isRtlLocale(this.locale) ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
+        int dir = isRtlLocale(this.locale) ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR;
+        root.setLayoutDirection(dir);
+        overlayLayer.setLayoutDirection(dir);
         for (Node n : nodes.values()) {
             if ("Format".equals(n.kind) && n.view instanceof TextView) {
                 ((TextView) n.view).setText(formatNumber(n.props));
@@ -407,6 +455,8 @@ final class Renderer {
         this.density = ctx.getResources().getDisplayMetrics().density;
         root = new FrameBox(ctx);
         host.addView(root, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlayLayer = new FrameBox(ctx);
+        host.addView(overlayLayer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         nodes.put(0, new Node(0, "Root", root, root));
     }
 
@@ -416,17 +466,59 @@ final class Renderer {
 
     /** True if the patch changed anything, so the screen needs a new layout. */
     boolean apply(JSONArray ops) throws JSONException {
+        boolean animate = booted && !reducedMotion();
+        List<Node> exiting = new ArrayList<>();
+        java.util.Set<Integer> exitingSkip = new java.util.HashSet<>();
+        java.util.Set<Integer> prependedSkip = new java.util.HashSet<>();
+        List<Node> pendingEnters = new ArrayList<>();
+        if (animate) {
+            java.util.Set<Integer> removedIds = new java.util.HashSet<>();
+            for (int i = 0; i < ops.length(); i++) {
+                JSONObject op = ops.getJSONObject(i);
+                if ("remove".equals(op.getString("op"))) removedIds.add(op.getInt("id"));
+            }
+            for (int i = 0; i < ops.length(); i++) {
+                JSONObject op = ops.getJSONObject(i);
+                if ("remove".equals(op.getString("op"))) {
+                    Node n = nodes.get(op.getInt("id"));
+                    if (n != null && "Overlay".equals(n.kind) && isValidEnter(n.props.optString("enter", ""))) {
+                        exiting.add(n);
+                        collectSubtreeIds(n, removedIds, exitingSkip);
+                    }
+                } else if ("children".equals(op.getString("op"))) {
+                    Node p = nodes.get(op.getInt("id"));
+                    if (p != null && "List".equals(p.kind) && !p.children.isEmpty()) {
+                        JSONArray ids = op.getJSONArray("ids");
+                        if (ids.length() > p.children.size()) {
+                            int firstId = p.children.get(0).id;
+                            for (int j = 0; j < ids.length(); j++) {
+                                if (ids.getInt(j) == firstId) {
+                                    for (int k = 0; k < j; k++) prependedSkip.add(ids.getInt(k));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (int i = 0; i < ops.length(); i++) {
             JSONObject op = ops.getJSONObject(i);
             int id = op.getInt("id");
             switch (op.getString("op")) {
                 case "create": {
                     JSONObject props = op.getJSONObject("props");
-                    Node n = create(id, op.getString("kind"), props);
+                    String kind = op.getString("kind");
+                    Node n = create(id, kind, props);
                     n.events = strings(op.getJSONArray("events"));
                     nodes.put(id, n);
                     setProps(n, props, true);
                     syncPressable(n);
+                    if ("Overlay".equals(kind)) syncOverlayModal(n);
+                    if (animate && ("Column".equals(kind) || "Row".equals(kind) || "Overlay".equals(kind))
+                            && isValidEnter(props.optString("enter", ""))) {
+                        pendingEnters.add(n);
+                    }
                     break;
                 }
                 case "update": {
@@ -437,6 +529,7 @@ final class Renderer {
                     JSONObject uProps = op.getJSONObject("props");
                     setProps(n, uProps, false);
                     if (hasEvents || uProps.has("disabled")) syncPressable(n);
+                    if ("Overlay".equals(n.kind) && uProps.has("modal")) syncOverlayModal(n);
                     break;
                 }
                 case "children": {
@@ -445,27 +538,47 @@ final class Renderer {
                     JSONArray ids = op.getJSONArray("ids");
                     if ("List".equals(p.kind) && ids.length() < p.children.size()) p.lastScrollExtent = -1;
                     p.children.clear();
+                    List<View> domChildren = new ArrayList<>();
                     for (int j = 0; j < ids.length(); j++) {
                         Node c = nodes.get(ids.getInt(j));
                         if (c == null) continue;
+                        c.logicalParent = p;
                         p.children.add(c);
-                        if (p.container.getChildAt(j) != c.view) {
-                            if (c.view.getParent() instanceof ViewGroup) ((ViewGroup) c.view.getParent()).removeView(c.view);
-                            p.container.addView(c.view, j, c.view.getLayoutParams() instanceof Frame ? c.view.getLayoutParams() : new Frame());
+                        if ("Overlay".equals(c.kind)) {
+                            if (c.view.getParent() != overlayLayer) {
+                                if (c.view.getParent() instanceof ViewGroup) ((ViewGroup) c.view.getParent()).removeView(c.view);
+                                overlayLayer.addView(c.view, c.view.getLayoutParams() instanceof Frame ? c.view.getLayoutParams() : new Frame());
+                            }
+                            syncOverlayModal(c);
+                        } else {
+                            domChildren.add(c.view);
                         }
                         if (p.theme != null || c.parentTheme != null) propagateTheme(c, p.theme);
                     }
-                    while (p.container.getChildCount() > ids.length()) p.container.removeViewAt(p.container.getChildCount() - 1);
+                    for (int j = 0; j < domChildren.size(); j++) {
+                        View cv = domChildren.get(j);
+                        if (p.container.getChildAt(j) != cv) {
+                            if (cv.getParent() instanceof ViewGroup) ((ViewGroup) cv.getParent()).removeView(cv);
+                            p.container.addView(cv, j, cv.getLayoutParams() instanceof Frame ? cv.getLayoutParams() : new Frame());
+                        }
+                    }
+                    while (p.container.getChildCount() > domChildren.size()) p.container.removeViewAt(p.container.getChildCount() - 1);
                     break;
                 }
                 case "remove": {
                     Node n = nodes.remove(id);
                     if (n != null) {
+                        if ("Overlay".equals(n.kind)) {
+                            modalStack.remove(n);
+                            syncAccessibilityModal();
+                        }
                         if (n.scrollListener != null && n.view.getViewTreeObserver().isAlive()) {
                             n.view.getViewTreeObserver().removeOnScrollChangedListener(n.scrollListener);
                         }
                         if (n.nativeComponent != null) n.nativeComponent.destroy(n.view);
-                        if (n.view.getParent() instanceof ViewGroup) ((ViewGroup) n.view.getParent()).removeView(n.view);
+                        if (!exitingSkip.contains(id) && n.view.getParent() instanceof ViewGroup) {
+                            ((ViewGroup) n.view.getParent()).removeView(n.view);
+                        }
                     }
                     break;
                 }
@@ -473,7 +586,122 @@ final class Renderer {
                     break;
             }
         }
+        for (Node n : pendingEnters) {
+            if (prependedSkip.contains(n.id)) continue;
+            if (n.logicalParent != null && "Overlay".equals(n.logicalParent.kind)
+                    && "sheet".equals(n.logicalParent.props.optString("enter", ""))) {
+                continue;
+            }
+            n.view.setAlpha(0f);
+            playEnter(n);
+        }
+        for (Node ov : exiting) {
+            playOverlayExit(ov);
+        }
         return ops.length() > 0;
+    }
+
+    private void collectSubtreeIds(Node n, java.util.Set<Integer> removedIds, java.util.Set<Integer> out) {
+        if (removedIds.contains(n.id)) out.add(n.id);
+        for (Node c : n.children) collectSubtreeIds(c, removedIds, out);
+    }
+
+    private void syncOverlayModal(Node n) {
+        if (!(n.view instanceof OverlayBox)) return;
+        boolean modal = !n.props.has("modal") || n.props.optBoolean("modal", true);
+        ((OverlayBox) n.view).modal = modal;
+        if (modal) {
+            if (!modalStack.contains(n)) modalStack.add(n);
+        } else {
+            modalStack.remove(n);
+        }
+        syncAccessibilityModal();
+    }
+
+    private static boolean isValidEnter(String mode) {
+        return "fade".equals(mode) || "rise".equals(mode) || "sheet".equals(mode);
+    }
+
+    private void syncAccessibilityModal() {
+        if (modalStack.isEmpty()) {
+            root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            root.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            return;
+        }
+        root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        root.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        View focused = root.findFocus();
+        if (focused != null) focused.clearFocus();
+        Node top = modalStack.get(modalStack.size() - 1);
+        for (Node ov : modalStack) {
+            boolean isTop = ov == top;
+            ov.view.setImportantForAccessibility(isTop ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            if (ov.view instanceof ViewGroup) {
+                ((ViewGroup) ov.view).setDescendantFocusability(isTop ? ViewGroup.FOCUS_AFTER_DESCENDANTS : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+            }
+        }
+    }
+
+    private void playEnter(final Node n) {
+        final String mode = n.props.optString("enter", "");
+        if (!isValidEnter(mode)) return;
+        final boolean isSheet = "sheet".equals(mode);
+        final long dur = isSheet ? 280L : 200L;
+        final float targetAlpha = n.props.has("opacity") ? Math.max(0f, Math.min(1f, (float) n.props.optDouble("opacity", 1.0))) : 1f;
+        final boolean sheetChildren = "Overlay".equals(n.kind) && isSheet && n.container != null && n.container.getChildCount() > 0;
+        n.view.post(new Runnable() {
+            @Override
+            public void run() {
+                if (n.view.getParent() == null || (n.view instanceof OverlayBox && ((OverlayBox) n.view).exiting)) {
+                    return;
+                }
+                if (sheetChildren) {
+                    n.view.setAlpha(0f);
+                    n.view.animate().alpha(targetAlpha).setDuration(dur).start();
+                    for (int i = 0; i < n.container.getChildCount(); i++) {
+                        final View child = n.container.getChildAt(i);
+                        float h = child.getHeight() > 0 ? child.getHeight() : px(300);
+                        child.setTranslationY(h);
+                        child.animate().translationY(0f).setDuration(dur).start();
+                    }
+                } else {
+                    if ("rise".equals(mode) || isSheet) {
+                        n.view.setTranslationY(px(isSheet ? 24 : 12));
+                    }
+                    n.view.setAlpha(0f);
+                    n.view.animate().alpha(targetAlpha).translationY(0f).setDuration(dur).start();
+                }
+            }
+        });
+    }
+
+    private void playOverlayExit(final Node ov) {
+        if (!(ov.view instanceof OverlayBox)) {
+            overlayLayer.removeView(ov.view);
+            return;
+        }
+        ((OverlayBox) ov.view).exiting = true;
+        ov.view.animate().cancel();
+        final String mode = ov.props.optString("enter", "");
+        final boolean isSheet = "sheet".equals(mode);
+        final long dur = isSheet ? 260L : 180L;
+        final boolean sheetChildren = isSheet && ov.container != null && ov.container.getChildCount() > 0;
+        if (sheetChildren) {
+            for (int i = 0; i < ov.container.getChildCount(); i++) {
+                View child = ov.container.getChildAt(i);
+                child.animate().cancel();
+                float h = child.getHeight() > 0 ? child.getHeight() : px(300);
+                child.animate().translationY(h).setDuration(dur).start();
+            }
+        } else if ("rise".equals(mode) || isSheet) {
+            ov.view.animate().translationY(px(isSheet ? 24 : 12)).setDuration(dur).start();
+        }
+        ov.view.animate().alpha(0f).setDuration(dur).withEndAction(new Runnable() {
+            @Override
+            public void run() {
+                overlayLayer.removeView(ov.view);
+            }
+        }).start();
     }
 
     /** Cleans up mounted custom native views and listeners when {@link TinyJump#stop()} is called. */
@@ -544,6 +772,17 @@ final class Renderer {
             case "Theme": {
                 FrameBox box = new FrameBox(ctx);
                 return new Node(id, kind, box, box);
+            }
+            case "Overlay": {
+                OverlayBox ov = new OverlayBox(ctx);
+                final Node n = new Node(id, kind, ov, ov);
+                ov.onBackdrop = new Runnable() {
+                    @Override
+                    public void run() {
+                        fire(n, "onClose", JSONObject.NULL);
+                    }
+                };
+                return n;
             }
             case "Scroll": {
                 ScrollView scroll = new ScrollView(ctx);
