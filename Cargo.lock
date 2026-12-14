@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "tj-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jni",
  "tj-core",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "tj-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "tj-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -855,14 +855,14 @@ dependencies = [
 
 [[package]]
 name = "tj-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tj-core",
 ]
 
 [[package]]
 name = "tj-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tj-core",
 ]

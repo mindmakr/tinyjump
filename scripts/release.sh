@@ -34,7 +34,7 @@ pack() {
   local dir="$stage/$1" wasm=wasm32-unknown-unknown/small
   mkdir -p "$dir/target/$wasm" "$dir/target/aot/$wasm"
   cp "$2" "$dir/"
-  git archive HEAD hosts/web LICENSE-APACHE LICENSE-MIT NOTICE | tar -x -C "$dir" # never a stray local file
+  git archive HEAD hosts/web LICENSE-APACHE LICENSE-MIT NOTICE THIRD-PARTY-LICENSES.txt | tar -x -C "$dir" # never a stray local file
   cp "target/$wasm/tj_wasm.wasm" "$dir/target/$wasm/"
   cp "target/aot/$wasm/tj_wasm.wasm" "$dir/target/aot/$wasm/"
 }
