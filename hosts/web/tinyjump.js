@@ -966,6 +966,35 @@ export async function start(opts) {
     return input;
   }
 
+  function readLayout() {
+    const w = Math.round(root.clientWidth || window.innerWidth || 0);
+    const h = Math.round(root.clientHeight || window.innerHeight || 0);
+    const rtl = root.getAttribute('dir') === 'rtl';
+    const dark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    const reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const fs = typeof getComputedStyle === 'function' ? parseFloat(getComputedStyle(document.documentElement).fontSize) : 16;
+    const textScale = isFinite(fs) && fs > 0 ? Math.round((fs / 16) * 100) / 100 : 1;
+    return { type: 'layout', width: w, height: h, rtl, dark, reducedMotion, textScale };
+  }
+
+  let lastLayoutKey = '';
+  let layoutRaf = 0;
+
+  function sendLayout(force) {
+    const l = readLayout();
+    const key = [l.width, l.height, l.rtl, l.dark, l.reducedMotion, l.textScale].join('|');
+    if (!force && key === lastLayoutKey) return;
+    lastLayoutKey = key;
+    send(l);
+  }
+
+  function scheduleLayout() {
+    if (layoutRaf) return;
+    const run = () => { layoutRaf = 0; sendLayout(false); };
+    if (typeof requestAnimationFrame === 'function') layoutRaf = requestAnimationFrame(run);
+    else layoutRaf = setTimeout(run, 16);
+  }
+
   function setLocale(locale) {
     activeLocale = locale || (typeof navigator !== 'undefined' && navigator.language) || 'en';
     if (!opts.dir) root.setAttribute('dir', dirForLocale(activeLocale));
@@ -974,6 +1003,7 @@ export async function start(opts) {
       if (el.__time) el.textContent = showTime(el.__time);
     });
     send({ type: 'locale', locale: activeLocale });
+    sendLayout(false);
   }
 
   const api = {
@@ -986,6 +1016,7 @@ export async function start(opts) {
     /** Any protocol input (docs/host-protocol.md): those that take a reply resolve with it. */
     input: (i) => {
       if (i && i.type === 'locale') { setLocale(i.locale); return Promise.resolve(null); }
+      if (i && i.type === 'layout') lastLayoutKey = '';
       if (['call', 'get', 'ui', 'inspect'].indexOf(i.type) >= 0) return request(forAgent(Object.assign({}, i)));
       send(Object.assign({}, i));
       return Promise.resolve(null);
@@ -1029,6 +1060,20 @@ export async function start(opts) {
   // Before any other input, so calls held from the last session are checked against it.
   if (opts.user !== undefined) send({ type: 'identity', user: opts.user || null, roles });
   if (activeLocale && activeLocale.toLowerCase() !== 'en') send({ type: 'locale', locale: activeLocale });
+  sendLayout(true);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', scheduleLayout);
+    if (window.matchMedia) {
+      ['(prefers-color-scheme: dark)', '(prefers-reduced-motion: reduce)'].forEach((q) => {
+        const mq = window.matchMedia(q);
+        if (mq.addEventListener) mq.addEventListener('change', scheduleLayout);
+        else if (mq.addListener) mq.addListener(scheduleLayout);
+      });
+    }
+  }
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(scheduleLayout).observe(root);
+  }
   window.tinyjump = api;
   return api;
 }

@@ -618,7 +618,7 @@ const f = Form.get("profile")
 
 `console.log/warn/error`, `Math.floor/ceil/round/trunc/abs/sign/sqrt/pow/sin/cos/tan/atan2/min/max/random/PI`,
 `JSON.stringify(v, null, 2)/parse`, `Object.keys/values/entries`, `Array.isArray`,
-`Date.now()`, `crypto.randomId/hmac/timingSafeEqual/idempotencyKey`, `String(x)`, `Number(x)`, `parseInt`,
+`Date.now()`, `viewport()`, `crypto.randomId/hmac/timingSafeEqual/idempotencyKey`, `String(x)`, `Number(x)`, `parseInt`,
 `parseFloat`, `encodeURIComponent`, `t(key, params?)`, `fetch`, `Error`.
 
 ### Translations and locales (`t` and `locales/*.json`)
@@ -658,6 +658,19 @@ objects (`zero`, `one`, `two`, `few`, `many`, `other` — `other` is required):
 `Date.now()` may be used anywhere, the UI included. A screen that reads it is drawn again
 at the start of each minute, and whenever something changes, so a slot turns "past" on
 time with no timer in the app.
+
+`viewport()` returns `{ width, height, dark, reducedMotion, textScale }` for device UI:
+- `width` and `height` are logical pixels (CSS px on Web, dp on Android, points on iOS/macOS);
+  on the first render before a host reports a size, it returns `{ width: 0, height: 0, dark: false, reducedMotion: false, textScale: 1 }`.
+- Only screens that called `viewport()` re-render when any field changes, so apps that do
+  not read it pay nothing on resize.
+- Calling `viewport()` in `@server` code is a compile error.
+- Platform notes: Linux reads `dark` from `GTK_THEME` and reports `reducedMotion: false` and `textScale: 1`; macOS reports `textScale: 1`.
+
+```tsx
+const s = viewport()
+return s.width < 768 ? <PhoneShell /> : <DesktopShell />
+```
 
 Times are plain numbers: milliseconds since 1970 in UTC, in fields, JSON and the HTTP API
 alike. Compare them with `<` and subtract them. For the calendar, use `Time`:

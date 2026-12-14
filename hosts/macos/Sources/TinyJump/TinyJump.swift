@@ -73,6 +73,7 @@ public final class TinyJump {
     private var nextReply = 1
     private var wake: DispatchWorkItem?
     private var automation: Automation?
+    private var motionObserver: NSObjectProtocol?
     private var stopped = false
 
     private init(root: NSView, bridge: HostBridge) {
@@ -89,6 +90,13 @@ public final class TinyJump {
         tj.sync = Sync(tj: tj, server: server)
         tj.renderer.tj = tj
         tj.renderer.root.onResize = { [weak tj] in tj?.layout() }
+        tj.motionObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak tj] _ in
+            tj?.layout()
+        }
         let (code, out) = tj.native.boot(source: source, now: now(), seed: UInt64.random(in: 1...UInt64.max))
         guard code == 0 else { throw BootError(description: describeFailure(code, out)) }
         tj.apply(out)
@@ -130,6 +138,10 @@ public final class TinyJump {
 
     public func stop() {
         stopped = true
+        if let obs = motionObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            motionObserver = nil
+        }
         wake?.cancel()
         sync.stop()
         automation?.stop()
@@ -162,7 +174,15 @@ public final class TinyJump {
 
     func layout() {
         guard let size = renderer.viewportSize() else { return }
-        send(["type": "layout", "width": Double(size.width), "height": Double(size.height), "rtl": renderer.rtl])
+        send([
+            "type": "layout",
+            "width": Double(size.width),
+            "height": Double(size.height),
+            "rtl": renderer.rtl,
+            "dark": renderer.isDark,
+            "reducedMotion": renderer.reducedMotion,
+            "textScale": 1.0,
+        ])
     }
 
     static func now() -> Double {

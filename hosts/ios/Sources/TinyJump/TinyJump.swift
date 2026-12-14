@@ -80,6 +80,7 @@ public final class TinyJump {
     private var nextReply = 1
     private var wake: DispatchWorkItem?
     private var automation: Automation?
+    private var observers: [NSObjectProtocol] = []
     private var stopped = false
 
     private init(root: UIView, bridge: HostBridge) {
@@ -95,6 +96,16 @@ public final class TinyJump {
         tj.sync = Sync(tj: tj, server: server)
         tj.renderer.tj = tj
         tj.renderer.root.onResize = { [weak tj] in tj?.layout() }
+        let nc = NotificationCenter.default
+        tj.observers.append(nc.addObserver(forName: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil, queue: .main) { [weak tj] _ in
+            tj?.layout()
+        })
+        tj.observers.append(nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak tj] note in
+            tj?.renderer.updateKeyboard(note)
+        })
+        tj.observers.append(nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak tj] note in
+            tj?.renderer.updateKeyboard(note)
+        })
         // The seed drives Math.random; ids and crypto.randomId() use the `entropy` bytes below.
         // Swift's default random source is the system's secure one.
         let (code, out) = tj.native.boot(source: source, now: now(), seed: UInt64.random(in: 1...UInt64.max))
@@ -145,6 +156,8 @@ public final class TinyJump {
 
     public func stop() {
         stopped = true
+        for obs in observers { NotificationCenter.default.removeObserver(obs) }
+        observers.removeAll()
         wake?.cancel()
         sync.stop()
         automation?.stop()
@@ -179,7 +192,15 @@ public final class TinyJump {
     /// Asks the core to lay the screen out at the root's current size, mirrored for RTL locales.
     func layout() {
         guard let size = renderer.viewportSize() else { return }
-        send(["type": "layout", "width": Double(size.width), "height": Double(size.height), "rtl": renderer.rtl])
+        send([
+            "type": "layout",
+            "width": Double(size.width),
+            "height": Double(size.height),
+            "rtl": renderer.rtl,
+            "dark": renderer.isDark,
+            "reducedMotion": renderer.reducedMotion,
+            "textScale": renderer.textScale,
+        ])
     }
 
     static func now() -> Double {

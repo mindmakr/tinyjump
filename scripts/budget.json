@@ -1,10 +1,10 @@
 {
   "files": {
-    "target/wasm32-unknown-unknown/small/tj_wasm.wasm": 882,
-    "target/aarch64-linux-android/small/libtj_android.so": 1134,
-    "target/armv7-linux-androideabi/small/libtj_android.so": 811,
-    "target/i686-linux-android/small/libtj_android.so": 1353,
-    "target/x86_64-linux-android/small/libtj_android.so": 1339,
+    "target/wasm32-unknown-unknown/small/tj_wasm.wasm": 885,
+    "target/aarch64-linux-android/small/libtj_android.so": 1137,
+    "target/armv7-linux-androideabi/small/libtj_android.so": 813,
+    "target/i686-linux-android/small/libtj_android.so": 1356,
+    "target/x86_64-linux-android/small/libtj_android.so": 1344,
     "target/release/tj": 12215
   },
   "apps": {

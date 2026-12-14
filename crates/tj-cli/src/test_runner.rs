@@ -316,6 +316,7 @@ struct Harness {
     plugins: HashMap<String, FakePlugin>,
     http_mocks: Vec<HttpMock>,
     last_errors: Vec<String>,
+    last_patched: bool,
 }
 
 impl Harness {
@@ -345,6 +346,7 @@ impl Harness {
             plugins: cli_plugins,
             http_mocks: Vec::new(),
             last_errors: Vec::new(),
+            last_patched: false,
         }
     }
 
@@ -407,6 +409,7 @@ impl Harness {
     /// Processes runtime outputs, performing scripted plugin, HTTP and `tj:privacy` effects
     /// in-memory until no new effects are pending.
     fn pump(&mut self, mut out: Vec<Output>, replies: &mut HashMap<u64, CallReply>) -> Result<(), String> {
+        self.last_patched = false;
         let mut rounds = 0;
         while !out.is_empty() {
             rounds += 1;
@@ -423,7 +426,12 @@ impl Harness {
                         };
                         replies.insert(reply, r);
                     }
-                    Output::Patch { ops } => self.apply_patch(&ops),
+                    Output::Patch { ops } => {
+                        if !ops.is_empty() {
+                            self.last_patched = true;
+                        }
+                        self.apply_patch(&ops);
+                    }
                     Output::Frames { frames } => {
                         for f in frames {
                             self.frames.insert(f.id, f);
@@ -661,6 +669,16 @@ impl Harness {
                 self.pump(out, &mut replies)?;
                 Ok(())
             }
+            "layout" => {
+                self.ensure_booted()?;
+                let width = s["width"].as_f64().unwrap_or(390.0) as f32;
+                let height = s["height"].as_f64().unwrap_or(844.0) as f32;
+                let rtl = s["rtl"].as_bool().unwrap_or(false);
+                let dark = s["dark"].as_bool();
+                let reduced_motion = s["reducedMotion"].as_bool();
+                let text_scale = s["textScale"].as_f64();
+                self.layout(width, height, rtl, dark, reduced_motion, text_scale)
+            }
             "frame" => {
                 self.ensure_booted()?;
                 let dt = s["dt"].as_f64().ok_or("\"frame\" step needs numeric \"dt\" (seconds)")?;
@@ -762,9 +780,10 @@ impl Harness {
                 let width = s["width"].as_f64().unwrap_or(390.0) as f32;
                 let height = s["height"].as_f64().unwrap_or(844.0) as f32;
                 let rtl = s["rtl"].as_bool().unwrap_or(false);
-                let out = self.rt.as_mut().expect("booted").handle(self.now, Input::Layout { width, height, rtl });
-                let mut replies = HashMap::new();
-                self.pump(out, &mut replies)?;
+                let dark = s["dark"].as_bool();
+                let reduced_motion = s["reducedMotion"].as_bool();
+                let text_scale = s["textScale"].as_f64();
+                self.layout(width, height, rtl, dark, reduced_motion, text_scale)?;
                 let mut snap = self.inspect_snapshot()?;
                 snap["viewport"] = json!({ "w": width, "h": height });
                 attach_bounds(&mut snap["tree"], &self.frames, 0.0, 0.0);
@@ -809,8 +828,20 @@ impl Harness {
                     .ok_or_else(|| format!("inspect did not contain loaded object {object:?}"))?;
                 check_value(&format!("inspect {object}"), &found, s, self.shadow)
             }
-            other => Err(format!("unknown trace action {other:?}; expected boot, as, plugin, http, call, get, ui, locale, tick, privacy, assertScreen, assertLayout, assertMetrics or assertInspect")),
+            other => Err(format!("unknown trace action {other:?}; expected boot, as, plugin, http, call, get, ui, locale, layout, tick, privacy, assertScreen, assertLayout, assertMetrics or assertInspect")),
         }
+    }
+
+    fn layout(&mut self, width: f32, height: f32, rtl: bool, dark: Option<bool>, reduced_motion: Option<bool>, text_scale: Option<f64>) -> Result<(), String> {
+        let input = Input::Layout { width, height, rtl, dark, reduced_motion, text_scale };
+        let out = self.rt.as_mut().expect("booted").handle(self.now, input.clone());
+        let mut replies = HashMap::new();
+        self.pump(out, &mut replies)?;
+        if self.last_patched {
+            let out = self.rt.as_mut().expect("booted").handle(self.now, input);
+            self.pump(out, &mut replies)?;
+        }
+        Ok(())
     }
 }
 
@@ -834,8 +865,7 @@ pub(crate) fn review_locales(source: &str, locales: &[String], width: f32, heigh
         let out = runner.rt.as_mut().expect("booted").handle(runner.now, Input::Locale { locale: locale.clone() });
         let mut replies = HashMap::new();
         runner.pump(out, &mut replies)?;
-        let out = runner.rt.as_mut().expect("booted").handle(runner.now, Input::Layout { width, height, rtl });
-        runner.pump(out, &mut replies)?;
+        runner.layout(width, height, rtl, None, None, None)?;
         let mut snap = runner.inspect_snapshot()?;
         snap["viewport"] = json!({ "w": width, "h": height });
         attach_bounds(&mut snap["tree"], &runner.frames, 0.0, 0.0);
@@ -1032,9 +1062,7 @@ pub fn layout_findings_multi(source: &str, viewports: &[(&'static str, f32, f32,
     h.boot(false)?;
     let mut results = Vec::with_capacity(viewports.len());
     for &(label, width, height, rtl) in viewports {
-        let out = h.rt.as_mut().expect("booted").handle(h.now, Input::Layout { width, height, rtl });
-        let mut replies = HashMap::new();
-        h.pump(out, &mut replies)?;
+        h.layout(width, height, rtl, None, None, None)?;
         let mut snap = h.inspect_snapshot()?;
         snap["viewport"] = json!({ "w": width, "h": height });
         attach_bounds(&mut snap["tree"], &h.frames, 0.0, 0.0);
@@ -1381,5 +1409,45 @@ function App() {
         let tight_runs = review_locales(&tight_bundle, &["en".into(), "pseudo".into()], 390.0, 844.0).expect("tight review");
         assert!(!tight_runs[0].findings.iter().any(|f| f.check == "overflow"), "en should fit: {:?}", tight_runs[0].findings);
         assert!(tight_runs[1].findings.iter().any(|f| f.check == "overflow" && f.severity == Severity::Error), "pseudo must overflow: {:?}", tight_runs[1].findings);
+    }
+
+    #[test]
+    fn layout_trace_step_and_combined_server_mode_with_viewport() {
+        let app = r##"
+@server @read("anyone") object Note {
+  text: string = "hi"
+  @allow("anyone") ping(): string { return this.text }
+}
+function App() {
+  const s = viewport()
+  return s.width < 768 ? (
+    <Column id="phone" padding={16} background={s.dark ? "#111827" : "#ffffff"}>
+      <Text id="info">{`${s.width}x${s.height}:${s.dark}:${s.reducedMotion}:${s.textScale}`}</Text>
+    </Column>
+  ) : (
+    <Row id="desktop" padding={16} background={s.dark ? "#111827" : "#ffffff"}>
+      <Text id="info">{`${s.width}x${s.height}:${s.dark}:${s.reducedMotion}:${s.textScale}`}</Text>
+    </Row>
+  )
+}
+"##;
+        let trace = r#"
+{"do": "boot", "server": true}
+{"do": "layout", "width": 390, "height": 844, "dark": false, "reducedMotion": false, "textScale": 1}
+{"do": "assertScreen", "contains": ["390x844:false:false:1"]}
+{"do": "assertLayout", "width": 390, "height": 844, "review": true}
+{"do": "layout", "width": 800, "height": 600, "dark": true, "reducedMotion": true, "textScale": 1.3}
+{"do": "assertScreen", "contains": ["800x600:true:true:1.3"]}
+{"do": "assertLayout", "width": 800, "height": 600, "review": true}
+{"do": "call", "object": "Note/main", "method": "ping", "as": "user:ana", "expect": "hi"}
+"#;
+        let r = run_trace(Path::new("."), app, "viewport.trace.jsonl", trace, HashMap::new());
+        assert!(r.passed(), "viewport trace failed: {:?}", r.error);
+
+        let runs = review_locales(app, &["en".into()], 390.0, 844.0).expect("review_locales");
+        assert!(runs[0].findings.iter().all(|f| f.severity != Severity::Error));
+        let multi = layout_findings_multi(app, &[("phone", 390.0, 844.0, false), ("desktop", 900.0, 700.0, false)]).expect("layout_findings_multi");
+        assert_eq!(multi.len(), 2);
+        assert!(multi.iter().all(|(_, fs)| fs.iter().all(|f| f.severity != Severity::Error)));
     }
 }

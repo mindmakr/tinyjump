@@ -328,7 +328,11 @@ impl Runtime {
     pub(crate) fn defaults(&mut self, class: u16) -> Result<Rc<RefCell<Record>>, Exc> {
         let init = Rc::new(Closure { proto: self.program.objects[class as usize].init, upvals: Vec::new(), this: None });
         let f = self.fiber_for(&Value::Func(init), Vec::new())?;
-        match self.run_sync(f).map_err(|fail| {
+        let prev = self.in_server_init;
+        self.in_server_init = self.program.objects[class as usize].server;
+        let run = self.run_sync(f);
+        self.in_server_init = prev;
+        match run.map_err(|fail| {
             #[cfg(feature = "server")]
             if fail.fault {
                 return Exc::fault(fail.message);

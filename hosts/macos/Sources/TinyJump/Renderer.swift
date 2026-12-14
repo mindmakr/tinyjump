@@ -323,6 +323,11 @@ final class RootView: FlippedView {
             onResize?()
         }
     }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onResize?()
+    }
 }
 
 /// Applies view-tree patches to native AppKit views and places them at the frames
@@ -459,6 +464,8 @@ final class Renderer {
     }
 
     var rtl: Bool { root.userInterfaceLayoutDirection == .rightToLeft }
+    var isDark: Bool { root.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
+    var reducedMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     func frames(_ list: [[String: Any]]) {
         for f in list {

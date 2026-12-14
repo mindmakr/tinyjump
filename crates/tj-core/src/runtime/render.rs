@@ -9,10 +9,11 @@ use serde_json::{json, Map, Value as Json};
 use std::rc::Rc;
 
 impl Runtime {
-    pub(crate) fn render_app(&mut self) {
-        let Some(slot) = self.program.app else { return };
+    pub(crate) fn render_app(&mut self) -> bool {
+        let Some(slot) = self.program.app else { return false };
         let app = self.globals[slot as usize].clone();
         self.read_clock = false;
+        self.read_viewport = false;
         let result = self.fiber_for(&app, Vec::new()).map_err(|e| (e.message(), Vec::new())).and_then(|mut f| {
             f.caller = self.local();
             self.run_sync(f).map_err(|fail| (fail.message, fail.trace))
@@ -34,9 +35,14 @@ impl Runtime {
                 self.metrics.patch_ops += ops.len() as u64;
                 if !ops.is_empty() {
                     self.outputs.push(Output::Patch { ops });
+                    return true;
                 }
+                false
             }
-            Err((message, trace)) => self.outputs.push(Output::Error { message: format!("render: {message}"), trace }),
+            Err((message, trace)) => {
+                self.outputs.push(Output::Error { message: format!("render: {message}"), trace });
+                false
+            }
         }
     }
 

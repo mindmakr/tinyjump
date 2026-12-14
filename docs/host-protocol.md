@@ -42,6 +42,7 @@ host ──Input + now──▶ Runtime ──Vec<Output>──▶ host
 | `entropy` | `bytes`: at least 32 bytes from the platform's secure random source, as hex. Every host sends it right after boot (before `identity`). Each delivery is mixed into the generator behind device ids and `crypto.randomId()`, never replacing it, so known bytes cannot make ids guessable. Until it arrives, `crypto.randomId()` throws | — |
 | `locale` | `locale`: BCP-47 locale tag (e.g. `"en"`, `"ar-SA"`, `"fr"`, or `"pseudo"` for pseudo-localization). Sets the active locale for `t()` and re-renders the UI when it changes. Hosts send their system/browser locale after boot and expose `setLocale(tag)` | — |
 | `frame` | `dt`: finite non-negative seconds since the previous frame (e.g. `0.016`). Runs `@frame` hooks on loaded local device objects and re-renders the view tree (including `<Scene>` patches) | — |
+| `layout` | `width`, `height`, optional `rtl`, `dark`, `reducedMotion`, `textScale`: viewport dimensions (points/dp/CSS px) and display preferences | `frames?` |
 | `tick` | — | — |
 | `inspect` | — | `{ tree, objects, outbox, wake, locale, metrics, stats }` |
 
@@ -107,16 +108,19 @@ on the web) so root `<Scroll>` views and `<Column height="100%">` shells clamp t
 screen, and direct children of `Scroll` and `List` do not shrink along the scroll axis.
 The cycle has three steps:
 
-1. After applying a `patch`, and whenever the screen size changes, send
-   `layout { width, height, rtl }` in points (iOS) or dp (Android). Set `rtl` for
-   right-to-left locales (Arabic, Urdu, Hebrew, Persian): the core mirrors the layout, so
+1. After applying a `patch`, and whenever the screen size or display preferences change, send
+   `layout { width, height, rtl, dark?, reducedMotion?, textScale? }` in points (iOS/macOS),
+   dp (Android), or CSS px (Web, sent at boot and at most once per animation frame). Set `rtl`
+   for right-to-left locales (Arabic, Urdu, Hebrew, Persian): the core mirrors the layout, so
    rows run from the right. Hosts align text to the layout's start, not to the text's own
    script. The web host sets `dir` on its root instead (option `dir`, or the page's
    `dir`, or the browser language), and the browser mirrors.
-2. The core answers with `frames { frames: [{ id, x, y, w, h, content? }] }`. These are
-   only the nodes that moved, positioned relative to their parent. `content` is the
-   scrollable height of a `Scroll` or vertical `List`, or the scrollable width of a
-   horizontal `List`.
+2. If the app read `viewport()` and any field changed, the core re-renders and answers with
+   `patch` *without* `frames`, so the host mounts the new nodes and sends `layout` again.
+   Otherwise the core answers with `frames { frames: [{ id, x, y, w, h, content? }] }` for
+   native hosts. These are only the nodes that moved, positioned relative to their parent.
+   `content` is the scrollable height of a `Scroll` or vertical `List`, or the scrollable
+   width of a horizontal `List`.
 3. While computing, the core calls the host's **measure** callback for leaf widgets (text,
    buttons, inputs, toggles, images). The callback returns the natural size at a maximum
    width. Leaves draw their own padding, so it is included. Round sizes up, so text never

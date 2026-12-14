@@ -2080,7 +2080,11 @@ fn boot_and_extract_inventory(source: &str, width: f32, height: f32) -> Result<S
     let (mut rt, _out) = Runtime::boot(program, Box::new(MemStore::default()), opts).map_err(|e| format!("boot failed: {e}"))?;
     rt.set_measure(Box::new(CompareMeasure));
     let _ = rt.handle(1_800_000_000_000.0, Input::Entropy { bytes: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".into() });
-    let _ = rt.handle(1_800_000_000_000.0, Input::Layout { width, height, rtl: false });
+    let layout = Input::Layout { width, height, rtl: false, dark: None, reduced_motion: None, text_scale: None };
+    let out = rt.handle(1_800_000_000_000.0, layout.clone());
+    if out.iter().any(|o| matches!(o, Output::Patch { ops } if !ops.is_empty())) {
+        let _ = rt.handle(1_800_000_000_000.0, layout);
+    }
     let reply_out = rt.handle(1_800_000_000_000.0, Input::Inspect { reply: Some(1) });
     for o in reply_out {
         if let Output::Reply { ok, error, .. } = o {
