@@ -72,7 +72,7 @@ fn dimension(props: &Map<String, Json>, key: &str) -> Dimension {
     }
 }
 
-fn style(n: &Node, direction: Direction) -> Style {
+fn style(n: &Node, direction: Direction, in_scroll_parent: bool) -> Style {
     let p = &n.props;
     let kind = &*n.kind;
     let axis = scroll_axis(n);
@@ -107,6 +107,9 @@ fn style(n: &Node, direction: Direction) -> Style {
     }
     if let Some(g) = num(p, "grow") {
         s.flex_grow = g;
+    }
+    if in_scroll_parent {
+        s.flex_shrink = 0.0;
     }
     if kind == "Spacer" {
         s.flex_grow = s.flex_grow.max(1.0);
@@ -145,19 +148,18 @@ impl Layout {
         let direction = if rtl { Direction::Rtl } else { Direction::Ltr };
         let mut t: TaffyTree<Leaf> = TaffyTree::new();
         let mut ids: Vec<(NodeId, u32, ScrollAxis)> = Vec::new();
-        let roots: Vec<NodeId> = tree.roots().iter().map(|n| build(&mut t, n, &mut ids, direction)).collect();
-        // Like the web host's root: a full-width column at least as tall as the screen.
+        let roots: Vec<NodeId> = tree.roots().iter().map(|n| build(&mut t, n, &mut ids, direction, false)).collect();
+        // A full-screen column matching the viewport (`100dvh` on the web).
         let root_style = Style {
             direction,
             flex_direction: FlexDirection::Column,
-            size: Size { width: Dimension::length(width), height: Dimension::auto() },
-            min_size: Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(height) },
+            size: Size { width: Dimension::length(width), height: Dimension::length(height) },
             ..Style::default()
         };
         let Ok(root) = t.new_with_children(root_style, &roots) else { return Vec::new() };
 
         let cache = &mut self.cache;
-        let result = t.compute_layout_with_measure(root, Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent }, |input: LayoutInput, _, leaf: Option<&mut Leaf>, style| -> LayoutOutput {
+        let result = t.compute_layout_with_measure(root, Size { width: AvailableSpace::Definite(width), height: AvailableSpace::Definite(height) }, |input: LayoutInput, _, leaf: Option<&mut Leaf>, style| -> LayoutOutput {
             compute_leaf_layout(input, style, |_, _| 0.0, |known, available| {
                 let Some(leaf) = leaf.as_deref() else { return Size { width: known.width.unwrap_or(0.0), height: known.height.unwrap_or(0.0) } };
                 if let (Some(w), Some(h)) = (known.width, known.height) {
@@ -230,16 +232,18 @@ impl Layout {
     }
 }
 
-fn build(t: &mut TaffyTree<Leaf>, n: &Node, ids: &mut Vec<(NodeId, u32, ScrollAxis)>, direction: Direction) -> NodeId {
-    let s = style(n, direction);
+fn build(t: &mut TaffyTree<Leaf>, n: &Node, ids: &mut Vec<(NodeId, u32, ScrollAxis)>, direction: Direction, in_scroll_parent: bool) -> NodeId {
+    let axis = scroll_axis(n);
+    let s = style(n, direction, in_scroll_parent);
     let node = if is_measured(n) {
         t.new_leaf_with_context(s, Leaf { id: n.id, props: fingerprint(&n.props) })
     } else {
-        let children: Vec<NodeId> = n.children.iter().map(|c| build(t, c, ids, direction)).collect();
+        let child_in_scroll = axis != ScrollAxis::None;
+        let children: Vec<NodeId> = n.children.iter().map(|c| build(t, c, ids, direction, child_in_scroll)).collect();
         t.new_with_children(s, &children)
     }
     .expect("taffy accepts new nodes");
-    ids.push((node, n.id, scroll_axis(n)));
+    ids.push((node, n.id, axis));
     node
 }
 
@@ -424,5 +428,72 @@ mod tests {
             assert!(child.x >= 0.0 && child.x + child.w <= 148.0 + 0.01, "RTL child frame must be in 0..content: {child:?}");
         }
         assert!(rtl_frames[1].x > rtl_frames[2].x && rtl_frames[2].x > rtl_frames[3].x, "RTL order runs right-to-left: {rtl_frames:?}");
+    }
+
+    #[test]
+    fn root_scroll_clamps_to_viewport_and_scrolls_content() {
+        let items: Vec<VNode> = (0..30).map(|i| v("Column", json!({ "height": 40 }), vec![text(&format!("row {i}"), json!({}))])).collect();
+        let mut tree = Tree::default();
+        tree.update(vec![v("Scroll", json!({ "gap": 4 }), items)]);
+        let mut frames = Layout::default().compute(&tree, 390.0, 844.0, false, &mut Fake(HashMap::new()));
+        frames.sort_by_key(|f| f.id);
+        let scroll = &frames[0];
+        assert_eq!(scroll.h, 844.0, "root Scroll must clamp to viewport height");
+        // 30 * 40 + 29 * 4 = 1316
+        assert_eq!(scroll.content, Some(1316.0), "content height includes all rows and gaps");
+        assert_eq!(frames[1].h, 40.0, "children inside Scroll must not shrink below their height");
+        assert_eq!(frames[2].h, 20.0, "Text inside first row keeps its natural height");
+        assert_eq!(frames[3].h, 40.0, "second row keeps its height too");
+    }
+
+    #[test]
+    fn full_height_shell_pins_bottom_bar_with_growing_scroll() {
+        let rows: Vec<VNode> = (0..30).map(|i| text(&format!("row {i}"), json!({}))).collect();
+        let mut texts = HashMap::new();
+        texts.insert(2, "Header".to_string());
+        for i in 0..30 {
+            texts.insert((4 + i) as u32, format!("row {i}"));
+        }
+        texts.insert(34, "Bottom bar".to_string());
+        let mut tree = Tree::default();
+        tree.update(vec![v("Column", json!({ "height": "100%" }), vec![
+            text("Header", json!({})),
+            v("Scroll", json!({ "grow": 1 }), rows),
+            text("Bottom bar", json!({})),
+        ])]);
+        let mut frames = Layout::default().compute(&tree, 390.0, 844.0, false, &mut Fake(texts));
+        frames.sort_by_key(|f| f.id);
+        let root = &frames[0];
+        let header = &frames[1];
+        let scroll = &frames[2];
+        let bottom = &frames[33];
+        assert_eq!(root.h, 844.0);
+        assert_eq!(header.h, 20.0);
+        assert_eq!(bottom.h, 20.0);
+        assert_eq!(bottom.y + bottom.h, 844.0, "bottom bar must sit at the bottom of the screen");
+        assert_eq!(scroll.h, 804.0, "growing Scroll fills the remaining space between header and bottom bar");
+        assert_eq!(scroll.content, Some(600.0), "Scroll still reports content height");
+
+        // Also check when content overflows the Scroll (e.g. 50 rows = 1000px > 804px).
+        let many_rows: Vec<VNode> = (0..50).map(|i| text(&format!("row {i}"), json!({}))).collect();
+        let mut many_texts = HashMap::new();
+        many_texts.insert(2, "Header".to_string());
+        for i in 0..50 {
+            many_texts.insert((4 + i) as u32, format!("row {i}"));
+        }
+        many_texts.insert(54, "Bottom bar".to_string());
+        let mut tree2 = Tree::default();
+        tree2.update(vec![v("Column", json!({ "height": "100%" }), vec![
+            text("Header", json!({})),
+            v("Scroll", json!({ "grow": 1 }), many_rows),
+            text("Bottom bar", json!({})),
+        ])]);
+        let mut frames2 = Layout::default().compute(&tree2, 390.0, 844.0, false, &mut Fake(many_texts));
+        frames2.sort_by_key(|f| f.id);
+        let scroll2 = &frames2[2];
+        let bottom2 = &frames2[53];
+        assert_eq!(bottom2.y + bottom2.h, 844.0, "bottom bar stays pinned on screen when Scroll overflows");
+        assert_eq!(scroll2.h, 804.0);
+        assert_eq!(scroll2.content, Some(1000.0));
     }
 }

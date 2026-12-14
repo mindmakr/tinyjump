@@ -532,6 +532,13 @@ Colors are `#rgb` or `#rrggbb`. A component may return `null` to show nothing.
 - `<List itemHeight={56} horizontal={false} onEndReached={() => ...}>…</List>`: scrollable
   long-list container (vertical by default, or horizontal when `horizontal={true}`). Fires
   `onEndReached` once per content extent when scrolled near the end.
+- **Full-screen scrolling:** a root `<Scroll>` clamps to the viewport and scrolls when
+  its content is taller than the screen (add `height="100%"` if short content or a
+  background should fill the screen). For a fixed header or footer with a scrolling middle,
+  use `<Column height="100%">` (or `<Theme height="100%">` when wrapping in a theme) at
+  the root with `<Scroll grow={1}>` inside (do not use `<Column grow={1}>` as the root
+  shell). On native hosts, tall content outside a `<Scroll>` is clipped at the bottom of
+  the screen and flagged as an error by `tj review`.
 - `<Theme mode="light" | "dark" | "system" accent="#2563eb" surface="#111827" muted="#9ca3af">…</Theme>`:
   applies theme tokens and light/dark appearance to a subtree.
 - `<Native name="MapView" lat={51.5} lng={-0.1} onSelect={id => ...} />`: mounts a custom
