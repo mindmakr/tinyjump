@@ -506,7 +506,7 @@ final class Renderer {
             if !v.isHidden && v.acceptsFirstResponder && v.canBecomeKeyView { out.append(v) }
             for sub in v.subviews { walk(sub) }
         }
-        walk(root)
+        for sub in root.subviews { walk(sub) }
         return out
     }
 

@@ -285,7 +285,7 @@ final class PressableBoxView: UIView {
 }
 
 /// Transparent safe-area container inside an overlay that lets backdrop touches fall through to OverlayContainerView.
-private final class OverlayContentView: UIView {
+final class OverlayContentView: UIView {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         return hit === self ? nil : hit
