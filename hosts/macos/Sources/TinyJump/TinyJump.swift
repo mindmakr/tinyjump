@@ -74,6 +74,7 @@ public final class TinyJump {
     private var wake: DispatchWorkItem?
     private var automation: Automation?
     private var motionObserver: NSObjectProtocol?
+    private var keyMonitor: Any?
     private var stopped = false
 
     private init(root: NSView, bridge: HostBridge) {
@@ -100,6 +101,13 @@ public final class TinyJump {
         let (code, out) = tj.native.boot(source: source, now: now(), seed: UInt64.random(in: 1...UInt64.max))
         guard code == 0 else { throw BootError(description: describeFailure(code, out)) }
         tj.apply(out)
+        tj.renderer.markBooted()
+        tj.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak tj] event in
+            guard let tj = tj, event.window === tj.renderer.root.window else { return event }
+            if event.keyCode == 53 && tj.renderer.handleEscape() { return nil }
+            if event.keyCode == 48 && tj.renderer.handleModalTab(reverse: event.modifierFlags.contains(.shift)) { return nil }
+            return event
+        }
         let bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
         tj.send(["type": "entropy", "bytes": bytes.map { String(format: "%02x", $0) }.joined()])
         if !tj.renderer.localeId.isEmpty && tj.renderer.localeId.lowercased() != "en" {
@@ -141,6 +149,10 @@ public final class TinyJump {
         if let obs = motionObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             motionObserver = nil
+        }
+        if let mon = keyMonitor {
+            NSEvent.removeMonitor(mon)
+            keyMonitor = nil
         }
         wake?.cancel()
         sync.stop()

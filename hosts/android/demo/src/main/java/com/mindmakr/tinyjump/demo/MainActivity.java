@@ -72,6 +72,12 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        if (app != null && app.handleBack()) return;
+        super.onBackPressed();
+    }
+
+    @Override
     protected void onDestroy() {
         if (app != null) app.stop();
         super.onDestroy();

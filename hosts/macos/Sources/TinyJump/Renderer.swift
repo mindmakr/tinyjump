@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 /// Top-left flipped container matching tj-core's layout coordinate system.
 class FlippedView: NSView {
@@ -12,6 +13,44 @@ class FlippedView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("not used from storyboards")
+    }
+}
+
+/// Pass-through window-sized host layer stacked above `root` for `<Overlay>` portals.
+final class OverlayLayerView: FlippedView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
+}
+
+/// Portal view for `<Overlay>`: covers root and blocks clicks when modal, passes through when non-modal.
+final class OverlayView: FlippedView {
+    var isModal = true
+    var exiting = false
+    var onBackdrop: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { isModal && !exiting }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if exiting { return nil }
+        if !isModal {
+            for sub in subviews.reversed() {
+                if let hit = sub.hitTest(convert(point, to: sub)) {
+                    return hit
+                }
+            }
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isModal {
+            onBackdrop?()
+        } else {
+            super.mouseDown(with: event)
+        }
     }
 }
 
@@ -426,6 +465,9 @@ final class Renderer {
         var imageRequestId: Int = 0
         var lastScrollExtent: CGFloat = -1
         var children: [Node] = []
+        weak var logicalParent: Node?
+        var parentAppearance: NSAppearance?
+        var themeAppearance: NSAppearance?
         var props: [String: Any] = [:]
         var events: [String] = []
         var quiet = false
@@ -440,14 +482,63 @@ final class Renderer {
 
     weak var tj: TinyJump?
     let root = RootView()
+    private let overlayLayer = OverlayLayerView()
     private var nodes: [Int: Node] = [:]
+    private var modalStack: [Node] = []
+    private var savedFocus: [Int: NSResponder] = [:]
+    private var pendingEnters: [Node] = []
+    private var booted = false
     var localeId: String = Locale.current.identifier.replacingOccurrences(of: "_", with: "-")
+
+    func markBooted() {
+        booted = true
+    }
+
+    func handleEscape() -> Bool {
+        guard let top = modalStack.last, top.events.contains("onClose") else { return false }
+        (top.target ?? target(for: top)).fire("onClose", NSNull())
+        return true
+    }
+
+    private func focusableViews(in root: NSView) -> [NSView] {
+        var out: [NSView] = []
+        func walk(_ v: NSView) {
+            if !v.isHidden && v.acceptsFirstResponder && v.canBecomeKeyView { out.append(v) }
+            for sub in v.subviews { walk(sub) }
+        }
+        for sub in root.subviews { walk(sub) }
+        return out
+    }
+
+    func handleModalTab(reverse: Bool) -> Bool {
+        guard let top = modalStack.last else { return false }
+        let items = focusableViews(in: top.view)
+        guard !items.isEmpty else {
+            root.window?.makeFirstResponder(top.view)
+            return true
+        }
+        let current = (root.window?.firstResponder as? NSView).flatMap { v in
+            items.firstIndex(where: { v === $0 || v.isDescendant(of: $0) })
+        }
+        let nextIdx: Int
+        if let idx = current {
+            nextIdx = reverse ? (idx - 1 + items.count) % items.count : (idx + 1) % items.count
+        } else {
+            nextIdx = reverse ? items.count - 1 : 0
+        }
+        root.window?.makeFirstResponder(items[nextIdx])
+        return true
+    }
 
     init(host: NSView) {
         root.userInterfaceLayoutDirection = host.userInterfaceLayoutDirection
         root.autoresizingMask = [.width, .height]
         root.frame = host.bounds
         host.addSubview(root)
+        overlayLayer.userInterfaceLayoutDirection = host.userInterfaceLayoutDirection
+        overlayLayer.autoresizingMask = [.width, .height]
+        overlayLayer.frame = host.bounds
+        host.addSubview(overlayLayer)
         nodes[0] = Node(id: 0, kind: "Root", view: root, container: root)
     }
 
@@ -456,7 +547,9 @@ final class Renderer {
         localeId = trimmed.isEmpty ? Locale.current.identifier.replacingOccurrences(of: "_", with: "-") : trimmed
         let isRtl = Renderer.isRtlLocale(localeId)
         root.userInterfaceLayoutDirection = isRtl ? .rightToLeft : .leftToRight
+        overlayLayer.userInterfaceLayoutDirection = root.userInterfaceLayoutDirection
         inheritDirection(root)
+        inheritDirection(overlayLayer)
         for n in nodes.values {
             if n.kind == "Format" {
                 (n.view as? PaddedLabel)?.field.stringValue = formatNumber(n.props)
@@ -499,17 +592,47 @@ final class Renderer {
     }
 
     func apply(_ ops: [[String: Any]]) -> Bool {
+        let animate = booted && !reducedMotion
+        var exiting: [Node] = []
+        var exitingSkip = Set<Int>()
+        var prependedSkip = Set<Int>()
+        var localEnters: [Node] = []
+        if animate {
+            var removedIds = Set<Int>()
+            for op in ops where (op["op"] as? String) == "remove" {
+                if let id = op["id"] as? Int { removedIds.insert(id) }
+            }
+            for op in ops {
+                let kindOp = op["op"] as? String ?? ""
+                if kindOp == "remove", let id = op["id"] as? Int, let n = nodes[id], n.kind == "Overlay",
+                   let mode = n.props["enter"] as? String, ["fade", "rise", "sheet"].contains(mode) {
+                    exiting.append(n)
+                    collectSubtreeIds(n, removedIds: removedIds, out: &exitingSkip)
+                } else if kindOp == "children", let id = op["id"] as? Int, let p = nodes[id], p.kind == "List", !p.children.isEmpty {
+                    let ids = op["ids"] as? [Int] ?? []
+                    if ids.count > p.children.count, let firstId = p.children.first?.id, let idx = ids.firstIndex(of: firstId) {
+                        for cid in ids.prefix(idx) { prependedSkip.insert(cid) }
+                    }
+                }
+            }
+        }
         for op in ops {
             guard let id = op["id"] as? Int else { continue }
             switch op["op"] as? String ?? "" {
             case "create":
                 let props = op["props"] as? [String: Any] ?? [:]
-                let n = create(id: id, kind: op["kind"] as? String ?? "", props: props)
+                let kind = op["kind"] as? String ?? ""
+                let n = create(id: id, kind: kind, props: props)
                 inheritDirection(n.view)
                 n.events = op["events"] as? [String] ?? []
                 nodes[id] = n
                 setProps(n, props, isCreate: true)
                 syncPressable(n)
+                if kind == "Overlay" { syncOverlayModal(n) }
+                if animate, ["Column", "Row", "Overlay"].contains(kind),
+                   let mode = props["enter"] as? String, ["fade", "rise", "sheet"].contains(mode) {
+                    localEnters.append(n)
+                }
             case "update":
                 guard let n = nodes[id] else { continue }
                 let hasEvents = op["events"] != nil
@@ -517,24 +640,150 @@ final class Renderer {
                 let uProps = op["props"] as? [String: Any] ?? [:]
                 setProps(n, uProps, isCreate: false)
                 if hasEvents || uProps["disabled"] != nil || uProps["label"] != nil { syncPressable(n) }
+                if n.kind == "Overlay" && uProps["modal"] != nil { syncOverlayModal(n) }
             case "children":
                 guard let parent = nodes[id], let box = parent.container else { continue }
                 let childNodes = (op["ids"] as? [Int] ?? []).compactMap { nodes[$0] }
-                let views = childNodes.map { $0.view }
+                let views = childNodes.filter { $0.kind != "Overlay" }.map { $0.view }
                 if parent.kind == "List", views.count < box.subviews.count { parent.lastScrollExtent = -1 }
                 parent.children = childNodes
+                for c in childNodes {
+                    c.logicalParent = parent
+                    if c.kind == "Overlay" {
+                        if c.view.superview !== overlayLayer {
+                            overlayLayer.addSubview(c.view)
+                        }
+                        syncOverlayModal(c)
+                    }
+                }
                 if box.subviews != views { box.subviews = views }
+                if parent.themeAppearance != nil || childNodes.contains(where: { $0.parentAppearance != nil }) {
+                    for c in childNodes { propagateAppearance(c, inherited: parent.themeAppearance) }
+                }
             case "remove":
                 if let n = nodes.removeValue(forKey: id) {
+                    if n.kind == "Overlay" {
+                        let prev = savedFocus.removeValue(forKey: id)
+                        modalStack.removeAll { $0 === n }
+                        if let top = modalStack.last {
+                            let insideTop = (prev as? NSView)?.isDescendant(of: top.view) == true
+                            if insideTop, let prev = prev {
+                                root.window?.makeFirstResponder(prev)
+                            } else if let first = focusableViews(in: top.view).first {
+                                root.window?.makeFirstResponder(first)
+                            }
+                        } else if let prev = prev, prev !== n.view {
+                            if let pv = prev as? NSView, pv.window === root.window {
+                                root.window?.makeFirstResponder(pv)
+                            }
+                        }
+                    }
                     if let obs = n.scrollObserver { NotificationCenter.default.removeObserver(obs) }
                     n.nativeComponent?.destroy?(n.view)
-                    n.view.removeFromSuperview()
+                    if !exitingSkip.contains(id) { n.view.removeFromSuperview() }
                 }
             default:
                 break
             }
         }
+        for n in localEnters where !prependedSkip.contains(n.id) {
+            if let p = n.logicalParent, p.kind == "Overlay", (p.props["enter"] as? String) == "sheet" {
+                continue
+            }
+            n.view.alphaValue = 0
+            pendingEnters.append(n)
+        }
+        for ov in exiting {
+            playOverlayExit(ov)
+        }
         return !ops.isEmpty
+    }
+
+    private func collectSubtreeIds(_ n: Node, removedIds: Set<Int>, out: inout Set<Int>) {
+        if removedIds.contains(n.id) { out.insert(n.id) }
+        for c in n.children { collectSubtreeIds(c, removedIds: removedIds, out: &out) }
+    }
+
+    private func syncOverlayModal(_ n: Node) {
+        guard let ov = n.view as? OverlayView else { return }
+        let modal = (n.props["modal"] as? Bool) ?? true
+        ov.isModal = modal
+        if modal {
+            if !modalStack.contains(where: { $0 === n }) {
+                if savedFocus[n.id] == nil, let prev = root.window?.firstResponder {
+                    savedFocus[n.id] = prev
+                }
+                modalStack.append(n)
+                DispatchQueue.main.async { [weak self, weak ov, weak n] in
+                    guard let self = self, let ov = ov, let n = n, self.nodes[n.id] === n, self.modalStack.last === n else { return }
+                    if let first = self.focusableViews(in: ov).first {
+                        ov.window?.makeFirstResponder(first)
+                    } else {
+                        ov.window?.makeFirstResponder(ov)
+                    }
+                }
+            }
+        } else {
+            modalStack.removeAll { $0 === n }
+        }
+    }
+
+    private func animateLayer(_ view: NSView, key: String, keyPath: String, from: Any, to: Any, duration: CFTimeInterval, timing: CAMediaTimingFunctionName) {
+        view.wantsLayer = true
+        let anim = CABasicAnimation(keyPath: keyPath)
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = duration
+        anim.timingFunction = CAMediaTimingFunction(name: timing)
+        view.layer?.add(anim, forKey: key)
+    }
+
+    private func playEnter(_ n: Node) {
+        let mode = n.props["enter"] as? String ?? ""
+        guard ["fade", "rise", "sheet"].contains(mode) else { return }
+        let isSheet = mode == "sheet"
+        let dur: CFTimeInterval = isSheet ? 0.28 : 0.20
+        let targetAlpha = CGFloat(max(0, min(1, (n.props["opacity"] as? Double) ?? 1)))
+        n.view.alphaValue = targetAlpha
+        if n.kind == "Overlay" && isSheet, let box = n.container, !box.subviews.isEmpty {
+            animateLayer(n.view, key: "tjEnterOpacity", keyPath: "opacity", from: 0.0, to: Double(targetAlpha), duration: dur, timing: .easeOut)
+            for child in box.subviews {
+                let h = child.bounds.height > 0 ? child.bounds.height : 300
+                animateLayer(child, key: "tjEnterY", keyPath: "transform.translation.y", from: Double(h), to: 0.0, duration: dur, timing: .easeOut)
+            }
+            return
+        }
+        animateLayer(n.view, key: "tjEnterOpacity", keyPath: "opacity", from: 0.0, to: Double(targetAlpha), duration: dur, timing: .easeOut)
+        if mode == "rise" || isSheet {
+            animateLayer(n.view, key: "tjEnterY", keyPath: "transform.translation.y", from: isSheet ? 24.0 : 12.0, to: 0.0, duration: dur, timing: .easeOut)
+        }
+    }
+
+    private func playOverlayExit(_ ov: Node) {
+        (ov.view as? OverlayView)?.exiting = true
+        let mode = ov.props["enter"] as? String ?? "fade"
+        let isSheet = mode == "sheet"
+        let dur: CFTimeInterval = isSheet ? 0.22 : 0.16
+        ov.view.wantsLayer = true
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak ov] in
+            ov?.view.removeFromSuperview()
+        }
+        ov.view.layer?.opacity = 0
+        animateLayer(ov.view, key: "tjExitOpacity", keyPath: "opacity", from: Double(ov.view.alphaValue), to: 0.0, duration: dur, timing: .easeIn)
+        if isSheet, let box = ov.container, !box.subviews.isEmpty {
+            for child in box.subviews {
+                let h = child.bounds.height > 0 ? child.bounds.height : 300
+                child.wantsLayer = true
+                child.layer?.setAffineTransform(CGAffineTransform(translationX: 0, y: h))
+                animateLayer(child, key: "tjExitY", keyPath: "transform.translation.y", from: 0.0, to: Double(h), duration: dur, timing: .easeIn)
+            }
+        } else if mode == "rise" || isSheet {
+            let dy = isSheet ? 24.0 : 12.0
+            ov.view.layer?.setAffineTransform(CGAffineTransform(translationX: 0, y: CGFloat(dy)))
+            animateLayer(ov.view, key: "tjExitY", keyPath: "transform.translation.y", from: 0.0, to: dy, duration: dur, timing: .easeIn)
+        }
+        CATransaction.commit()
     }
 
     func destroy() {
@@ -569,6 +818,14 @@ final class Renderer {
             }
         }
         root.layoutSubtreeIfNeeded()
+        overlayLayer.layoutSubtreeIfNeeded()
+        if !pendingEnters.isEmpty {
+            let queued = pendingEnters
+            pendingEnters.removeAll()
+            for n in queued where nodes[n.id] === n {
+                playEnter(n)
+            }
+        }
     }
 
     func measure(node: Int, maxWidth: CGFloat?) -> CGSize {
@@ -612,6 +869,12 @@ final class Renderer {
         case "Theme":
             let box = FlippedView()
             return Node(id: id, kind: kind, view: box, container: box)
+        case "Overlay":
+            let ov = OverlayView()
+            let n = Node(id: id, kind: kind, view: ov, container: ov)
+            let t = target(for: n)
+            ov.onBackdrop = { [weak t] in t?.fire("onClose", NSNull()) }
+            return n
         case "Scroll":
             let scroll = NSScrollView()
             scroll.drawsBackground = false
@@ -756,12 +1019,29 @@ final class Renderer {
         if n.nativeComponent == nil, props.keys.contains(where: { ["size", "weight"].contains($0) }) { refont(n) }
     }
 
+    private func propagateAppearance(_ n: Node, inherited: NSAppearance?) {
+        n.parentAppearance = inherited
+        var own: NSAppearance? = nil
+        if n.kind == "Theme", let mode = n.props["mode"] as? String {
+            own = mode == "dark" ? NSAppearance(named: .darkAqua) : mode == "light" ? NSAppearance(named: .aqua) : nil
+        }
+        let effective = own ?? inherited
+        n.themeAppearance = effective
+        if n.kind == "Overlay" {
+            n.view.appearance = effective
+        }
+        for c in n.children {
+            propagateAppearance(c, inherited: effective)
+        }
+    }
+
     private func applyTheme(_ n: Node) {
         if let mode = n.props["mode"] as? String {
             n.view.appearance = mode == "dark" ? NSAppearance(named: .darkAqua) : mode == "light" ? NSAppearance(named: .aqua) : nil
         } else {
             n.view.appearance = nil
         }
+        propagateAppearance(n, inherited: n.parentAppearance)
     }
 
     private func setProp(_ n: Node, _ k: String, _ v: Any?) {
@@ -1008,10 +1288,11 @@ final class Renderer {
 
     /// Captures the root AppKit view hierarchy as PNG bytes without requiring screen-recording permissions.
     func screenshot() -> Data? {
-        root.layoutSubtreeIfNeeded()
-        guard root.bounds.width > 0, root.bounds.height > 0,
-              let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { return nil }
-        root.cacheDisplay(in: root.bounds, to: rep)
+        let target = root.superview ?? root
+        target.layoutSubtreeIfNeeded()
+        guard target.bounds.width > 0, target.bounds.height > 0,
+              let rep = target.bitmapImageRepForCachingDisplay(in: target.bounds) else { return nil }
+        target.cacheDisplay(in: target.bounds, to: rep)
         return rep.representation(using: .png, properties: [:])
     }
 }

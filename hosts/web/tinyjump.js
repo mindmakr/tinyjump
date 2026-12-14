@@ -27,13 +27,18 @@ const CSS = [
   '.tj-toggle{display:inline-flex;gap:8px;align-items:center}',
   // Touch targets of at least 44px, as on Android and iOS (and as `tj review` checks).
   '.tj-button,.tj-input,.tj-toggle{min-height:44px;box-sizing:border-box;font:inherit}',
-  '.tj-button{min-width:44px;padding:0 14px}',
+  '.tj-button{min-width:44px;padding:0 14px;transition:opacity 100ms ease}',
+  '.tj-button:active:not(:disabled){opacity:0.72}',
   '.tj-input{padding:0 10px}',
+  '.tj-overlay-layer{position:fixed;top:0;right:0;bottom:0;left:0;pointer-events:none;z-index:9000}',
+  '.tj-overlay{position:fixed;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;box-sizing:border-box;pointer-events:auto}',
+  '.tj-overlay-nonmodal{pointer-events:none}',
+  '.tj-overlay-nonmodal>*{pointer-events:auto}',
   '.tj-pressable{cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;transition:opacity 100ms ease}',
   '.tj-pressable:active:not([aria-disabled=true]){opacity:0.72}',
   '.tj-pressable:focus-visible{outline:2px solid var(--tj-accent,#2563eb);outline-offset:2px}',
   '.tj-pressable[aria-disabled=true]{cursor:default}',
-  '@media (prefers-reduced-motion:reduce){.tj-pressable{transition:none}}',
+  '@media (prefers-reduced-motion:reduce){.tj-pressable,.tj-button{transition:none}}',
   // Each text reads in its own script's direction (English stays "3 left" in an Arabic
   // screen) while aligning to the layout's start, like Android and iOS.
   '.tj-text,.tj-input,.tj-toggle span,.tj-input::placeholder{unicode-bidi:plaintext;text-align:left}',
@@ -71,7 +76,8 @@ const ICONS = {
   download: 'M12 4v11M8 11l4 4 4-4M5 19h14',
 };
 
-const BUILTIN_KINDS = ['Column', 'Row', 'Scroll', 'Spacer', 'Text', 'Button', 'Input', 'Toggle', 'Image', 'Time', 'Format', 'Tabs', 'Icon', 'List', 'Theme', 'Scene', 'Mesh', 'Camera', 'Light'];
+const BUILTIN_KINDS = ['Column', 'Row', 'Scroll', 'Overlay', 'Spacer', 'Text', 'Button', 'Input', 'Toggle', 'Image', 'Time', 'Format', 'Tabs', 'Icon', 'List', 'Theme', 'Scene', 'Mesh', 'Camera', 'Light'];
+const THEME_VARS = ['--tj-surface', '--tj-fg', '--tj-accent', '--tj-muted', '--tj-border', '--tj-radius'];
 const SHADOWS = {
   1: '0 1px 3px rgba(0,0,0,0.12),0 1px 2px rgba(0,0,0,0.08)',
   2: '0 4px 12px rgba(0,0,0,0.15),0 2px 4px rgba(0,0,0,0.08)',
@@ -201,6 +207,12 @@ export async function start(opts) {
   let nextReply = 1;
   let wakeTimer = null;
   let overlay = null;
+  let booted = false;
+  const modalStack = [];
+  const overlayLayer = document.createElement('div');
+  overlayLayer.className = 'tj-overlay-layer';
+  overlayLayer.setAttribute('dir', root.getAttribute('dir') || 'ltr');
+  document.body.appendChild(overlayLayer);
 
   if (!document.getElementById('tj-style')) {
     const style = document.createElement('style');
@@ -243,7 +255,7 @@ export async function start(opts) {
   function apply(outputs) {
     for (const o of outputs) {
       switch (o.type) {
-        case 'patch': o.ops.forEach(patch); if (gfx && typeof gfx.flush === 'function') gfx.flush(); break;
+        case 'patch': applyPatchOps(o.ops); if (gfx && typeof gfx.flush === 'function') gfx.flush(); break;
         case 'effect': runEffect(o.id, o.effect); break;
         case 'subscribe': subscribe(o.object, o.seq); break;
         case 'wake': wake(o.at); break;
@@ -535,6 +547,79 @@ export async function start(opts) {
     setVar('--tj-muted', muted);
     setVar('--tj-border', border);
     setVar('--tj-radius', t.radius !== undefined ? px(t.radius) : '');
+    for (let i = 0; i < overlayLayer.childNodes.length; i++) {
+      syncOverlayTheme(overlayLayer.childNodes[i]);
+    }
+  }
+
+  function syncOverlayTheme(ov) {
+    let cur = ov.__logicalParent;
+    const chain = [];
+    while (cur) {
+      if (cur.__tj && cur.__tj.kind === 'Theme') chain.unshift(cur);
+      cur = cur.__logicalParent;
+    }
+    THEME_VARS.forEach((v) => ov.style.removeProperty(v));
+    ov.style.colorScheme = '';
+    ov.style.color = '';
+    ov.removeAttribute('data-tj-theme');
+    chain.forEach((themeEl) => {
+      THEME_VARS.forEach((v) => {
+        const val = themeEl.style.getPropertyValue(v);
+        if (val) ov.style.setProperty(v, val);
+      });
+      if (themeEl.style.colorScheme) ov.style.colorScheme = themeEl.style.colorScheme;
+      const mode = themeEl.getAttribute('data-tj-theme');
+      if (mode) ov.setAttribute('data-tj-theme', mode);
+    });
+    const fg = ov.style.getPropertyValue('--tj-fg');
+    if (fg) ov.style.color = fg;
+  }
+
+  function isModalOverlay(el) {
+    return !!(el && el.__tj && el.__tj.kind === 'Overlay' && !(el.__props && el.__props.modal === false));
+  }
+
+  function syncOverlayModal(el) {
+    if (!el || !el.__tj || el.__tj.kind !== 'Overlay') return;
+    if (isModalOverlay(el)) {
+      el.classList.remove('tj-overlay-nonmodal');
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-modal', 'true');
+      el.setAttribute('tabindex', '-1');
+      if (modalStack.indexOf(el) < 0) {
+        el.__prevFocus = document.activeElement;
+        modalStack.push(el);
+        const focusFirst = () => {
+          if (modalStack[modalStack.length - 1] !== el || el.__exiting) return;
+          const first = el.querySelector('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])');
+          (first || el).focus();
+        };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusFirst);
+        else setTimeout(focusFirst, 0);
+      }
+    } else {
+      el.classList.add('tj-overlay-nonmodal');
+      el.removeAttribute('role');
+      el.removeAttribute('aria-modal');
+      el.removeAttribute('tabindex');
+      dropFromModalStack(el);
+    }
+  }
+
+  function dropFromModalStack(el) {
+    const idx = modalStack.indexOf(el);
+    if (idx < 0) return;
+    modalStack.splice(idx, 1);
+    const prev = el.__prevFocus;
+    el.__prevFocus = null;
+    const top = modalStack.length ? modalStack[modalStack.length - 1] : null;
+    if (prev && typeof prev.focus === 'function' && prev.isConnected && (!top || top.contains(prev))) {
+      prev.focus();
+    } else if (top && !top.__exiting) {
+      const first = top.querySelector('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])');
+      (first || top).focus();
+    }
   }
 
   function create(id, kind, props) {
@@ -922,7 +1007,7 @@ export async function start(opts) {
 
   function listen(el, id, kind) {
     const fire = (event, value) => {
-      if (el.__tj.events.indexOf(event) >= 0) send({ type: 'ui', target: { node: id }, event, value });
+      if (nodes.has(id) && el.__tj.events.indexOf(event) >= 0) send({ type: 'ui', target: { node: id }, event, value });
     };
     if (kind === 'Column' || kind === 'Row') {
       el.addEventListener('click', (e) => {
@@ -941,6 +1026,13 @@ export async function start(opts) {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           fire('onPress', null);
+        }
+      });
+    }
+    if (kind === 'Overlay') {
+      el.addEventListener('click', (e) => {
+        if (e.target === el && !el.__exiting && isModalOverlay(el) && el.__tj.events.indexOf('onClose') >= 0) {
+          fire('onClose', null);
         }
       });
     }
@@ -971,6 +1063,8 @@ export async function start(opts) {
 
   function applyProps(el, kind, props, isCreate) {
     const keys = Object.keys(props);
+    if (!el.__props) el.__props = {};
+    keys.forEach((k) => { if (props[k] === null) delete el.__props[k]; else el.__props[k] = props[k]; });
     el.__quiet = true;
     try {
       keys.forEach((k) => setProp(el, kind, k, props[k]));
@@ -995,7 +1089,131 @@ export async function start(opts) {
     }
   }
 
-  function patch(op) {
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
+  function validEnterMode(mode) {
+    return mode === 'fade' || mode === 'rise' || mode === 'sheet';
+  }
+
+  function playEnterTransition(el, mode) {
+    const kind = el.__tj && el.__tj.kind;
+    if (!validEnterMode(mode)) return;
+    const p = el.__logicalParent || el.parentNode;
+    if (p && p.__tj && p.__tj.kind === 'Overlay' && p.__props && p.__props.enter === 'sheet') return;
+    const isSheet = mode === 'sheet';
+    const dur = isSheet ? 280 : 200;
+    const finalOpacity = el.__props && typeof el.__props.opacity === 'number' ? String(Math.max(0, Math.min(1, el.__props.opacity))) : '';
+    const animateChildrenSheet = kind === 'Overlay' && isSheet && el.children.length > 0;
+    const targets = animateChildrenSheet ? Array.prototype.slice.call(el.children) : [el];
+    if (animateChildrenSheet) {
+      el.style.transition = 'opacity ' + dur + 'ms ease-out';
+      el.style.opacity = '0';
+    }
+    targets.forEach((t) => {
+      t.style.transition = 'opacity ' + dur + 'ms cubic-bezier(0.2,0.8,0.2,1),transform ' + dur + 'ms cubic-bezier(0.2,0.8,0.2,1)';
+      if (mode === 'fade') {
+        t.style.opacity = '0';
+      } else if (mode === 'rise') {
+        t.style.opacity = '0';
+        t.style.transform = 'translateY(12px)';
+      } else if (isSheet) {
+        t.style.transform = animateChildrenSheet ? 'translateY(100%)' : 'translateY(24px)';
+        if (!animateChildrenSheet) t.style.opacity = '0';
+      }
+    });
+    void el.offsetWidth;
+    if (animateChildrenSheet) el.style.opacity = finalOpacity;
+    targets.forEach((t) => {
+      if (!animateChildrenSheet) t.style.opacity = finalOpacity;
+      t.style.transform = 'translateY(0)';
+    });
+    setTimeout(() => {
+      if (animateChildrenSheet) el.style.transition = '';
+      targets.forEach((t) => {
+        t.style.transition = '';
+        if (t.style.transform === 'translateY(0px)' || t.style.transform === 'translateY(0)') t.style.transform = '';
+      });
+    }, dur + 40);
+  }
+
+  function playOverlayExit(el, mode) {
+    el.__exiting = true;
+    el.classList.remove('tj-overlay-nonmodal');
+    el.style.pointerEvents = 'none';
+    dropFromModalStack(el);
+    const isSheet = mode === 'sheet';
+    const dur = isSheet ? 260 : 180;
+    const animateChildrenSheet = isSheet && el.children.length > 0;
+    const targets = animateChildrenSheet ? Array.prototype.slice.call(el.children) : [el];
+    if (animateChildrenSheet) {
+      el.style.transition = 'opacity ' + dur + 'ms ease-in';
+    }
+    targets.forEach((t) => {
+      t.style.transition = 'opacity ' + dur + 'ms ease-in,transform ' + dur + 'ms ease-in';
+    });
+    void el.offsetWidth;
+    if (animateChildrenSheet) el.style.opacity = '0';
+    targets.forEach((t) => {
+      if (mode === 'fade') t.style.opacity = '0';
+      else if (mode === 'rise') { t.style.opacity = '0'; t.style.transform = 'translateY(12px)'; }
+      else if (isSheet) {
+        t.style.transform = animateChildrenSheet ? 'translateY(100%)' : 'translateY(24px)';
+        if (!animateChildrenSheet) t.style.opacity = '0';
+      }
+    });
+    setTimeout(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, dur + 30);
+  }
+
+  function applyPatchOps(ops) {
+    const animate = booted && !prefersReducedMotion();
+    const exitingOverlays = [];
+    const exitingSkip = new Set();
+    const pendingEnters = [];
+    const prependedSkip = new Set();
+    if (animate) {
+      const removedIds = new Set();
+      ops.forEach((op) => { if (op.op === 'remove') removedIds.add(op.id); });
+      ops.forEach((op) => {
+        if (op.op === 'remove') {
+          const el = nodes.get(op.id);
+          if (el && el.__tj && el.__tj.kind === 'Overlay' && el.__props && validEnterMode(el.__props.enter)) {
+            exitingOverlays.push({ el, mode: el.__props.enter });
+            exitingSkip.add(op.id);
+            const walk = (dom) => {
+              if (!dom) return;
+              if (dom.__tj && removedIds.has(dom.__tj.id)) exitingSkip.add(dom.__tj.id);
+              for (let i = 0; i < dom.childNodes.length; i++) walk(dom.childNodes[i]);
+            };
+            walk(el);
+          }
+        }
+      });
+      // Skip enter animations on newly prepended children inside an existing List (e.g. loading older items).
+      ops.forEach((op) => {
+        if (op.op === 'children') {
+          const parent = nodes.get(op.id);
+          if (parent && parent.__tj && parent.__tj.kind === 'List' && parent.childNodes.length > 0 && op.ids.length > parent.childNodes.length) {
+            const firstExisting = parent.childNodes[0] && parent.childNodes[0].__tj ? parent.childNodes[0].__tj.id : -1;
+            const firstIdx = op.ids.indexOf(firstExisting);
+            if (firstIdx > 0) {
+              for (let i = 0; i < firstIdx; i++) prependedSkip.add(op.ids[i]);
+            }
+          }
+        }
+      });
+    }
+    ops.forEach((op) => patch(op, animate ? { exitingSkip, pendingEnters } : null));
+    pendingEnters.forEach((el) => {
+      if (!prependedSkip.has(el.__tj.id)) playEnterTransition(el, el.__props.enter);
+    });
+    exitingOverlays.forEach((item) => playOverlayExit(item.el, item.mode));
+  }
+
+  function patch(op, animCtx) {
     if (gfx && typeof gfx.onPatch === 'function') gfx.onPatch(op);
     switch (op.op) {
       case 'create': {
@@ -1003,8 +1221,12 @@ export async function start(opts) {
         el.__tj = { id: op.id, kind: op.kind, events: op.events };
         applyProps(el, op.kind, op.props, true);
         syncPressable(el);
+        if (op.kind === 'Overlay') syncOverlayModal(el);
         listen(el, op.id, op.kind);
         nodes.set(op.id, el);
+        if (animCtx && (op.kind === 'Column' || op.kind === 'Row' || op.kind === 'Overlay') && op.props && validEnterMode(op.props.enter)) {
+          animCtx.pendingEnters.push(el);
+        }
         break;
       }
       case 'update': {
@@ -1013,6 +1235,7 @@ export async function start(opts) {
         if (op.events) el.__tj.events = op.events;
         applyProps(el, el.__tj.kind, op.props, false);
         if (op.events || Object.prototype.hasOwnProperty.call(op.props, 'disabled')) syncPressable(el);
+        if (el.__tj.kind === 'Overlay' && Object.prototype.hasOwnProperty.call(op.props, 'modal')) syncOverlayModal(el);
         break;
       }
       case 'children': {
@@ -1021,12 +1244,23 @@ export async function start(opts) {
         if (rawParent.__native && !rawParent.__native.container) break;
         const parent = rawParent.__native ? rawParent.__native.container : rawParent;
         if (rawParent.__list && op.ids.length < parent.childNodes.length) rawParent.__list.lastExtent = -1;
-        op.ids.forEach((cid, i) => {
+        const domChildren = [];
+        op.ids.forEach((cid) => {
           const child = nodes.get(cid);
           if (!child || child.__gfx3d) return;
+          child.__logicalParent = rawParent;
+          if (child.__tj && child.__tj.kind === 'Overlay') {
+            if (child.parentNode !== overlayLayer) overlayLayer.appendChild(child);
+            syncOverlayTheme(child);
+            syncOverlayModal(child);
+          } else {
+            domChildren.push(child);
+          }
+        });
+        domChildren.forEach((child, i) => {
           if (parent.childNodes[i] !== child) parent.insertBefore(child, parent.childNodes[i] || null);
         });
-        while (parent.childNodes.length > op.ids.length) parent.removeChild(parent.lastChild);
+        while (parent.childNodes.length > domChildren.length) parent.removeChild(parent.lastChild);
         break;
       }
       case 'remove': {
@@ -1036,7 +1270,10 @@ export async function start(opts) {
         if (el && el.__native && el.__native.spec && typeof el.__native.spec.destroy === 'function') {
           el.__native.spec.destroy(el);
         }
-        if (el && el.parentNode) el.parentNode.removeChild(el);
+        if (el && el.__tj && el.__tj.kind === 'Overlay') dropFromModalStack(el);
+        if (el && el.parentNode && !(animCtx && animCtx.exitingSkip.has(op.id))) {
+          el.parentNode.removeChild(el);
+        }
         nodes.delete(op.id);
         break;
       }
@@ -1106,7 +1343,11 @@ export async function start(opts) {
 
   function setLocale(locale) {
     activeLocale = locale || (typeof navigator !== 'undefined' && navigator.language) || 'en';
-    if (!opts.dir) root.setAttribute('dir', dirForLocale(activeLocale));
+    if (!opts.dir) {
+      const d = dirForLocale(activeLocale);
+      root.setAttribute('dir', d);
+      overlayLayer.setAttribute('dir', d);
+    }
     nodes.forEach((el) => {
       if (el.__format) el.textContent = formatNumber(el.__format);
       if (el.__time) el.textContent = showTime(el.__time);
@@ -1164,12 +1405,32 @@ export async function start(opts) {
     throw new Error(out.message);
   }
   apply(out);
+  booted = true;
   const entropy = crypto.getRandomValues(new Uint8Array(32));
   send({ type: 'entropy', bytes: Array.from(entropy, (b) => ('0' + b.toString(16)).slice(-2)).join('') });
   // Before any other input, so calls held from the last session are checked against it.
   if (opts.user !== undefined) send({ type: 'identity', user: opts.user || null, roles });
   if (activeLocale && activeLocale.toLowerCase() !== 'en') send({ type: 'locale', locale: activeLocale });
   sendLayout(true);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', (e) => {
+      if (modalStack.length === 0) return;
+      const top = modalStack[modalStack.length - 1];
+      if (e.key === 'Escape' && !top.__exiting && top.__tj.events.indexOf('onClose') >= 0) {
+        e.preventDefault();
+        send({ type: 'ui', target: { node: top.__tj.id }, event: 'onClose', value: null });
+        return;
+      }
+      if (e.key === 'Tab') {
+        const list = Array.prototype.slice.call(top.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])')).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        e.preventDefault();
+        if (list.length === 0) { top.focus(); return; }
+        const idx = list.indexOf(document.activeElement);
+        const next = e.shiftKey ? (idx <= 0 ? list.length - 1 : idx - 1) : (idx < 0 || idx >= list.length - 1 ? 0 : idx + 1);
+        list[next].focus();
+      }
+    });
+  }
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', scheduleLayout);
     if (window.matchMedia) {

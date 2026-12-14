@@ -111,6 +111,7 @@ public final class TinyJump {
         let (code, out) = tj.native.boot(source: source, now: now(), seed: UInt64.random(in: 1...UInt64.max))
         guard code == 0 else { throw BootError(description: describeFailure(code, out)) }
         tj.apply(out)
+        tj.renderer.markBooted()
         let bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
         tj.send(["type": "entropy", "bytes": bytes.map { String(format: "%02x", $0) }.joined()])
         if !tj.renderer.localeId.isEmpty && tj.renderer.localeId.lowercased() != "en" {

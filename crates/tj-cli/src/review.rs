@@ -189,16 +189,22 @@ impl Walk {
 
         if kind != "Scene" {
             if let Some(children) = n["children"].as_array() {
-                let v_scroll = in_v_scroll || kind == "Scroll" || (kind == "List" && !is_h_list);
-                let h_scroll = in_h_scroll || is_h_list;
+                let is_overlay = kind == "Overlay";
+                let v_scroll = !is_overlay && (in_v_scroll || kind == "Scroll" || (kind == "List" && !is_h_list));
+                let h_scroll = !is_overlay && (in_h_scroll || is_h_list);
                 self.nodes(children, &background, v_scroll, h_scroll);
             }
         }
     }
 
-    /// Siblings in a stack never overlap unless something is broken.
+    /// Siblings in a stack never overlap unless something is broken. Overlays sit in a layer above.
     fn overlaps(&mut self, list: &[Json]) {
-        let shown: Vec<(&Json, Rect)> = list.iter().filter(|n| n["visible"].as_bool() != Some(false)).filter_map(|n| bounds(n).map(|r| (n, r))).filter(|(_, r)| r.w > 0.0 && r.h > 0.0).collect();
+        let shown: Vec<(&Json, Rect)> = list
+            .iter()
+            .filter(|n| n["kind"].as_str() != Some("Overlay") && n["visible"].as_bool() != Some(false))
+            .filter_map(|n| bounds(n).map(|r| (n, r)))
+            .filter(|(_, r)| r.w > 0.0 && r.h > 0.0)
+            .collect();
         for (i, (a, ra)) in shown.iter().enumerate() {
             for (b, rb) in &shown[i + 1..] {
                 let w = (ra.x + ra.w).min(rb.x + rb.w) - ra.x.max(rb.x);
@@ -426,5 +432,18 @@ mod tests {
         tiny_unnamed["events"] = json!(["onPress"]);
         let found = checks(&json!({ "tree": [tiny_unnamed], "viewport": { "w": 390, "h": 800 } }));
         assert!(found.contains(&"a11y") && found.contains(&"touch"), "{found:?}");
+    }
+
+    #[test]
+    fn overlay_siblings_do_not_trigger_overlap_findings() {
+        let tree = json!([
+            node(1, "Column", json!({}), [0.0, 0.0, 390.0, 800.0], vec![
+                node(2, "Text", json!({ "text": "Behind" }), [16.0, 16.0, 100.0, 24.0], vec![]),
+                node(3, "Overlay", json!({ "justify": "end" }), [0.0, 0.0, 390.0, 800.0], vec![
+                    node(4, "Column", json!({ "background": "#ffffff" }), [0.0, 600.0, 390.0, 200.0], vec![]),
+                ]),
+            ]),
+        ]);
+        assert!(review(&json!({ "tree": tree, "viewport": { "w": 390, "h": 800 } })).is_empty());
     }
 }

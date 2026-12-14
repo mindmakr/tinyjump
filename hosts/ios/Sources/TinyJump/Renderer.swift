@@ -284,6 +284,86 @@ final class PressableBoxView: UIView {
     }
 }
 
+/// Transparent safe-area container inside an overlay that lets backdrop touches fall through to OverlayContainerView.
+final class OverlayContentView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
+    }
+}
+
+/// Pass-through window-sized host layer stacked above `root` for `<Overlay>` portals.
+final class OverlayLayerView: UIView {
+    weak var rootView: UIView?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let contentRect = rootView?.frame ?? bounds
+        for sub in subviews {
+            guard let ov = sub as? OverlayContainerView else { continue }
+            ov.frame = bounds
+            ov.contentBox.frame = contentRect
+        }
+    }
+}
+
+/// Full-window portal view for `<Overlay>`: backdrop spans safe areas, children live in safe-area `contentBox`.
+final class OverlayContainerView: UIView, UIGestureRecognizerDelegate {
+    let contentBox = OverlayContentView()
+    var isModal = true {
+        didSet { accessibilityViewIsModal = isModal }
+    }
+    var onBackdrop: (() -> Void)?
+    var onEscape: (() -> Bool)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addSubview(contentBox)
+        accessibilityViewIsModal = true
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTap))
+        tap.delegate = self
+        addGestureRecognizer(tap)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("not used from storyboards")
+    }
+
+    override var canBecomeFirstResponder: Bool { isModal }
+
+    override var keyCommands: [UIKeyCommand]? {
+        isModal ? [UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(handleEscapeKey))] : nil
+    }
+
+    @objc private func handleBackdropTap() {
+        if isModal { onBackdrop?() }
+    }
+
+    @objc private func handleEscapeKey() {
+        _ = onEscape?()
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        onEscape?() ?? false
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        isModal && touch.view === self
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !isModal {
+            return contentBox.hitTest(convert(point, to: contentBox), with: event)
+        }
+        return super.hitTest(point, with: event)
+    }
+}
+
 /// A switch with a label beside it, measured and laid out as one widget.
 final class ToggleView: UIView {
     let toggle = UISwitch()
@@ -332,8 +412,13 @@ final class Renderer {
         var nativeComponent: NativeComponent?
         var lastScrollExtent: CGFloat = -1
         var children: [Node] = []
+        weak var logicalParent: Node?
         var parentMuted: UIColor?
         var mutedColor: UIColor?
+        var parentStyle: UIUserInterfaceStyle = .unspecified
+        var themeStyle: UIUserInterfaceStyle = .unspecified
+        var parentTint: UIColor?
+        var themeTint: UIColor?
         var props: [String: Any] = [:]
         var events: [String] = []
         /// True while the renderer itself changes a control, so its events stay quiet.
@@ -349,17 +434,28 @@ final class Renderer {
 
     weak var tj: TinyJump?
     let root = RootView()
+    private let overlayLayer = OverlayLayerView()
     private weak var hostView: UIView?
     private var bottomConstraint: NSLayoutConstraint?
     private var nodes: [Int: Node] = [:]
+    private var modalStack: [Node] = []
+    private var savedFocus: [Int: UIResponder] = [:]
+    private var pendingEnters: [Node] = []
+    private var booted = false
     var localeId: String = Locale.current.identifier.replacingOccurrences(of: "_", with: "-")
+
+    func markBooted() {
+        booted = true
+    }
 
     func setLocale(_ tag: String) {
         let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
         localeId = trimmed.isEmpty ? Locale.current.identifier.replacingOccurrences(of: "_", with: "-") : trimmed
         let rtl = Renderer.isRtlLocale(localeId)
         root.semanticContentAttribute = rtl ? .forceRightToLeft : .forceLeftToRight
+        overlayLayer.semanticContentAttribute = root.semanticContentAttribute
         inheritDirection(root)
+        inheritDirection(overlayLayer)
         for n in nodes.values {
             if n.kind == "Format" {
                 (n.view as? UILabel)?.text = formatNumber(n.props)
@@ -419,6 +515,16 @@ final class Renderer {
             root.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
             bottom,
         ])
+        overlayLayer.rootView = root
+        overlayLayer.semanticContentAttribute = root.semanticContentAttribute
+        overlayLayer.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(overlayLayer)
+        NSLayoutConstraint.activate([
+            overlayLayer.topAnchor.constraint(equalTo: host.topAnchor),
+            overlayLayer.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+            overlayLayer.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            overlayLayer.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+        ])
         nodes[0] = Node(id: 0, kind: "Root", view: root, container: root)
     }
 
@@ -438,17 +544,47 @@ final class Renderer {
 
     /// Applies a patch; true if anything changed, so the screen needs a new layout.
     func apply(_ ops: [[String: Any]]) -> Bool {
+        let animate = booted && !reducedMotion
+        var exiting: [Node] = []
+        var exitingSkip = Set<Int>()
+        var prependedSkip = Set<Int>()
+        var localEnters: [Node] = []
+        if animate {
+            var removedIds = Set<Int>()
+            for op in ops where (op["op"] as? String) == "remove" {
+                if let id = op["id"] as? Int { removedIds.insert(id) }
+            }
+            for op in ops {
+                let kindOp = op["op"] as? String ?? ""
+                if kindOp == "remove", let id = op["id"] as? Int, let n = nodes[id], n.kind == "Overlay",
+                   let mode = n.props["enter"] as? String, ["fade", "rise", "sheet"].contains(mode) {
+                    exiting.append(n)
+                    collectSubtreeIds(n, removedIds: removedIds, out: &exitingSkip)
+                } else if kindOp == "children", let id = op["id"] as? Int, let p = nodes[id], p.kind == "List", !p.children.isEmpty {
+                    let ids = op["ids"] as? [Int] ?? []
+                    if ids.count > p.children.count, let firstId = p.children.first?.id, let idx = ids.firstIndex(of: firstId) {
+                        for cid in ids.prefix(idx) { prependedSkip.insert(cid) }
+                    }
+                }
+            }
+        }
         for op in ops {
             guard let id = op["id"] as? Int else { continue }
             switch op["op"] as? String ?? "" {
             case "create":
                 let props = op["props"] as? [String: Any] ?? [:]
-                let n = create(id: id, kind: op["kind"] as? String ?? "", props: props)
+                let kind = op["kind"] as? String ?? ""
+                let n = create(id: id, kind: kind, props: props)
                 inheritDirection(n.view)
                 n.events = op["events"] as? [String] ?? []
                 nodes[id] = n
                 setProps(n, props, isCreate: true)
                 syncPressable(n)
+                if kind == "Overlay" { syncOverlayModal(n) }
+                if animate, ["Column", "Row", "Overlay"].contains(kind),
+                   let mode = props["enter"] as? String, ["fade", "rise", "sheet"].contains(mode) {
+                    localEnters.append(n)
+                }
             case "update":
                 guard let n = nodes[id] else { continue }
                 let hasEvents = op["events"] != nil
@@ -456,28 +592,160 @@ final class Renderer {
                 let uProps = op["props"] as? [String: Any] ?? [:]
                 setProps(n, uProps, isCreate: false)
                 if hasEvents || uProps["disabled"] != nil || uProps["label"] != nil { syncPressable(n) }
+                if n.kind == "Overlay" && uProps["modal"] != nil { syncOverlayModal(n) }
             case "children":
                 guard let parent = nodes[id], let box = parent.container else { continue }
                 let childNodes = (op["ids"] as? [Int] ?? []).compactMap { nodes[$0] }
-                let views = childNodes.map { $0.view }
+                let views = childNodes.filter { $0.kind != "Overlay" }.map { $0.view }
                 if parent.kind == "List", views.count < box.subviews.count { parent.lastScrollExtent = -1 }
                 parent.children = childNodes
+                for c in childNodes {
+                    c.logicalParent = parent
+                    if c.kind == "Overlay" {
+                        if c.view.superview !== overlayLayer {
+                            overlayLayer.addSubview(c.view)
+                        }
+                        syncOverlayModal(c)
+                        if modalStack.last === c && findFirstResponder(in: c.view) == nil {
+                            c.view.becomeFirstResponder()
+                        }
+                    }
+                }
                 for v in box.subviews where !views.contains(v) { v.removeFromSuperview() }
                 for (i, v) in views.enumerated() where box.subviews.firstIndex(of: v) != i { box.insertSubview(v, at: i) }
-                for c in childNodes where parent.mutedColor != nil || c.parentMuted != nil {
-                    propagateMuted(c, inherited: parent.mutedColor)
+                if parent.mutedColor != nil || parent.themeStyle != .unspecified || parent.themeTint != nil || childNodes.contains(where: { $0.parentMuted != nil || $0.parentStyle != .unspecified || $0.parentTint != nil }) {
+                    for c in childNodes {
+                        propagateMuted(c, inherited: parent.mutedColor, inheritedStyle: parent.themeStyle, inheritedTint: parent.themeTint)
+                    }
                 }
                 refreshAncestorAccessibility(from: parent.view)
             case "remove":
                 if let n = nodes.removeValue(forKey: id) {
+                    if n.kind == "Overlay" {
+                        let prev = savedFocus.removeValue(forKey: id)
+                        modalStack.removeAll { $0 === n }
+                        syncAccessibilityModal()
+                        if let top = modalStack.last {
+                            if let prev = prev, let w = prev as? UIView, w.isDescendant(of: top.view) {
+                                prev.becomeFirstResponder()
+                            } else {
+                                top.view.becomeFirstResponder()
+                            }
+                        } else if let prev = prev {
+                            prev.becomeFirstResponder()
+                        }
+                    }
                     n.nativeComponent?.destroy?(n.view)
-                    n.view.removeFromSuperview()
+                    if !exitingSkip.contains(id) { n.view.removeFromSuperview() }
                 }
             default:
                 break
             }
         }
+        for n in localEnters where !prependedSkip.contains(n.id) {
+            if let p = n.logicalParent, p.kind == "Overlay", (p.props["enter"] as? String) == "sheet" {
+                continue
+            }
+            n.view.alpha = 0
+            pendingEnters.append(n)
+        }
+        for ov in exiting {
+            playOverlayExit(ov)
+        }
         return !ops.isEmpty
+    }
+
+    private func collectSubtreeIds(_ n: Node, removedIds: Set<Int>, out: inout Set<Int>) {
+        if removedIds.contains(n.id) { out.insert(n.id) }
+        for c in n.children { collectSubtreeIds(c, removedIds: removedIds, out: &out) }
+    }
+
+    private func findFirstResponder(in view: UIView) -> UIResponder? {
+        if view.isFirstResponder { return view }
+        for sub in view.subviews {
+            if let r = findFirstResponder(in: sub) { return r }
+        }
+        return nil
+    }
+
+    private func syncOverlayModal(_ n: Node) {
+        guard let ov = n.view as? OverlayContainerView else { return }
+        let modal = (n.props["modal"] as? Bool) ?? true
+        ov.isModal = modal
+        if modal {
+            if !modalStack.contains(where: { $0 === n }) {
+                if savedFocus[n.id] == nil, let cur = findFirstResponder(in: root) ?? modalStack.last.flatMap({ findFirstResponder(in: $0.view) }) {
+                    savedFocus[n.id] = cur
+                }
+                modalStack.append(n)
+            }
+            if modalStack.last === n, ov.window != nil, findFirstResponder(in: ov) == nil {
+                ov.becomeFirstResponder()
+            }
+        } else {
+            ov.accessibilityElementsHidden = false
+            modalStack.removeAll { $0 === n }
+        }
+        syncAccessibilityModal()
+    }
+
+    private func syncAccessibilityModal() {
+        let top = modalStack.last
+        root.accessibilityElementsHidden = top != nil
+        for ov in modalStack {
+            ov.view.accessibilityViewIsModal = (ov === top)
+            ov.view.accessibilityElementsHidden = (ov !== top)
+        }
+    }
+
+    private func playEnter(_ n: Node) {
+        let mode = n.props["enter"] as? String ?? ""
+        guard ["fade", "rise", "sheet"].contains(mode) else { return }
+        let isSheet = mode == "sheet"
+        let dur: TimeInterval = isSheet ? 0.28 : 0.20
+        let targetAlpha = CGFloat(max(0, min(1, (n.props["opacity"] as? Double) ?? 1)))
+        let sheetBox = (n.kind == "Overlay" && isSheet) ? (n.container?.subviews.isEmpty == false ? n.container : nil) : nil
+        if let box = sheetBox {
+            n.view.alpha = 0
+            for child in box.subviews {
+                let h = child.bounds.height > 0 ? child.bounds.height : 300
+                child.transform = CGAffineTransform(translationX: 0, y: h)
+            }
+            UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+                n.view.alpha = targetAlpha
+                for child in box.subviews { child.transform = .identity }
+            }
+            return
+        }
+        n.view.alpha = 0
+        if mode == "rise" || isSheet {
+            n.view.transform = CGAffineTransform(translationX: 0, y: isSheet ? 24 : 12)
+        }
+        UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+            n.view.alpha = targetAlpha
+            n.view.transform = .identity
+        }
+    }
+
+    private func playOverlayExit(_ ov: Node) {
+        let mode = ov.props["enter"] as? String ?? "fade"
+        let isSheet = mode == "sheet"
+        let dur: TimeInterval = isSheet ? 0.22 : 0.16
+        let sheetBox = isSheet ? (ov.container?.subviews.isEmpty == false ? ov.container : nil) : nil
+        ov.view.isUserInteractionEnabled = false
+        UIView.animate(withDuration: dur, delay: 0, options: [.curveEaseIn]) {
+            ov.view.alpha = 0
+            if let box = sheetBox {
+                for child in box.subviews {
+                    let h = child.bounds.height > 0 ? child.bounds.height : 300
+                    child.transform = CGAffineTransform(translationX: 0, y: h)
+                }
+            } else if mode == "rise" || isSheet {
+                ov.view.transform = CGAffineTransform(translationX: 0, y: isSheet ? 24 : 12)
+            }
+        } completion: { _ in
+            ov.view.removeFromSuperview()
+        }
     }
 
     /// Cleans up mounted custom native views when `TinyJump.stop()` is called.
@@ -502,13 +770,25 @@ final class Renderer {
         for f in list {
             guard let id = f["id"] as? Int, let n = nodes[id] else { continue }
             let num = { (k: String) in CGFloat((f[k] as? Double) ?? 0) }
-            n.view.frame = CGRect(x: num("x"), y: num("y"), width: num("w"), height: num("h"))
+            if let ov = n.view as? OverlayContainerView {
+                ov.frame = overlayLayer.bounds
+                ov.contentBox.frame = root.frame
+            } else {
+                n.view.frame = CGRect(x: num("x"), y: num("y"), width: num("w"), height: num("h"))
+            }
             if let content = f["content"] as? Double, let scroll = n.view as? UIScrollView, let box = n.container {
                 let horiz = n.kind == "List" && ((n.props["horizontal"] as? Bool) ?? false)
                 box.frame = horiz
                     ? CGRect(x: 0, y: 0, width: CGFloat(content), height: num("h"))
                     : CGRect(x: 0, y: 0, width: num("w"), height: CGFloat(content))
                 scroll.contentSize = box.frame.size
+            }
+        }
+        if !pendingEnters.isEmpty {
+            let queued = pendingEnters
+            pendingEnters.removeAll()
+            for n in queued where nodes[n.id] === n {
+                playEnter(n)
             }
         }
     }
@@ -542,6 +822,17 @@ final class Renderer {
         case "Theme":
             let box = UIView()
             return Node(id: id, kind: kind, view: box, container: box)
+        case "Overlay":
+            let ov = OverlayContainerView()
+            let n = Node(id: id, kind: kind, view: ov, container: ov.contentBox)
+            let t = target(for: n)
+            ov.onBackdrop = { [weak t] in t?.fire("onClose", NSNull()) }
+            ov.onEscape = { [weak self, weak t, weak n] in
+                guard let self = self, let n = n, self.modalStack.last === n else { return false }
+                t?.fire("onClose", NSNull())
+                return true
+            }
+            return n
         case "Scroll":
             let scroll = UIScrollView()
             let content = UIView()
@@ -681,16 +972,31 @@ final class Renderer {
         return Renderer.color(dark ? "#9ca3af" : "#6b7280")
     }
 
-    private func propagateMuted(_ n: Node, inherited: UIColor?) {
+    private func propagateMuted(_ n: Node, inherited: UIColor?, inheritedStyle: UIUserInterfaceStyle, inheritedTint: UIColor?) {
         n.parentMuted = inherited
-        let own = n.kind == "Theme" ? resolveMuted(n) : nil
-        let effective = own ?? inherited
-        n.mutedColor = effective
+        n.parentStyle = inheritedStyle
+        n.parentTint = inheritedTint
+        let ownMuted = n.kind == "Theme" ? resolveMuted(n) : nil
+        let effectiveMuted = ownMuted ?? inherited
+        n.mutedColor = effectiveMuted
+        var ownStyle: UIUserInterfaceStyle = .unspecified
+        if n.kind == "Theme", let mode = n.props["mode"] as? String {
+            ownStyle = mode == "dark" ? .dark : mode == "light" ? .light : .unspecified
+        }
+        let effectiveStyle = ownStyle != .unspecified ? ownStyle : inheritedStyle
+        n.themeStyle = effectiveStyle
+        let ownTint = n.kind == "Theme" ? (n.props["accent"] as? String).flatMap(Renderer.color) : nil
+        let effectiveTint = ownTint ?? inheritedTint
+        n.themeTint = effectiveTint
+        if n.kind == "Overlay" {
+            n.view.overrideUserInterfaceStyle = effectiveStyle
+            n.view.tintColor = effectiveTint
+        }
         if let tabs = n.view as? TabsView {
-            tabs.setMutedColor(effective)
+            tabs.setMutedColor(effectiveMuted)
         }
         for c in n.children {
-            propagateMuted(c, inherited: effective)
+            propagateMuted(c, inherited: effectiveMuted, inheritedStyle: effectiveStyle, inheritedTint: effectiveTint)
         }
     }
 
@@ -701,7 +1007,7 @@ final class Renderer {
             n.view.overrideUserInterfaceStyle = .unspecified
         }
         n.view.tintColor = (n.props["accent"] as? String).flatMap(Renderer.color)
-        propagateMuted(n, inherited: n.parentMuted)
+        propagateMuted(n, inherited: n.parentMuted, inheritedStyle: n.parentStyle, inheritedTint: n.parentTint)
     }
 
     /// Visual props. Layout props (width, gap, align, grow, ...) are the core's job.

@@ -174,7 +174,12 @@ impl Layout {
         let direction = if rtl { Direction::Rtl } else { Direction::Ltr };
         let mut t: TaffyTree<Leaf> = TaffyTree::new();
         let mut ids: Vec<(NodeId, u32, ScrollAxis)> = Vec::new();
-        let roots: Vec<NodeId> = tree.roots().iter().map(|n| build(&mut t, n, &mut ids, direction, false)).collect();
+        let mut overlays: Vec<&Node> = Vec::new();
+        let roots: Vec<NodeId> = tree
+            .roots()
+            .iter()
+            .filter_map(|n| build(&mut t, n, &mut ids, &mut overlays, direction, false))
+            .collect();
         // A full-screen column matching the viewport (`100dvh` on the web).
         let root_style = Style {
             direction,
@@ -183,26 +188,50 @@ impl Layout {
             ..Style::default()
         };
         let Ok(root) = t.new_with_children(root_style, &roots) else { return Vec::new() };
+        let mut layout_roots = vec![root];
+
+        let mut oi = 0;
+        while oi < overlays.len() {
+            let ov = overlays[oi];
+            oi += 1;
+            let ov_children: Vec<NodeId> = ov
+                .children
+                .iter()
+                .filter_map(|c| build(&mut t, c, &mut ids, &mut overlays, direction, false))
+                .collect();
+            let mut s = style(ov, direction, false);
+            s.flex_direction = FlexDirection::Column;
+            s.margin = Rect::zero();
+            s.min_size = Size::auto();
+            s.max_size = Size::auto();
+            s.size = Size { width: Dimension::length(width), height: Dimension::length(height) };
+            let ov_node = t.new_with_children(s, &ov_children).expect("taffy accepts overlay");
+            ids.push((ov_node, ov.id, ScrollAxis::None));
+            layout_roots.push(ov_node);
+        }
 
         let cache = &mut self.cache;
-        let result = t.compute_layout_with_measure(root, Size { width: AvailableSpace::Definite(width), height: AvailableSpace::Definite(height) }, |input: LayoutInput, _, leaf: Option<&mut Leaf>, style| -> LayoutOutput {
-            compute_leaf_layout(input, style, |_, _| 0.0, |known, available| {
-                let Some(leaf) = leaf.as_deref() else { return Size { width: known.width.unwrap_or(0.0), height: known.height.unwrap_or(0.0) } };
-                if let (Some(w), Some(h)) = (known.width, known.height) {
-                    return Size { width: w, height: h };
-                }
-                let max_width = known.width.or(match available.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    AvailableSpace::MinContent => Some(0.0),
-                    AvailableSpace::MaxContent => None,
-                });
-                let key = (leaf.id, leaf.props, max_width.map_or(-1, |w| w.round() as i32));
-                let (w, h) = *cache.entry(key).or_insert_with(|| measure.measure(leaf.id, max_width));
-                Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(h) }
-            })
-        });
-        if result.is_err() {
-            return Vec::new();
+        let avail = Size { width: AvailableSpace::Definite(width), height: AvailableSpace::Definite(height) };
+        for lr in layout_roots {
+            let result = t.compute_layout_with_measure(lr, avail, |input: LayoutInput, _, leaf: Option<&mut Leaf>, style| -> LayoutOutput {
+                compute_leaf_layout(input, style, |_, _| 0.0, |known, available| {
+                    let Some(leaf) = leaf.as_deref() else { return Size { width: known.width.unwrap_or(0.0), height: known.height.unwrap_or(0.0) } };
+                    if let (Some(w), Some(h)) = (known.width, known.height) {
+                        return Size { width: w, height: h };
+                    }
+                    let max_width = known.width.or(match available.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        AvailableSpace::MinContent => Some(0.0),
+                        AvailableSpace::MaxContent => None,
+                    });
+                    let key = (leaf.id, leaf.props, max_width.map_or(-1, |w| w.round() as i32));
+                    let (w, h) = *cache.entry(key).or_insert_with(|| measure.measure(leaf.id, max_width));
+                    Size { width: known.width.unwrap_or(w), height: known.height.unwrap_or(h) }
+                })
+            });
+            if result.is_err() {
+                return Vec::new();
+            }
         }
 
         let mut now = HashMap::with_capacity(ids.len());
@@ -258,19 +287,34 @@ impl Layout {
     }
 }
 
-fn build(t: &mut TaffyTree<Leaf>, n: &Node, ids: &mut Vec<(NodeId, u32, ScrollAxis)>, direction: Direction, in_scroll_parent: bool) -> NodeId {
+fn build<'a>(
+    t: &mut TaffyTree<Leaf>,
+    n: &'a Node,
+    ids: &mut Vec<(NodeId, u32, ScrollAxis)>,
+    overlays: &mut Vec<&'a Node>,
+    direction: Direction,
+    in_scroll_parent: bool,
+) -> Option<NodeId> {
+    if &*n.kind == "Overlay" {
+        overlays.push(n);
+        return None;
+    }
     let axis = scroll_axis(n);
     let s = style(n, direction, in_scroll_parent);
     let node = if is_measured(n) {
         t.new_leaf_with_context(s, Leaf { id: n.id, props: fingerprint(&n.props) })
     } else {
         let child_in_scroll = axis != ScrollAxis::None;
-        let children: Vec<NodeId> = n.children.iter().map(|c| build(t, c, ids, direction, child_in_scroll)).collect();
+        let children: Vec<NodeId> = n
+            .children
+            .iter()
+            .filter_map(|c| build(t, c, ids, overlays, direction, child_in_scroll))
+            .collect();
         t.new_with_children(s, &children)
     }
     .expect("taffy accepts new nodes");
     ids.push((node, n.id, axis));
-    node
+    Some(node)
 }
 
 #[cfg(test)]
@@ -568,5 +612,43 @@ mod tests {
         frames3.sort_by_key(|f| f.id);
         assert!(frames3[0].w <= 100.0, "maxWidth=100 must clamp width: {:?}", frames3[0]);
         assert!(frames3[1].h >= 40.0, "clamped text must wrap onto >=2 lines: {:?}", frames3[1]);
+    }
+
+    #[test]
+    fn overlay_takes_zero_parent_space_and_lays_out_independently() {
+        let mut texts = HashMap::new();
+        texts.insert(2, "Top".into());
+        texts.insert(5, "Sheet".into());
+        texts.insert(6, "Bottom".into());
+        texts.insert(9, "Dialog".into());
+        let mut tree = Tree::default();
+        tree.update(vec![v("Column", json!({ "padding": 16 }), vec![
+            text("Top", json!({})),
+            v("Overlay", json!({ "justify": "end" }), vec![
+                v("Column", json!({ "padding": 12 }), vec![text("Sheet", json!({}))]),
+            ]),
+            text("Bottom", json!({})),
+            v("Overlay", json!({ "justify": "center", "align": "center" }), vec![
+                v("Column", json!({ "width": 160, "height": 80 }), vec![text("Dialog", json!({}))]),
+            ]),
+        ])]);
+        let mut frames = Layout::default().compute(&tree, 390.0, 844.0, false, &mut Fake(texts));
+        frames.sort_by_key(|f| f.id);
+        let top = frames.iter().find(|f| f.id == 2).unwrap();
+        let ov_sheet = frames.iter().find(|f| f.id == 3).unwrap();
+        let sheet = frames.iter().find(|f| f.id == 4).unwrap();
+        let bottom = frames.iter().find(|f| f.id == 6).unwrap();
+        let ov_dialog = frames.iter().find(|f| f.id == 7).unwrap();
+        let dialog = frames.iter().find(|f| f.id == 8).unwrap();
+        // Siblings Top and Bottom pack directly with 0 space for the Overlay between them.
+        assert_eq!(top.y, 16.0);
+        assert_eq!(bottom.y, top.y + top.h);
+        // Bottom sheet overlay spans full viewport and aligns sheet at bottom.
+        assert_eq!((ov_sheet.x, ov_sheet.y, ov_sheet.w, ov_sheet.h), (0.0, 0.0, 390.0, 844.0));
+        assert_eq!(sheet.w, 390.0);
+        assert_eq!(sheet.y + sheet.h, 844.0);
+        // Second stacked overlay centers its dialog independently at viewport center.
+        assert_eq!((ov_dialog.x, ov_dialog.y, ov_dialog.w, ov_dialog.h), (0.0, 0.0, 390.0, 844.0));
+        assert_eq!((dialog.x, dialog.y, dialog.w, dialog.h), (115.0, 382.0, 160.0, 80.0));
     }
 }

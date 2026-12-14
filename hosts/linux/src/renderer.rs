@@ -26,6 +26,7 @@ pub struct Node {
     /// Auxiliary widget inside a composite node (e.g. `GtkLabel` inside `Toggle` or `Text`).
     pub label_widget: Option<*mut GtkWidget>,
     pub switch_widget: Option<*mut GtkWidget>,
+    pub backdrop_widget: Option<*mut GtkWidget>,
     pub tab_buttons: Vec<(String, *mut GtkWidget)>,
     pub css: Option<*mut GtkCssProvider>,
     pub placed_in: Option<*mut GtkWidget>,
@@ -38,7 +39,10 @@ pub struct Node {
 pub struct Renderer {
     gtk: &'static Gtk3,
     pub root: *mut GtkWidget,
+    pub app_layer: *mut GtkWidget,
+    pub overlay_layer: *mut GtkWidget,
     nodes: HashMap<u32, Node>,
+    modal_stack: Vec<u32>,
     pub rtl: bool,
     pub locale: String,
     pub viewport_w: i32,
@@ -54,6 +58,7 @@ struct SignalCtx {
     events_map: Rc<RefCell<HashMap<u32, Vec<String>>>>,
     props_map: Rc<RefCell<HashMap<u32, Map<String, Json>>>>,
     scroll_extent_map: Rc<RefCell<HashMap<u32, f64>>>,
+    overlay_child_frames: Rc<RefCell<HashMap<u32, Vec<(i32, i32, i32, i32)>>>>,
 }
 
 pub struct SharedRenderer {
@@ -62,6 +67,7 @@ pub struct SharedRenderer {
     events_map: Rc<RefCell<HashMap<u32, Vec<String>>>>,
     props_map: Rc<RefCell<HashMap<u32, Map<String, Json>>>>,
     scroll_extent_map: Rc<RefCell<HashMap<u32, f64>>>,
+    overlay_child_frames: Rc<RefCell<HashMap<u32, Vec<(i32, i32, i32, i32)>>>>,
 }
 
 impl SharedRenderer {
@@ -77,21 +83,32 @@ impl SharedRenderer {
         let events_map = Rc::new(RefCell::new(HashMap::new()));
         let props_map = Rc::new(RefCell::new(HashMap::new()));
         let scroll_extent_map = Rc::new(RefCell::new(HashMap::new()));
+        let overlay_child_frames = Rc::new(RefCell::new(HashMap::new()));
         let locale = std::env::var("LANG")
             .ok()
             .and_then(|s| s.split('.').next().map(|t| t.replace('_', "-")))
             .filter(|s| !s.is_empty() && s != "C" && s != "POSIX")
             .unwrap_or_else(|| "en-US".into());
         let rtl = rtl_override.unwrap_or_else(|| is_rtl_locale(&locale));
+        let (app_layer, overlay_layer) = unsafe {
+            let app = (gtk.gtk_fixed_new)();
+            let ov = (gtk.gtk_fixed_new)();
+            (gtk.gtk_fixed_put)(root, app, 0, 0);
+            (gtk.gtk_fixed_put)(root, ov, 0, 0);
+            (gtk.gtk_widget_set_size_request)(app, width.max(1), height.max(1));
+            (gtk.gtk_widget_set_size_request)(ov, width.max(1), height.max(1));
+            (app, ov)
+        };
         let mut nodes = HashMap::new();
         nodes.insert(
             0,
             Node {
                 kind: "Root".into(),
                 widget: root,
-                container: Some(root),
+                container: Some(app_layer),
                 label_widget: None,
                 switch_widget: None,
+                backdrop_widget: None,
                 tab_buttons: Vec::new(),
                 css: None,
                 placed_in: None,
@@ -107,7 +124,10 @@ impl SharedRenderer {
         let renderer = Renderer {
             gtk,
             root,
+            app_layer,
+            overlay_layer,
             nodes,
+            modal_stack: Vec::new(),
             rtl,
             locale,
             viewport_w: width,
@@ -120,6 +140,7 @@ impl SharedRenderer {
             events_map,
             props_map,
             scroll_extent_map,
+            overlay_child_frames,
         }
     }
 
@@ -130,6 +151,7 @@ impl SharedRenderer {
             events_map: self.events_map.clone(),
             props_map: self.props_map.clone(),
             scroll_extent_map: self.scroll_extent_map.clone(),
+            overlay_child_frames: self.overlay_child_frames.clone(),
         }
     }
 
@@ -138,6 +160,11 @@ impl SharedRenderer {
         if w > 0 && h > 0 && (r.viewport_w != w || r.viewport_h != h) {
             r.viewport_w = w;
             r.viewport_h = h;
+            let gtk = r.gtk;
+            unsafe {
+                (gtk.gtk_widget_set_size_request)(r.app_layer, w, h);
+                (gtk.gtk_widget_set_size_request)(r.overlay_layer, w, h);
+            }
             if let Some(root_node) = r.nodes.get_mut(&0) {
                 root_node.frame = (0, 0, w, h);
             }
@@ -195,6 +222,20 @@ impl SharedRenderer {
         }
     }
 
+    pub fn handle_escape(&self) -> bool {
+        let target = {
+            let r = self.inner.borrow();
+            let Some(&top_id) = r.modal_stack.last() else { return false };
+            let Some(n) = r.nodes.get(&top_id) else { return false };
+            if !n.events.iter().any(|e| e == "onClose") {
+                return false;
+            }
+            (top_id, r.on_ui.clone())
+        };
+        (target.1)(target.0, "onClose", Json::Null);
+        true
+    }
+
     pub fn apply_patch(&self, ops: &[Json]) -> bool {
         let mut r = self.inner.borrow_mut();
         let gtk = r.gtk;
@@ -216,6 +257,7 @@ impl SharedRenderer {
                     }
                     self.set_props(&mut r, id, &props, true);
                     sync_pressable(&r, id);
+                    sync_overlay_modal(&mut r, id);
                 }
                 "update" => {
                     let has_events = op["events"].is_array();
@@ -227,11 +269,15 @@ impl SharedRenderer {
                         }
                     }
                     let disabled_changed = op["props"].as_object().is_some_and(|p| p.contains_key("disabled"));
+                    let modal_changed = op["props"].as_object().is_some_and(|p| p.contains_key("modal"));
                     if let Some(props) = op["props"].as_object() {
                         self.set_props(&mut r, id, props, false);
                     }
                     if has_events || disabled_changed {
                         sync_pressable(&r, id);
+                    }
+                    if modal_changed {
+                        sync_overlay_modal(&mut r, id);
                     }
                 }
                 "children" => {
@@ -244,14 +290,16 @@ impl SharedRenderer {
                         None => continue,
                     };
                     let Some(fixed) = container else { continue };
+                    let overlay_layer = r.overlay_layer;
                     // Each Node owns 1 strong ref via g_object_ref_sink at creation, so
                     // gtk_container_remove drops only the container's ref without destroying it.
                     for old_cid in &prev_children {
                         if !ids.contains(old_cid) {
                             if let Some(cn) = r.nodes.get_mut(old_cid) {
-                                if cn.placed_in == Some(fixed) {
+                                let expected = if cn.kind == "Overlay" { overlay_layer } else { fixed };
+                                if cn.placed_in == Some(expected) {
                                     unsafe {
-                                        (gtk.gtk_container_remove)(fixed, cn.widget);
+                                        (gtk.gtk_container_remove)(expected, cn.widget);
                                     }
                                     cn.placed_in = None;
                                 }
@@ -259,19 +307,24 @@ impl SharedRenderer {
                         }
                     }
                     for &cid in &ids {
+                        let is_overlay = r.nodes.get(&cid).is_some_and(|cn| cn.kind == "Overlay");
+                        let target_fixed = if is_overlay { overlay_layer } else { fixed };
                         if let Some(cn) = r.nodes.get_mut(&cid) {
-                            if cn.placed_in != Some(fixed) {
+                            if cn.placed_in != Some(target_fixed) {
                                 if let Some(prev_parent) = cn.placed_in.take() {
                                     unsafe {
                                         (gtk.gtk_container_remove)(prev_parent, cn.widget);
                                     }
                                 }
                                 unsafe {
-                                    (gtk.gtk_fixed_put)(fixed, cn.widget, cn.frame.0, cn.frame.1);
+                                    (gtk.gtk_fixed_put)(target_fixed, cn.widget, cn.frame.0, cn.frame.1);
                                     (gtk.gtk_widget_show_all)(cn.widget);
                                 }
-                                cn.placed_in = Some(fixed);
+                                cn.placed_in = Some(target_fixed);
                             }
+                        }
+                        if is_overlay {
+                            sync_overlay_modal(&mut r, cid);
                         }
                     }
                     if let Some(p) = r.nodes.get_mut(&id) {
@@ -286,10 +339,13 @@ impl SharedRenderer {
                     self.events_map.borrow_mut().remove(&id);
                     self.props_map.borrow_mut().remove(&id);
                     self.scroll_extent_map.borrow_mut().remove(&id);
+                    self.overlay_child_frames.borrow_mut().remove(&id);
+                    r.modal_stack.retain(|&x| x != id);
                     if let Some(mut n) = r.nodes.remove(&id) {
                         unsafe {
                             if let Some(css) = n.css.take() {
-                                let ctx = (gtk.gtk_widget_get_style_context)(n.widget);
+                                let target = n.backdrop_widget.unwrap_or(n.widget);
+                                let ctx = (gtk.gtk_widget_get_style_context)(target);
                                 (gtk.gtk_style_context_remove_provider)(ctx, css);
                                 (gtk.g_object_unref)(css);
                             }
@@ -322,6 +378,9 @@ impl SharedRenderer {
                     if let Some(parent_fixed) = n.placed_in {
                         (gtk.gtk_fixed_move)(parent_fixed, n.widget, x, y);
                     }
+                    if let Some(backdrop) = n.backdrop_widget {
+                        (gtk.gtk_widget_set_size_request)(backdrop, w, h);
+                    }
                     if let (Some(c), Some(inner)) = (content, n.container) {
                         if n.kind == "Scroll" || n.kind == "List" {
                             let horiz = n.kind == "List" && n.props.get("horizontal").and_then(Json::as_bool).unwrap_or(false);
@@ -333,7 +392,20 @@ impl SharedRenderer {
                                 (gtk.gtk_widget_set_size_request)(inner, w, (c.round() as i32).max(h));
                             }
                         }
+                    } else if n.kind == "Overlay" {
+                        if let Some(inner) = n.container {
+                            (gtk.gtk_widget_set_size_request)(inner, w, h);
+                        }
                     }
+                }
+            }
+        }
+        {
+            let mut ocf = self.overlay_child_frames.borrow_mut();
+            for (&oid, ov) in &r.nodes {
+                if ov.kind == "Overlay" {
+                    let rects = ov.children.iter().filter_map(|cid| r.nodes.get(cid).map(|c| c.frame)).collect();
+                    ocf.insert(oid, rects);
                 }
             }
         }
@@ -347,7 +419,7 @@ impl SharedRenderer {
         let dir = if r.rtl { GTK_TEXT_DIR_RTL } else { GTK_TEXT_DIR_LTR };
         let xalign = if r.rtl { 1.0 } else { 0.0 };
         let empty = cstr("");
-        let (widget, container, label_widget, switch_widget) = unsafe {
+        let (widget, container, label_widget, switch_widget, backdrop_widget) = unsafe {
             match kind {
                 "Column" | "Row" => {
                     let eb = (gtk.gtk_event_box_new)();
@@ -360,11 +432,24 @@ impl SharedRenderer {
                     let ctx_key = self.alloc_signal(r, id, "press:key");
                     let sig_key = cstr("key-press-event");
                     (gtk.g_signal_connect_data)(eb, sig_key.as_ptr(), on_box_key_press as *const c_void, ctx_key as *mut c_void, Some(free_signal_ctx), 0);
-                    (eb, Some(fixed), None, None)
+                    (eb, Some(fixed), None, None, None)
                 }
                 "Theme" => {
                     let fixed = (gtk.gtk_fixed_new)();
-                    (fixed, Some(fixed), None, None)
+                    (fixed, Some(fixed), None, None, None)
+                }
+                "Overlay" => {
+                    let outer = (gtk.gtk_fixed_new)();
+                    let backdrop = (gtk.gtk_event_box_new)();
+                    (gtk.gtk_widget_set_no_show_all)(backdrop, G_TRUE);
+                    (gtk.gtk_widget_add_events)(backdrop, GDK_BUTTON_RELEASE_MASK);
+                    let ctx_bg = self.alloc_signal(r, id, "overlay:bg");
+                    let sig_bg = cstr("button-release-event");
+                    (gtk.g_signal_connect_data)(backdrop, sig_bg.as_ptr(), on_overlay_button_release as *const c_void, ctx_bg as *mut c_void, Some(free_signal_ctx), 0);
+                    let content = (gtk.gtk_fixed_new)();
+                    (gtk.gtk_fixed_put)(outer, backdrop, 0, 0);
+                    (gtk.gtk_fixed_put)(outer, content, 0, 0);
+                    (outer, Some(content), None, None, Some(backdrop))
                 }
                 "Scroll" | "List" => {
                     let sw = (gtk.gtk_scrolled_window_new)(std::ptr::null_mut(), std::ptr::null_mut());
@@ -386,14 +471,14 @@ impl SharedRenderer {
                             (gtk.g_signal_connect_data)(hadj, sig.as_ptr(), on_scroll_changed as *const c_void, ctx as *mut c_void, Some(free_signal_ctx), 0);
                         }
                     }
-                    (sw, Some(content), None, None)
+                    (sw, Some(content), None, None, None)
                 }
                 "Button" => {
                     let btn = (gtk.gtk_button_new_with_label)(empty.as_ptr());
                     let ctx = self.alloc_signal(r, id, "onPress");
                     let sig = cstr("clicked");
                     (gtk.g_signal_connect_data)(btn, sig.as_ptr(), on_button_clicked as *const c_void, ctx as *mut c_void, Some(free_signal_ctx), 0);
-                    (btn, None, None, None)
+                    (btn, None, None, None, None)
                 }
                 "Input" => {
                     let entry = (gtk.gtk_entry_new)();
@@ -403,7 +488,7 @@ impl SharedRenderer {
                     let ctx2 = self.alloc_signal(r, id, "onSubmit");
                     let sig2 = cstr("activate");
                     (gtk.g_signal_connect_data)(entry, sig2.as_ptr(), on_entry_activate as *const c_void, ctx2 as *mut c_void, Some(free_signal_ctx), 0);
-                    (entry, None, None, None)
+                    (entry, None, None, None, None)
                 }
                 "Toggle" => {
                     let hbox = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -416,32 +501,32 @@ impl SharedRenderer {
                     let ctx = self.alloc_signal(r, id, "onChange");
                     let sig = cstr("state-set");
                     (gtk.g_signal_connect_data)(sw, sig.as_ptr(), on_switch_state_set as *const c_void, ctx as *mut c_void, Some(free_signal_ctx), 0);
-                    (hbox, None, Some(lbl), Some(sw))
+                    (hbox, None, Some(lbl), Some(sw), None)
                 }
                 "Tabs" => {
                     let hbox = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 4);
-                    (hbox, None, None, None)
+                    (hbox, None, None, None, None)
                 }
                 "Icon" | "Image" => {
                     let icon = cstr("image-missing");
                     let img = (gtk.gtk_image_new_from_icon_name)(icon.as_ptr(), GTK_ICON_SIZE_MENU);
-                    (img, None, None, None)
+                    (img, None, None, None, None)
                 }
                 "Text" | "Time" | "Format" => {
                     let lbl = (gtk.gtk_label_new)(empty.as_ptr());
                     (gtk.gtk_label_set_line_wrap)(lbl, G_TRUE);
                     (gtk.gtk_label_set_line_wrap_mode)(lbl, PANGO_WRAP_WORD_CHAR);
                     (gtk.gtk_label_set_xalign)(lbl, xalign);
-                    (lbl, None, Some(lbl), None)
+                    (lbl, None, Some(lbl), None, None)
                 }
                 "Spacer" => {
                     let fixed = (gtk.gtk_fixed_new)();
-                    (fixed, None, None, None)
+                    (fixed, None, None, None, None)
                 }
                 other => {
                     let tag = cstr(&format!("<{other}>"));
                     let lbl = (gtk.gtk_label_new)(tag.as_ptr());
-                    (lbl, None, Some(lbl), None)
+                    (lbl, None, Some(lbl), None, None)
                 }
             }
         };
@@ -456,6 +541,7 @@ impl SharedRenderer {
             container,
             label_widget,
             switch_widget,
+            backdrop_widget,
             tab_buttons: Vec::new(),
             css: None,
             placed_in: None,
@@ -475,6 +561,7 @@ impl SharedRenderer {
             events_map: self.events_map.clone(),
             props_map: self.props_map.clone(),
             scroll_extent_map: self.scroll_extent_map.clone(),
+            overlay_child_frames: self.overlay_child_frames.clone(),
         }))
     }
 
@@ -806,8 +893,9 @@ fn add_bounds_rec(r: &Renderer, tree: &Json, parent_origin: (i32, i32)) -> Json 
                             p.insert("text".into(), json!(shown));
                         }
                     }
-                    let x = parent_origin.0 + n.frame.0;
-                    let y = parent_origin.1 + n.frame.1;
+                    let base = if n.kind == "Overlay" { (0, 0) } else { parent_origin };
+                    let x = base.0 + n.frame.0;
+                    let y = base.1 + n.frame.1;
                     let w = n.frame.2;
                     let h = n.frame.3;
                     let visible = w > 0 && h > 0 && x < r.viewport_w && y < r.viewport_h && (x + w) > 0 && (y + h) > 0;
@@ -901,7 +989,8 @@ fn apply_css(r: &mut Renderer, id: u32) {
     }
 
     unsafe {
-        let ctx = (gtk.gtk_widget_get_style_context)(n.widget);
+        let css_target = n.backdrop_widget.unwrap_or(n.widget);
+        let ctx = (gtk.gtk_widget_get_style_context)(css_target);
         if let Some(old) = n.css.take() {
             (gtk.gtk_style_context_remove_provider)(ctx, old);
             (gtk.g_object_unref)(old);
@@ -1168,6 +1257,58 @@ fn gtk_justify(props: &Map<String, Json>, rtl: bool) -> c_int {
         Some("end") => if rtl { GTK_JUSTIFY_LEFT } else { GTK_JUSTIFY_RIGHT },
         _ => if rtl { GTK_JUSTIFY_RIGHT } else { GTK_JUSTIFY_LEFT },
     }
+}
+
+fn sync_overlay_modal(r: &mut Renderer, id: u32) {
+    let Some(n) = r.nodes.get(&id) else { return };
+    if n.kind != "Overlay" {
+        return;
+    }
+    let modal = n.props.get("modal").and_then(Json::as_bool).unwrap_or(true);
+    if let Some(backdrop) = n.backdrop_widget {
+        unsafe {
+            (r.gtk.gtk_event_box_set_visible_window)(backdrop, if modal { G_TRUE } else { G_FALSE });
+            if modal {
+                (r.gtk.gtk_widget_show)(backdrop);
+            } else {
+                (r.gtk.gtk_widget_hide)(backdrop);
+            }
+        }
+    }
+    if modal {
+        if !r.modal_stack.contains(&id) {
+            r.modal_stack.push(id);
+        }
+    } else {
+        r.modal_stack.retain(|&x| x != id);
+    }
+}
+
+unsafe extern "C" fn on_overlay_button_release(_w: *mut GtkWidget, event: *mut GdkEventButton, data: *mut c_void) -> c_int {
+    let ctx = &*(data as *const SignalCtx);
+    let is_modal = ctx
+        .props_map
+        .borrow()
+        .get(&ctx.node_id)
+        .and_then(|p| p.get("modal"))
+        .and_then(Json::as_bool)
+        .unwrap_or(true);
+    if !is_modal {
+        return G_FALSE;
+    }
+    if !event.is_null() && (*event).button == 1 {
+        let px = (*event).x;
+        let py = (*event).y;
+        let inside_child = ctx
+            .overlay_child_frames
+            .borrow()
+            .get(&ctx.node_id)
+            .is_some_and(|rects| rects.iter().any(|&(cx, cy, cw, ch)| px >= cx as f64 && py >= cy as f64 && px < (cx + cw) as f64 && py < (cy + ch) as f64));
+        if !inside_child {
+            fire_if_allowed(ctx, "onClose", Json::Null);
+        }
+    }
+    G_TRUE
 }
 
 fn sync_pressable(r: &Renderer, id: u32) {

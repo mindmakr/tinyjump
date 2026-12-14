@@ -905,16 +905,18 @@ fn attach_bounds(nodes: &mut Json, frames: &HashMap<u32, Frame>, parent_x: f32, 
                 }
             }
         }
+        let is_overlay = node["kind"].as_str() == Some("Overlay");
+        let (ox, oy) = if is_overlay { (0.0, 0.0) } else { (parent_x, parent_y) };
         let id = node["id"].as_u64().map(|n| n as u32);
         let (x, y) = match id.and_then(|i| frames.get(&i)) {
             Some(f) => {
-                let ax = parent_x + f.x;
-                let ay = parent_y + f.y;
+                let ax = ox + f.x;
+                let ay = oy + f.y;
                 node["bounds"] = json!({ "x": ax, "y": ay, "w": f.w, "h": f.h });
                 node["visible"] = json!(f.w > 0.0 && f.h > 0.0);
                 (ax, ay)
             }
-            None => (parent_x, parent_y),
+            None => (ox, oy),
         };
         if let Some(children) = node.get_mut("children") {
             attach_bounds(children, frames, x, y);
@@ -1473,5 +1475,35 @@ function App() {
 "#;
         let r = run_trace(Path::new("."), app, "tappable.trace.jsonl", trace, HashMap::new());
         assert!(r.passed(), "tappable trace failed: {:?}", r.error);
+    }
+
+    #[test]
+    fn overlay_nested_in_padded_column_reviews_cleanly_and_fires_on_close() {
+        let app = r##"
+object Ui {
+  open: boolean = true
+  close() { this.open = false }
+}
+function App() {
+  const ui = Ui.get("main")
+  return <Column padding={24} gap={8}>
+    <Text id="behind">Behind overlay</Text>
+    {ui.open && <Overlay id="ov" justify="end" enter="sheet" onClose={() => ui.close()}>
+      <Column id="sheet" padding={16} background="#ffffff">
+        <Text id="sheet-title">Bottom sheet</Text>
+      </Column>
+    </Overlay>}
+  </Column>
+}
+"##;
+        let trace = r##"
+{"do": "boot", "server": false}
+{"do": "assertScreen", "contains": ["Bottom sheet"]}
+{"do": "assertLayout", "width": 390, "height": 844, "review": true}
+{"do": "ui", "target": "#ov", "event": "onClose"}
+{"do": "assertScreen", "absent": ["Bottom sheet"]}
+"##;
+        let r = run_trace(Path::new("."), app, "overlay.trace.jsonl", trace, HashMap::new());
+        assert!(r.passed(), "overlay trace failed: {:?}", r.error);
     }
 }

@@ -497,8 +497,8 @@ Built-in components, drawn as real native widgets:
 
 | Component | Props | Events | Content |
 |---|---|---|---|
-| `Column` | `disabled` | `onPress()` | nodes |
-| `Row` | `disabled`, `wrap` | `onPress()` | nodes |
+| `Column` | `disabled`, `enter` | `onPress()` | nodes |
+| `Row` | `disabled`, `wrap`, `enter` | `onPress()` | nodes |
 | `Scroll` | | | nodes |
 | `Spacer` | | | none |
 | `Text` | `lines` | | text |
@@ -512,6 +512,7 @@ Built-in components, drawn as real native widgets:
 | `Icon` | `name` | | none |
 | `List` | `itemHeight`, `horizontal` | `onEndReached()` | nodes |
 | `Theme` | `mode`, `accent`, `surface`, `muted` | | nodes |
+| `Overlay` | `modal`, `enter` | `onClose()` | nodes |
 | `Native` | `name`, plus any custom props | any `on<Upper>...` | nodes |
 | `Scene` | `clear`, `ambient`, `antialias` | `onPointerDown`, `onPointerMove`, `onPointerUp` | nodes (`Mesh`, `Camera`, `Light`) |
 | `Mesh` | `geometry`, `position`, `rotation`, `scale`, `metallic`, `roughness`, `wireframe`, `visible` | `onPress()` | nodes (child `Mesh`) |
@@ -547,6 +548,20 @@ on `Row`). Colors are `#rgb` or `#rrggbb`. A component may return `null` to show
   the screen and flagged as an error by `tj review`.
 - `<Theme mode="light" | "dark" | "system" accent="#2563eb" surface="#111827" muted="#9ca3af">…</Theme>`:
   applies theme tokens and light/dark appearance to a subtree.
+- `<Overlay modal={true} enter="fade" | "rise" | "sheet" onClose={() => ...}>…</Overlay>`:
+  renders a portal layer filling the full viewport (`(0, 0, w, h)`) without taking space in
+  its parent layout, so `justify`/`align`/`padding` position sheets (`justify="end"`),
+  centered dialogs (`justify="center"` `align="center"`), or non-blocking banners
+  (`modal={false}`). Modals trap keyboard/screen-reader focus, inherit an ancestor
+  `<Theme>` on Web/Android/iOS/macOS, fire `onClose` on backdrop press or Escape/Android
+  Back, and ignore pointer hits outside their children when `modal={false}` (Linux GTK 3
+  supports backdrop/Escape dismiss and `modal={false}` pass-through, without Tab focus
+  trapping or `<Theme>` inheritance across portals).
+- **Enter transitions (`enter="fade" | "rise" | "sheet"` on `Column`, `Row`, `Overlay`):**
+  animates newly mounted cards, rows, or overlays after first boot (`fade` opacity, `rise`
+  +12px slide, `sheet` slide up), with matching reverse exit when an `Overlay` unmounts.
+  Transitions are skipped when `viewport().reducedMotion` is true, during initial mount, on
+  items prepended into an existing `<List>`, and on Linux (instant).
 - `<Native name="MapView" lat={51.5} lng={-0.1} onSelect={id => ...} />`: mounts a custom
   native widget registered on the host (DOM element on Web, Android `View`, iOS `UIView`).
   `name` must start with a capital letter and not shadow a built-in component. Props are sent
