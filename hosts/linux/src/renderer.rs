@@ -3,8 +3,9 @@
 //! RTL mirroring, emits UI events back to `tj-core`, and renders Cairo PNG screenshots.
 
 use crate::gtk3::{
-    self, cstr, Gtk3, GtkAllocation, GtkCssProvider, GtkRequisition, GtkWidget, CAIRO_FORMAT_ARGB32, CAIRO_STATUS_SUCCESS,
-    GTK_ICON_SIZE_MENU, GTK_ORIENTATION_HORIZONTAL, GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER,
+    self, cstr, GdkEventButton, GdkEventKey, Gtk3, GtkAllocation, GtkCssProvider, GtkRequisition, GtkWidget, CAIRO_FORMAT_ARGB32,
+    CAIRO_STATUS_SUCCESS, GDK_BUTTON_RELEASE_MASK, GDK_KEY_PRESS_MASK, GTK_ICON_SIZE_MENU, GTK_JUSTIFY_CENTER,
+    GTK_JUSTIFY_LEFT, GTK_JUSTIFY_RIGHT, GTK_ORIENTATION_HORIZONTAL, GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER,
     GTK_STYLE_PROVIDER_PRIORITY_APPLICATION, GTK_TEXT_DIR_LTR, GTK_TEXT_DIR_RTL, G_FALSE, G_TRUE, PANGO_WRAP_WORD_CHAR,
 };
 use serde_json::{json, Map, Value as Json};
@@ -166,17 +167,22 @@ impl SharedRenderer {
         }
         r.rtl = is_rtl_locale(&r.locale);
         let dir = if r.rtl { GTK_TEXT_DIR_RTL } else { GTK_TEXT_DIR_LTR };
-        let xalign = if r.rtl { 1.0 } else { 0.0 };
         let gtk = r.gtk;
         let locale = r.locale.clone();
         unsafe {
             (gtk.gtk_widget_set_direction)(r.root, dir);
         }
         for n in r.nodes.values() {
+            let align = gtk_xalign(&n.props, r.rtl);
+            let justify = gtk_justify(&n.props, r.rtl);
             unsafe {
                 (gtk.gtk_widget_set_direction)(n.widget, dir);
                 if let Some(lbl) = n.label_widget {
-                    (gtk.gtk_label_set_xalign)(lbl, xalign);
+                    (gtk.gtk_label_set_xalign)(lbl, align);
+                    (gtk.gtk_label_set_justify)(lbl, justify);
+                }
+                if n.kind == "Input" {
+                    (gtk.gtk_entry_set_alignment)(n.widget, align);
                 }
             }
             if n.kind == "Format" {
@@ -209,8 +215,10 @@ impl SharedRenderer {
                         n.events = events;
                     }
                     self.set_props(&mut r, id, &props, true);
+                    sync_pressable(&r, id);
                 }
                 "update" => {
+                    let has_events = op["events"].is_array();
                     if let Some(ev) = op["events"].as_array() {
                         let events: Vec<String> = ev.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
                         self.events_map.borrow_mut().insert(id, events.clone());
@@ -218,8 +226,12 @@ impl SharedRenderer {
                             n.events = events;
                         }
                     }
+                    let disabled_changed = op["props"].as_object().is_some_and(|p| p.contains_key("disabled"));
                     if let Some(props) = op["props"].as_object() {
                         self.set_props(&mut r, id, props, false);
+                    }
+                    if has_events || disabled_changed {
+                        sync_pressable(&r, id);
                     }
                 }
                 "children" => {
@@ -337,7 +349,20 @@ impl SharedRenderer {
         let empty = cstr("");
         let (widget, container, label_widget, switch_widget) = unsafe {
             match kind {
-                "Column" | "Row" | "Theme" => {
+                "Column" | "Row" => {
+                    let eb = (gtk.gtk_event_box_new)();
+                    let fixed = (gtk.gtk_fixed_new)();
+                    (gtk.gtk_container_add)(eb, fixed);
+                    (gtk.gtk_widget_add_events)(eb, GDK_BUTTON_RELEASE_MASK | GDK_KEY_PRESS_MASK);
+                    let ctx_btn = self.alloc_signal(r, id, "press:click");
+                    let sig_btn = cstr("button-release-event");
+                    (gtk.g_signal_connect_data)(eb, sig_btn.as_ptr(), on_box_button_release as *const c_void, ctx_btn as *mut c_void, Some(free_signal_ctx), 0);
+                    let ctx_key = self.alloc_signal(r, id, "press:key");
+                    let sig_key = cstr("key-press-event");
+                    (gtk.g_signal_connect_data)(eb, sig_key.as_ptr(), on_box_key_press as *const c_void, ctx_key as *mut c_void, Some(free_signal_ctx), 0);
+                    (eb, Some(fixed), None, None)
+                }
+                "Theme" => {
                     let fixed = (gtk.gtk_fixed_new)();
                     (fixed, Some(fixed), None, None)
                 }
@@ -489,7 +514,24 @@ impl SharedRenderer {
             }
             if let Some(v) = patch.get("disabled") {
                 let sensitive = if v.as_bool().unwrap_or(false) { G_FALSE } else { G_TRUE };
-                (gtk.gtk_widget_set_sensitive)(widget, sensitive);
+                if kind != "Column" && kind != "Row" {
+                    (gtk.gtk_widget_set_sensitive)(widget, sensitive);
+                }
+            }
+            if let Some(v) = patch.get("opacity") {
+                let alpha = v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0);
+                (gtk.gtk_widget_set_opacity)(widget, alpha);
+            }
+            if patch.contains_key("textAlign") {
+                let align = gtk_xalign(&props, r.rtl);
+                let justify = gtk_justify(&props, r.rtl);
+                if let Some(lbl) = label_widget {
+                    (gtk.gtk_label_set_xalign)(lbl, align);
+                    (gtk.gtk_label_set_justify)(lbl, justify);
+                }
+                if kind == "Input" {
+                    (gtk.gtk_entry_set_alignment)(widget, align);
+                }
             }
             if let Some(v) = patch.get("lines") {
                 if let Some(lbl) = label_widget {
@@ -566,7 +608,7 @@ impl SharedRenderer {
         if patch.keys().any(|k| {
             matches!(
                 k.as_str(),
-                "background" | "color" | "radius" | "border" | "size" | "weight" | "padding" | "surface" | "mode"
+                "background" | "color" | "radius" | "border" | "size" | "weight" | "padding" | "paddingX" | "paddingY" | "shadow" | "surface" | "mode"
             )
         }) {
             apply_css(r, id);
@@ -824,6 +866,14 @@ fn apply_css(r: &mut Renderer, id: u32) {
     if let Some(rad) = n.props.get("radius").and_then(Json::as_f64) {
         rules.push_str(&format!("border-radius: {}px; ", rad.max(0.0)));
     }
+    if let Some(lvl) = n.props.get("shadow").and_then(Json::as_f64) {
+        match lvl.round() as i64 {
+            1 => rules.push_str("box-shadow: 0 1px 3px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.08); "),
+            2 => rules.push_str("box-shadow: 0 4px 12px rgba(0,0,0,0.15), 0 2px 4px rgba(0,0,0,0.08); "),
+            x if x >= 3 => rules.push_str("box-shadow: 0 10px 24px rgba(0,0,0,0.18), 0 4px 8px rgba(0,0,0,0.10); "),
+            _ => {}
+        }
+    }
     if let Some(b) = n.props.get("border") {
         if let Some(w) = b.as_f64() {
             rules.push_str(&format!("border: {}px solid currentColor; ", w.max(0.0)));
@@ -841,9 +891,12 @@ fn apply_css(r: &mut Renderer, id: u32) {
         let bold = w.as_str().is_some_and(|s| s == "bold" || s == "bolder") || w.as_f64().is_some_and(|v| v >= 600.0);
         rules.push_str(if bold { "font-weight: bold; " } else { "font-weight: normal; " });
     }
-    if let Some(pad) = n.props.get("padding").and_then(Json::as_f64) {
-        if n.container.is_none() {
-            rules.push_str(&format!("padding: {}px; ", pad.max(0.0)));
+    if n.container.is_none() {
+        let base = n.props.get("padding").and_then(Json::as_f64).unwrap_or(0.0).max(0.0);
+        let px = n.props.get("paddingX").and_then(Json::as_f64).unwrap_or(base).max(0.0);
+        let py = n.props.get("paddingY").and_then(Json::as_f64).unwrap_or(base).max(0.0);
+        if px > 0.0 || py > 0.0 {
+            rules.push_str(&format!("padding: {py}px {px}px; "));
         }
     }
 
@@ -1095,6 +1148,76 @@ unsafe extern "C" fn free_signal_ctx(data: *mut c_void, _closure: *mut c_void) {
 unsafe extern "C" fn on_button_clicked(_btn: *mut GtkWidget, data: *mut c_void) {
     let ctx = &*(data as *const SignalCtx);
     fire_if_allowed(ctx, "onPress", Json::Null);
+}
+
+fn gtk_xalign(props: &Map<String, Json>, rtl: bool) -> f32 {
+    match props.get("textAlign").and_then(Json::as_str) {
+        Some("center") => 0.5,
+        Some("left") => 0.0,
+        Some("right") => 1.0,
+        Some("end") => if rtl { 0.0 } else { 1.0 },
+        _ => if rtl { 1.0 } else { 0.0 },
+    }
+}
+
+fn gtk_justify(props: &Map<String, Json>, rtl: bool) -> c_int {
+    match props.get("textAlign").and_then(Json::as_str) {
+        Some("center") => GTK_JUSTIFY_CENTER,
+        Some("left") => GTK_JUSTIFY_LEFT,
+        Some("right") => GTK_JUSTIFY_RIGHT,
+        Some("end") => if rtl { GTK_JUSTIFY_LEFT } else { GTK_JUSTIFY_RIGHT },
+        _ => if rtl { GTK_JUSTIFY_RIGHT } else { GTK_JUSTIFY_LEFT },
+    }
+}
+
+fn sync_pressable(r: &Renderer, id: u32) {
+    let Some(n) = r.nodes.get(&id) else { return };
+    if n.kind != "Column" && n.kind != "Row" {
+        return;
+    }
+    let disabled = n.props.get("disabled").and_then(Json::as_bool).unwrap_or(false);
+    let can_focus = n.events.iter().any(|e| e == "onPress") && !disabled;
+    unsafe {
+        (r.gtk.gtk_widget_set_can_focus)(n.widget, if can_focus { G_TRUE } else { G_FALSE });
+    }
+}
+
+fn has_press_handler(ctx: &SignalCtx) -> bool {
+    ctx.events_map.borrow().get(&ctx.node_id).is_some_and(|e| e.iter().any(|s| s == "onPress"))
+}
+
+fn is_disabled(ctx: &SignalCtx) -> bool {
+    ctx.props_map.borrow().get(&ctx.node_id).and_then(|p| p.get("disabled")).and_then(Json::as_bool).unwrap_or(false)
+}
+
+unsafe extern "C" fn on_box_button_release(w: *mut GtkWidget, event: *mut GdkEventButton, data: *mut c_void) -> c_int {
+    let ctx = &*(data as *const SignalCtx);
+    if event.is_null() || (*event).button != 1 || !has_press_handler(ctx) {
+        return G_FALSE;
+    }
+    if is_disabled(ctx) {
+        return G_TRUE;
+    }
+    let Ok(gtk) = gtk3::load() else { return G_FALSE };
+    let aw = (gtk.gtk_widget_get_allocated_width)(w) as f64;
+    let ah = (gtk.gtk_widget_get_allocated_height)(w) as f64;
+    if (*event).x >= 0.0 && (*event).y >= 0.0 && (*event).x < aw && (*event).y < ah {
+        fire_if_allowed(ctx, "onPress", Json::Null);
+    }
+    G_TRUE
+}
+
+unsafe extern "C" fn on_box_key_press(_w: *mut GtkWidget, event: *mut GdkEventKey, data: *mut c_void) -> c_int {
+    let ctx = &*(data as *const SignalCtx);
+    if event.is_null() || !has_press_handler(ctx) || is_disabled(ctx) {
+        return G_FALSE;
+    }
+    let keyval = (*event).keyval;
+    if keyval == 0xff0d || keyval == 0xff8d || keyval == 0x0020 {
+        fire_if_allowed(ctx, "onPress", Json::Null);
+        return G_TRUE;
+    }
+    G_FALSE
 }
 
 fn entry_value_for(ctx: &SignalCtx, text: &str) -> Json {

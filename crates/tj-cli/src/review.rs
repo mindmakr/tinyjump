@@ -59,7 +59,7 @@ fn prop<'a>(n: &'a Json, key: &str) -> Option<&'a str> {
 /// `Button "Add" #add`, for messages.
 pub fn describe(n: &Json) -> String {
     let mut s = n["kind"].as_str().unwrap_or("?").to_string();
-    if let Some(t) = prop(n, "text").or_else(|| prop(n, "placeholder")) {
+    if let Some(t) = prop(n, "text").or_else(|| prop(n, "placeholder")).or_else(|| prop(n, "label")) {
         let short: String = t.chars().take(30).collect();
         s.push_str(&format!(" {short:?}"));
     }
@@ -67,6 +67,14 @@ pub fn describe(n: &Json) -> String {
         s.push_str(&format!(" #{id}"));
     }
     s
+}
+
+fn has_descendant_text(n: &Json) -> bool {
+    n["children"].as_array().is_some_and(|children| {
+        children.iter().any(|c| {
+            prop(c, "text").is_some() || prop(c, "label").is_some() || prop(c, "placeholder").is_some() || has_descendant_text(c)
+        })
+    })
 }
 
 struct Rect {
@@ -108,7 +116,8 @@ impl Walk {
             None
         };
         let background = prop(n, "background").or(theme_bg).unwrap_or(inherited_bg).to_string();
-        let interactive = matches!(kind, "Button" | "Input" | "Toggle" | "Tabs");
+        let pressable_container = matches!(kind, "Column" | "Row") && n["events"].as_array().is_some_and(|e| e.iter().any(|x| x.as_str() == Some("onPress")));
+        let interactive = matches!(kind, "Button" | "Input" | "Toggle" | "Tabs") || pressable_container;
         let is_h_list = kind == "List" && props(n).get("horizontal").and_then(Json::as_bool) == Some(true);
         let check_vertical = interactive
             || matches!(kind, "Text" | "Time" | "Format" | "Scroll" | "List" | "Image" | "Icon" | "Scene" | "Native")
@@ -119,6 +128,9 @@ impl Walk {
         let named = prop(n, "text").is_some() || prop(n, "label").is_some();
         match kind {
             "Button" | "Toggle" if !named => self.add(Severity::Error, "a11y", n, "has no text or label, so screen readers cannot name it".into()),
+            "Column" | "Row" if pressable_container && !named && !has_descendant_text(n) => {
+                self.add(Severity::Error, "a11y", n, "tappable container has no label or text inside, so screen readers cannot name it".into())
+            }
             "Input" if !named && prop(n, "placeholder").is_none() => self.add(Severity::Warning, "a11y", n, "has no label or placeholder".into()),
             "Image" if prop(n, "label").is_none() => self.add(Severity::Warning, "a11y", n, "has no label (alt text)".into()),
             "Tabs" if props(n).get("items").and_then(Json::as_array).map_or(true, Vec::is_empty) => {
@@ -129,7 +141,7 @@ impl Walk {
 
         let mut off_bottom = false;
         if let Some(r) = bounds(n) {
-            if interactive && n["visible"].as_bool() != Some(false) && (r.h < MIN_TOUCH || (kind == "Button" && r.w < MIN_TOUCH)) {
+            if interactive && n["visible"].as_bool() != Some(false) && (r.h < MIN_TOUCH || ((kind == "Button" || pressable_container) && r.w < MIN_TOUCH)) {
                 self.add(Severity::Warning, "touch", n, format!("touch target is {:.0}x{:.0}; make it at least {MIN_TOUCH:.0}x{MIN_TOUCH:.0}", r.w, r.h));
             }
             if !in_h_scroll {
@@ -396,5 +408,23 @@ mod tests {
         assert_eq!(media_findings.len(), 1);
         assert_eq!(media_findings[0].severity, Severity::Error);
         assert_eq!(media_findings[0].check, "overflow");
+    }
+
+    #[test]
+    fn reviews_tappable_containers_for_name_and_touch_size() {
+        let mut press_row = node(2, "Row", json!({ "label": "Open thread" }), [0.0, 0.0, 200.0, 48.0], vec![]);
+        press_row["events"] = json!(["onPress"]);
+        assert!(review(&json!({ "tree": [press_row], "viewport": { "w": 390, "h": 800 } })).is_empty());
+
+        let mut text_row = node(3, "Row", json!({}), [0.0, 0.0, 200.0, 48.0], vec![
+            node(4, "Text", json!({ "text": "Order 12" }), [0.0, 0.0, 100.0, 24.0], vec![]),
+        ]);
+        text_row["events"] = json!(["onPress"]);
+        assert!(review(&json!({ "tree": [text_row], "viewport": { "w": 390, "h": 800 } })).is_empty());
+
+        let mut tiny_unnamed = node(5, "Column", json!({}), [0.0, 0.0, 30.0, 30.0], vec![]);
+        tiny_unnamed["events"] = json!(["onPress"]);
+        let found = checks(&json!({ "tree": [tiny_unnamed], "viewport": { "w": 390, "h": 800 } }));
+        assert!(found.contains(&"a11y") && found.contains(&"touch"), "{found:?}");
     }
 }

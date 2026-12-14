@@ -135,8 +135,10 @@ fn elem(e: &Elem) -> Result<VNode, String> {
             }
             // A labelled group around one control without a label (a form field, `tj:ui`'s
             // Field): the label names the control, for screen readers and agents alike.
+            // A pressable container keeps its own label so the row stays named for screen readers.
             let unnamed = |n: &VNode| matches!(&*n.kind, "Input" | "Toggle") && !n.props.contains_key("label");
-            if !is_native && props.contains_key("label") && children.iter().filter(|c| unnamed(c)).count() == 1 {
+            let pressable = handlers.iter().any(|(ev, _)| ev == "onPress");
+            if !is_native && !pressable && props.contains_key("label") && children.iter().filter(|c| unnamed(c)).count() == 1 {
                 let label = props.remove("label").expect("checked");
                 if let Some(control) = children.iter_mut().find(|c| unnamed(c)) {
                     control.props.insert("label".into(), label);

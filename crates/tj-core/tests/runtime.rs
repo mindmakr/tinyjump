@@ -7328,3 +7328,106 @@ function helper(): number { return viewport().width }
     let i_err = reply(&i_out).unwrap_err();
     assert!(i_err.contains("only available on devices"), "{i_err}");
 }
+
+#[test]
+fn tappable_rows_and_style_props_end_to_end() {
+    let src = r#"
+object Ui {
+  rows: number = 0
+  btns: number = 0
+  cols: number = 0
+  enabled: boolean = true
+  disabled: boolean = false
+  note: string = ""
+  hitRow() { this.rows += 1 }
+  hitBtn() { this.btns += 1 }
+  hitCol() { this.cols += 1 }
+  toggleEnabled() { this.enabled = !this.enabled }
+  toggleDisabled() { this.disabled = !this.disabled }
+  setNote(s: string) { this.note = s }
+}
+function App() {
+  const ui = Ui.get("main")
+  return <Column padding={10}>
+    <Row id="row" label="Order row" disabled={ui.disabled} onPress={ui.enabled ? () => ui.hitRow() : null} paddingX={16} paddingY={8}>
+      <Text id="order">Order 12</Text>
+      <Button id="inner" onPress={() => ui.hitBtn()}>Cancel</Button>
+    </Row>
+    <Column id="tap-form" label="Row keeps label" onPress={() => ui.hitCol()}>
+      <Input id="inside-tap" value={ui.note} onChange={v => ui.setNote(v)} />
+    </Column>
+    <Column id="plain-form" label="Email">
+      <Input id="plain-input" value={ui.note} onChange={v => ui.setNote(v)} />
+    </Column>
+    <Row id="chips" wrap={true} gap={10} padding={8}>
+      <Column id="c1" minWidth={120} maxWidth={180} opacity={0.8} shadow={2} paddingX={10} paddingY={6}><Text textAlign="center">One</Text></Column>
+      <Column id="c2" minWidth={120}><Text>Two</Text></Column>
+      <Column id="c3" minWidth={120}><Text>Three</Text></Column>
+    </Row>
+  </Column>
+}
+"#;
+    let (mut rt, _) = Runtime::boot(compile(src).unwrap(), Box::new(MemStore::default()), Options::new(1.0, 1)).unwrap();
+    struct FixedMeasure;
+    impl tj_core::ui::layout::Measure for FixedMeasure {
+        fn measure(&mut self, _node: u32, _max_width: Option<f32>) -> (f32, f32) {
+            (60.0, 20.0)
+        }
+    }
+    rt.set_measure(Box::new(FixedMeasure));
+
+    // Check label preservation on tappable Column vs label transfer on plain Column.
+    let snap = rt.inspect();
+    let root_children = snap["tree"][0]["children"].as_array().unwrap();
+    let tap_form = &root_children[1];
+    assert_eq!(tap_form["props"]["label"], json!("Row keeps label"));
+    assert_eq!(tap_form["children"][0]["props"].get("label"), None);
+    let plain_form = &root_children[2];
+    assert_eq!(plain_form["props"].get("label"), None);
+    assert_eq!(plain_form["children"][0]["props"]["label"], json!("Email"));
+
+    // Press inner Text ("Order 12") -> walks up to Row onPress; press inner Button ("Cancel") -> fires only Button.
+    let o1 = rt.handle(2.0, Input::Ui { target: tj_core::Target::Text { text: "Order 12".into() }, event: "onPress".into(), value: Json::Null, reply: Some(1) });
+    assert!(reply(&o1).is_ok());
+    let o2 = rt.handle(3.0, Input::Ui { target: tj_core::Target::Text { text: "Cancel".into() }, event: "onPress".into(), value: Json::Null, reply: Some(2) });
+    assert!(reply(&o2).is_ok());
+    let o3 = rt.handle(4.0, Input::Ui { target: tj_core::Target::Id { id: "tap-form".into() }, event: "onPress".into(), value: Json::Null, reply: Some(3) });
+    assert!(reply(&o3).is_ok());
+    let snap_ui = rt.inspect();
+    let ui_state = &snap_ui["objects"].as_array().unwrap().iter().find(|o| o["object"] == "Ui/main").unwrap()["state"];
+    assert_eq!(ui_state["rows"], json!(1));
+    assert_eq!(ui_state["btns"], json!(1));
+    assert_eq!(ui_state["cols"], json!(1));
+
+    // Disabling row blocks onPress and keeps handler off.
+    let _ = rt.handle(5.0, Input::Call { object: "Ui/main".into(), method: "toggleDisabled".into(), args: vec![], reply: Some(4), call: None, caller: None });
+    let dis_out = rt.handle(6.0, Input::Ui { target: tj_core::Target::Id { id: "row".into() }, event: "onPress".into(), value: Json::Null, reply: Some(5) });
+    assert!(reply(&dis_out).unwrap_err().contains("disabled"));
+
+    // Dynamically removing onPress emits PatchOp::Update with events: Some([]), and adding back emits ["onPress"].
+    let _ = rt.handle(7.0, Input::Call { object: "Ui/main".into(), method: "toggleDisabled".into(), args: vec![], reply: Some(6), call: None, caller: None });
+    let rm_out = rt.handle(8.0, Input::Call { object: "Ui/main".into(), method: "toggleEnabled".into(), args: vec![], reply: Some(7), call: None, caller: None });
+    let has_empty_events = rm_out.iter().any(|o| matches!(o, Output::Patch { ops } if ops.iter().any(|op| matches!(op, tj_core::PatchOp::Update { events: Some(ev), .. } if ev.is_empty()))));
+    assert!(has_empty_events, "expected empty events patch: {rm_out:?}");
+
+    let add_out = rt.handle(9.0, Input::Call { object: "Ui/main".into(), method: "toggleEnabled".into(), args: vec![], reply: Some(8), call: None, caller: None });
+    let has_press_event = add_out.iter().any(|o| matches!(o, Output::Patch { ops } if ops.iter().any(|op| matches!(op, tj_core::PatchOp::Update { events: Some(ev), .. } if ev == &vec!["onPress".to_string()]))));
+    assert!(has_press_event, "expected restored onPress patch: {add_out:?}");
+
+    // Layout at 320px width verifies Row wrap + minWidth/maxWidth + paddingX/paddingY frames.
+    let lout = rt.handle(10.0, Input::Layout { width: 320.0, height: 600.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    let frames = lout.iter().find_map(|o| match o { Output::Frames { frames } => Some(frames), _ => None }).expect("frames");
+    let snap2 = rt.inspect();
+    let chips = &snap2["tree"][0]["children"][3];
+    let c1_id = chips["children"][0]["id"].as_u64().unwrap() as u32;
+    let c2_id = chips["children"][1]["id"].as_u64().unwrap() as u32;
+    let c3_id = chips["children"][2]["id"].as_u64().unwrap() as u32;
+    let f1 = frames.iter().find(|f| f.id == c1_id).unwrap();
+    let f2 = frames.iter().find(|f| f.id == c2_id).unwrap();
+    let f3 = frames.iter().find(|f| f.id == c3_id).unwrap();
+    assert_eq!(f1.w, 120.0);
+    assert_eq!(f1.h, 32.0); // 20 + 2*6 paddingY
+    assert_eq!(f1.y, 8.0);
+    assert_eq!(f2.y, 14.0); // centered vertically beside 32px-tall c1 on row 1
+    assert!(f3.y >= f1.y + f1.h, "3rd chip (120w) must wrap onto next row: f1={f1:?}, f3={f3:?}");
+}

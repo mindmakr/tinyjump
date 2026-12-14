@@ -21,12 +21,12 @@ pub struct Kind {
 
 /// Props every component accepts: identity, accessibility and layout/style.
 pub const COMMON_PROPS: &[&str] = &[
-    "id", "key", "label", "padding", "margin", "gap", "align", "justify", "grow", "width", "height", "color", "background", "radius", "size", "weight", "border",
+    "id", "key", "label", "padding", "paddingX", "paddingY", "margin", "gap", "align", "justify", "grow", "width", "minWidth", "maxWidth", "height", "color", "background", "radius", "size", "weight", "border", "textAlign", "opacity", "shadow",
 ];
 
 pub const KINDS: &[Kind] = &[
-    Kind { name: "Column", props: &[], events: &[], content: Content::Nodes },
-    Kind { name: "Row", props: &[], events: &[], content: Content::Nodes },
+    Kind { name: "Column", props: &["disabled"], events: &["onPress"], content: Content::Nodes },
+    Kind { name: "Row", props: &["disabled", "wrap"], events: &["onPress"], content: Content::Nodes },
     Kind { name: "Scroll", props: &[], events: &[], content: Content::Nodes },
     Kind { name: "Spacer", props: &[], events: &[], content: Content::None },
     Kind { name: "Text", props: &["lines"], events: &[], content: Content::Text },

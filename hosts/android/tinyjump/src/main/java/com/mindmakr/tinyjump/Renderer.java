@@ -2,6 +2,7 @@ package com.mindmakr.tinyjump;
 
 import android.content.Context;
 import android.content.res.Configuration;
+import android.content.res.TypedArray;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -12,6 +13,7 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -19,10 +21,13 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.ViewTreeObserver;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -421,13 +426,17 @@ final class Renderer {
                     n.events = strings(op.getJSONArray("events"));
                     nodes.put(id, n);
                     setProps(n, props, true);
+                    syncPressable(n);
                     break;
                 }
                 case "update": {
                     Node n = nodes.get(id);
                     if (n == null) break;
-                    if (op.has("events")) n.events = strings(op.getJSONArray("events"));
-                    setProps(n, op.getJSONObject("props"), false);
+                    boolean hasEvents = op.has("events");
+                    if (hasEvents) n.events = strings(op.getJSONArray("events"));
+                    JSONObject uProps = op.getJSONObject("props");
+                    setProps(n, uProps, false);
+                    if (hasEvents || uProps.has("disabled")) syncPressable(n);
                     break;
                 }
                 case "children": {
@@ -860,7 +869,7 @@ final class Renderer {
             Object v = props.get(k);
             boolean none = v == JSONObject.NULL;
             if (none) n.props.remove(k); else n.props.put(k, v);
-            if ("background".equals(k) || "radius".equals(k) || "border".equals(k)) box = true;
+            if ("background".equals(k) || "radius".equals(k) || "border".equals(k) || "shadow".equals(k)) box = true;
             if ("Tabs".equals(n.kind) && "items".equals(k)) tabsItemsChanged = true;
             if ("Tabs".equals(n.kind) && "value".equals(k)) tabsValueChanged = true;
             if ("List".equals(n.kind) && "horizontal".equals(k)) listAxisChanged = true;
@@ -970,11 +979,45 @@ final class Renderer {
                     view.setContentDescription(none ? null : String.valueOf(v));
                     break;
                 case "padding":
+                case "paddingX":
+                case "paddingY":
                     // Containers are padded by the core's layout; leaves draw their own padding.
                     if (n.container == null) {
-                        int p = none ? 0 : px(((Number) v).doubleValue());
-                        view.setPadding(p, p, p, p);
+                        double base = n.props.optDouble("padding", 0);
+                        int padX = px(n.props.optDouble("paddingX", base));
+                        int padY = px(n.props.optDouble("paddingY", base));
+                        view.setPadding(padX, padY, padX, padY);
                     }
+                    break;
+                case "textAlign":
+                    if (text != null) {
+                        String ta = none ? "" : String.valueOf(v);
+                        int vert = text.getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
+                        if (vert == 0) vert = "Button".equals(n.kind) ? Gravity.CENTER_VERTICAL : Gravity.TOP;
+                        switch (ta) {
+                            case "center":
+                                text.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+                                break;
+                            case "end":
+                                text.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_END);
+                                break;
+                            case "left":
+                                text.setTextAlignment(View.TEXT_ALIGNMENT_GRAVITY);
+                                text.setGravity(Gravity.LEFT | vert);
+                                break;
+                            case "right":
+                                text.setTextAlignment(View.TEXT_ALIGNMENT_GRAVITY);
+                                text.setGravity(Gravity.RIGHT | vert);
+                                break;
+                            default:
+                                text.setTextAlignment("Button".equals(n.kind) ? View.TEXT_ALIGNMENT_CENTER : View.TEXT_ALIGNMENT_VIEW_START);
+                                break;
+                        }
+                        text.requestLayout();
+                    }
+                    break;
+                case "opacity":
+                    view.setAlpha(none || !(v instanceof Number) ? 1f : Math.max(0f, Math.min(1f, ((Number) v).floatValue())));
                     break;
                 case "color":
                     if (text != null) {
@@ -1050,8 +1093,12 @@ final class Renderer {
             }
         }
         double radius = n.props.optDouble("radius", 0);
+        int shadowLvl = (int) Math.round(n.props.optDouble("shadow", 0));
+        float elev = shadowLvl <= 0 ? 0f : (shadowLvl == 1 ? px(2) : (shadowLvl == 2 ? px(6) : px(12)));
+        n.view.setElevation(elev);
         Object border = n.props.opt("border");
         if (bg == null && radius == 0 && border == null) {
+            n.view.setClipToOutline(false);
             if (n.customBackground) n.view.setBackground(n.defaultBackground);
             n.customBackground = false;
             return;
@@ -1076,6 +1123,51 @@ final class Renderer {
             d.setStroke(px(width), c);
         }
         n.view.setBackground(d);
+        n.view.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        n.view.setClipToOutline(radius > 0);
+    }
+
+    private void syncPressable(final Node n) {
+        if (!"Column".equals(n.kind) && !"Row".equals(n.kind)) return;
+        boolean pressable = n.events.contains("onPress");
+        boolean disabled = n.props.optBoolean("disabled", false);
+        if (pressable) {
+            n.view.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (!n.props.optBoolean("disabled", false)) fire(n, "onPress", JSONObject.NULL);
+                }
+            });
+            n.view.setEnabled(!disabled);
+            n.view.setClickable(true);
+            n.view.setFocusable(!disabled);
+            n.view.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.setClassName(Button.class.getName());
+                }
+            });
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                if (!disabled) {
+                    TypedArray ta = ctx.obtainStyledAttributes(new int[]{android.R.attr.selectableItemBackground});
+                    Drawable ripple = ta.getDrawable(0);
+                    ta.recycle();
+                    n.view.setForeground(ripple);
+                } else {
+                    n.view.setForeground(null);
+                }
+            }
+        } else {
+            n.view.setOnClickListener(null);
+            n.view.setClickable(false);
+            n.view.setFocusable(false);
+            n.view.setEnabled(true);
+            n.view.setAccessibilityDelegate(null);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                n.view.setForeground(null);
+            }
+        }
     }
 
     /** CSS-style colors: #rgb, #rrggbb, #rrggbbaa, or a basic name. */

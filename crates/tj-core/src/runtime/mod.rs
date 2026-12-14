@@ -617,9 +617,12 @@ impl Runtime {
                 }
             }
             Input::Ui { target, event, value, reply } => {
-                let handler = self.tree.find(&target).and_then(|node| self.tree.handler(node, &event).cloned());
-                match handler {
-                    Some(h) => match self.fiber_for(&h, vec![Value::from_json(&value)]) {
+                let node = self.tree.find_for_event(&target, &event);
+                if event == "onPress" && node.is_some_and(|n| self.tree.is_disabled(n)) {
+                    self.reply(reply, Err(("control is disabled".into(), None)));
+                } else {
+                    match node.and_then(|n| self.tree.handler(n, &event).cloned()) {
+                        Some(h) => match self.fiber_for(&h, vec![Value::from_json(&value)]) {
                         Ok(mut f) => {
                             f.caller = self.local();
                             self.ran_code = true;
@@ -654,9 +657,10 @@ impl Runtime {
                                 }
                             }
                         }
-                        Err(e) => self.reply(reply, Err((e.message(), e.field()))),
-                    },
-                    None => self.reply(reply, Err((format!("no {event} handler on {target:?}"), None))),
+                    Err(e) => self.reply(reply, Err((e.message(), e.field()))),
+                },
+                None => self.reply(reply, Err((format!("no {event} handler on {target:?}"), None))),
+                }
                 }
             }
             Input::EffectDone { id, ok, error, field, unreachable } => {

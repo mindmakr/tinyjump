@@ -1553,7 +1553,7 @@ impl<'a> Checker<'a> {
                 if kind.name == "Native" && name == "name" && !self.assignable(&t, &Ty::Str) {
                     self.error(format!("<Native> name expects a string, got {t}"), v.span);
                 }
-                if kind.is_event(name) && !matches!(self.deref(&t), Ty::Func(_) | Ty::Any | Ty::Null) {
+                if kind.is_event(name) && !matches!(strip_null(self.deref(&t)), Ty::Func(_) | Ty::Any | Ty::Null) {
                     self.error(format!("<{}> {name} expects a function, got {t}", el.tag), v.span);
                 }
             }

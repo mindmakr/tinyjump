@@ -72,12 +72,29 @@ fn dimension(props: &Map<String, Json>, key: &str) -> Dimension {
     }
 }
 
+fn length_auto(props: &Map<String, Json>, key: &str) -> LengthPercentageAuto {
+    match props.get(key) {
+        Some(Json::Number(n)) => LengthPercentageAuto::length(n.as_f64().unwrap_or(0.0) as f32),
+        Some(Json::String(s)) => s.strip_suffix('%').and_then(|p| p.trim().parse::<f32>().ok()).map_or(LengthPercentageAuto::auto(), |p| LengthPercentageAuto::percent(p / 100.0)),
+        _ => LengthPercentageAuto::auto(),
+    }
+}
+
 fn style(n: &Node, direction: Direction, in_scroll_parent: bool) -> Style {
     let p = &n.props;
     let kind = &*n.kind;
     let axis = scroll_axis(n);
-    let mut s = Style { direction, size: Size { width: dimension(p, "width"), height: dimension(p, "height") }, ..Style::default() };
+    let mut s = Style {
+        direction,
+        size: Size { width: dimension(p, "width"), height: dimension(p, "height") },
+        min_size: Size { width: length_auto(p, "minWidth"), height: LengthPercentageAuto::auto() },
+        max_size: Size { width: length_auto(p, "maxWidth"), height: LengthPercentageAuto::auto() },
+        ..Style::default()
+    };
     s.flex_direction = if kind == "Row" || axis == ScrollAxis::Horizontal { FlexDirection::Row } else { FlexDirection::Column };
+    if kind == "Row" && p.get("wrap").and_then(Json::as_bool).unwrap_or(false) {
+        s.flex_wrap = FlexWrap::Wrap;
+    }
     s.align_items = match p.get("align").and_then(Json::as_str) {
         Some("start") => AlignItems::FLEX_START,
         Some("center") => AlignItems::CENTER,
@@ -101,9 +118,18 @@ fn style(n: &Node, direction: Direction, in_scroll_parent: bool) -> Style {
         s.margin = Rect { left: m, right: m, top: m, bottom: m };
     }
     // Leaves draw their own padding natively (it is part of their measured size).
-    if let (Some(pad), false) = (num(p, "padding"), is_measured(n)) {
-        let pad = LengthPercentage::length(pad);
-        s.padding = Rect { left: pad, right: pad, top: pad, bottom: pad };
+    if !is_measured(n) {
+        let base = num(p, "padding").unwrap_or(0.0);
+        let px = num(p, "paddingX").unwrap_or(base);
+        let py = num(p, "paddingY").unwrap_or(base);
+        if px != 0.0 || py != 0.0 {
+            s.padding = Rect {
+                left: LengthPercentage::length(px),
+                right: LengthPercentage::length(px),
+                top: LengthPercentage::length(py),
+                bottom: LengthPercentage::length(py),
+            };
+        }
     }
     if let Some(g) = num(p, "grow") {
         s.flex_grow = g;
@@ -495,5 +521,52 @@ mod tests {
         assert_eq!(bottom2.y + bottom2.h, 844.0, "bottom bar stays pinned on screen when Scroll overflows");
         assert_eq!(scroll2.h, 804.0);
         assert_eq!(scroll2.content, Some(1000.0));
+    }
+
+    #[test]
+    fn style_props_min_max_width_padding_axes_and_row_wrap() {
+        let mut texts = HashMap::new();
+        texts.insert(2, "ABCDEFGHIJ".into()); // 80x20
+        texts.insert(3, "ABCDEFGHIJ".into()); // 80x20
+        texts.insert(4, "ABCDEFGHIJ".into()); // 80x20
+        texts.insert(5, "ABCDEFGHIJ".into()); // 80x20
+        let mut tree = Tree::default();
+        tree.update(vec![v("Row", json!({ "wrap": true, "padding": 10, "paddingX": 20, "gap": 10 }), vec![
+            text("ABCDEFGHIJ", json!({})),
+            text("ABCDEFGHIJ", json!({})),
+            text("ABCDEFGHIJ", json!({})),
+            text("ABCDEFGHIJ", json!({})),
+        ])]);
+        let mut frames = Layout::default().compute(&tree, 300.0, 600.0, false, &mut Fake(texts));
+        frames.sort_by_key(|f| f.id);
+        // Inner width = 300 - 2*20 = 260; 3 * 80 + 2 * 10 = 260 fits on row 1, 4th wraps onto row 2.
+        assert_eq!(frames[1].x, 20.0);
+        assert_eq!(frames[1].y, 10.0);
+        assert_eq!(frames[4].y, 40.0); // 10 top pad + 20 line + 10 gap
+
+        let mut texts2 = HashMap::new();
+        texts2.insert(3, "ABCDEFGHIJKLMNO".into()); // 120 wide unwrapped
+        let mut tree2 = Tree::default();
+        tree2.update(vec![v("Column", json!({ "align": "start" }), vec![
+            v("Column", json!({ "minWidth": 150, "maxWidth": 200, "paddingX": 12, "paddingY": 6 }), vec![
+                text("ABCDEFGHIJKLMNO", json!({})),
+            ]),
+        ])]);
+        let mut frames2 = Layout::default().compute(&tree2, 300.0, 600.0, false, &mut Fake(texts2));
+        frames2.sort_by_key(|f| f.id);
+        assert_eq!(frames2[1].w, 150.0);
+        assert_eq!(frames2[1].h, 32.0); // 20 + 2*6
+
+        // maxWidth clamps wide child text and triggers wrapping.
+        let mut texts3 = HashMap::new();
+        texts3.insert(2, "1234567890 1234567890".into()); // 168px wide; wraps at space inside 100px
+        let mut tree3 = Tree::default();
+        tree3.update(vec![v("Column", json!({ "maxWidth": 100 }), vec![
+            text("1234567890 1234567890", json!({})),
+        ])]);
+        let mut frames3 = Layout::default().compute(&tree3, 300.0, 600.0, false, &mut Fake(texts3));
+        frames3.sort_by_key(|f| f.id);
+        assert!(frames3[0].w <= 100.0, "maxWidth=100 must clamp width: {:?}", frames3[0]);
+        assert!(frames3[1].h >= 40.0, "clamped text must wrap onto >=2 lines: {:?}", frames3[1]);
     }
 }
