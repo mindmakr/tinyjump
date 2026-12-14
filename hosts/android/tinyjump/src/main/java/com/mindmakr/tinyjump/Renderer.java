@@ -12,6 +12,7 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -68,9 +69,16 @@ final class Renderer {
         /** Content size in pixels when this box scrolls; 0 otherwise. */
         int contentWidth;
         int contentHeight;
+        Runnable onConfigChange;
 
         FrameBox(Context c) {
             super(c);
+        }
+
+        @Override
+        protected void onConfigurationChanged(Configuration newConfig) {
+            super.onConfigurationChanged(newConfig);
+            if (onConfigChange != null) onConfigChange.run();
         }
 
         @Override
@@ -1180,5 +1188,22 @@ final class Renderer {
     float[] viewportDp() {
         if (root.getWidth() == 0 || root.getHeight() == 0) return null;
         return new float[] {root.getWidth() / density, root.getHeight() / density};
+    }
+
+    boolean isDark() {
+        return (ctx.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    float textScale() {
+        float s = ctx.getResources().getConfiguration().fontScale;
+        return s > 0f ? s : 1f;
+    }
+
+    boolean reducedMotion() {
+        try {
+            return Settings.Global.getFloat(ctx.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 }

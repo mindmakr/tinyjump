@@ -4476,15 +4476,15 @@ function App() {
     let (mut lrt, _) = Runtime::boot(compile(fmt_src).unwrap(), Box::new(MemStore::default()), Options::new(1.0, 1)).unwrap();
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
     lrt.set_measure(Box::new(CountingMeasure(calls.clone())));
-    let _ = lrt.handle(1.0, Input::Layout { width: 390.0, height: 844.0, rtl: false });
+    let _ = lrt.handle(1.0, Input::Layout { width: 390.0, height: 844.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
     let after_first = calls.get();
     assert!(after_first > 0);
     // Same locale -> cached (no new measure calls).
-    let _ = lrt.handle(2.0, Input::Layout { width: 390.0, height: 844.0, rtl: false });
+    let _ = lrt.handle(2.0, Input::Layout { width: 390.0, height: 844.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
     assert_eq!(calls.get(), after_first);
     // Switching locale invalidates cache -> `<Format>` is re-measured.
     let _ = lrt.handle(3.0, Input::Locale { locale: "de-DE".into() });
-    let _ = lrt.handle(4.0, Input::Layout { width: 390.0, height: 844.0, rtl: false });
+    let _ = lrt.handle(4.0, Input::Layout { width: 390.0, height: 844.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
     assert!(calls.get() > after_first, "locale change must invalidate layout measurement cache");
 }
 
@@ -4545,7 +4545,7 @@ function App() {
         }
     }
     rt.set_measure(Box::new(FixedMeasure));
-    let layout_out = rt.handle(1002.0, Input::Layout { width: 320.0, height: 480.0, rtl: false });
+    let layout_out = rt.handle(1002.0, Input::Layout { width: 320.0, height: 480.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
     let frames: Vec<_> = layout_out
         .iter()
         .filter_map(|o| match o {
@@ -7181,4 +7181,150 @@ fn a_new_version_lists_the_messages_that_were_part_way() {
     let next = { drop(next); desk(&store, 4.0) };
     let list = failed(&next);
     assert_eq!((list.len(), &list[0]["method"], &list[0]["partly"]), (1, &json!("late"), &json!(true)), "{list:?}");
+}
+
+#[test]
+fn viewport_defaults_adaptive_switch_and_no_extra_renders() {
+    let src = r##"
+object Ui {
+  selected: string = "a"
+  draft: string = ""
+  select(v: string) { this.selected = v }
+  setDraft(v: string) { this.draft = v }
+}
+function App() {
+  const s = viewport()
+  const ui = Ui.get("main")
+  return s.width < 768
+    ? <Column id="phone" background={s.dark ? "#111827" : "#ffffff"}>
+        <Text id="info">{`${s.width}x${s.height}:${s.dark}:${s.reducedMotion}:${s.textScale}`}</Text>
+        <Text id="sel">{ui.selected}</Text>
+        <Input id="draft" value={ui.draft} onChange={v => ui.setDraft(v)} />
+      </Column>
+    : <Row id="desktop" background={s.dark ? "#111827" : "#ffffff"}>
+        <Text id="info">{`${s.width}x${s.height}:${s.dark}:${s.reducedMotion}:${s.textScale}`}</Text>
+        <Text id="sel">{ui.selected}</Text>
+        <Input id="draft" value={ui.draft} onChange={v => ui.setDraft(v)} />
+      </Row>
+}
+"##;
+    let prog = compile(src).expect("viewport app compiles");
+    let (mut rt, boot_out) = Runtime::boot(prog, Box::new(MemStore::default()), Options::new(1.0, 1)).expect("boot");
+    // 1. First render before any Layout input sees fixed defaults (width 0, phone shell).
+    assert!(boot_out.iter().any(|o| matches!(o, Output::Patch { ops } if ops.iter().any(|op| matches!(op, tj_core::PatchOp::Create { props, .. } if props.get("id") == Some(&json!("phone")))))));
+    let mut snap = rt.inspect();
+    assert_eq!(snap["tree"][0]["children"][0]["props"]["text"], json!("0x0:false:false:1"));
+
+    // Attach a counting measurer to verify measurement cache invalidation on textScale and patch-before-frames.
+    let measure_calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    struct CountMeasure(std::rc::Rc<std::cell::Cell<usize>>);
+    impl tj_core::ui::layout::Measure for CountMeasure {
+        fn measure(&mut self, _node: u32, _max_width: Option<f32>) -> (f32, f32) {
+            self.0.set(self.0.get() + 1);
+            (80.0, 24.0)
+        }
+    }
+    rt.set_measure(Box::new(CountMeasure(measure_calls.clone())));
+
+    // Type a draft and select an item before resizing across the 768 breakpoint.
+    let _ = rt.handle(2.0, Input::Ui { target: tj_core::Target::Id { id: "draft".into() }, event: "onChange".into(), value: json!("hello"), reply: None });
+    let _ = rt.handle(3.0, Input::Call { object: "Ui/main".into(), method: "select".into(), args: vec![json!("b")], reply: Some(1), call: None, caller: None });
+
+    // 2. First Layout (767x844) updates info text -> emits Patch and NO Frames.
+    let out1 = rt.handle(4.0, Input::Layout { width: 767.0, height: 844.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    assert!(out1.iter().any(|o| matches!(o, Output::Patch { ops } if !ops.is_empty())), "expected Patch on size change");
+    assert!(!out1.iter().any(|o| matches!(o, Output::Frames { .. })), "must not emit Frames when Patch was emitted");
+    let calls_before = measure_calls.get();
+
+    // Host sends follow-up Layout after applying Patch -> emits Frames and NO Patch (renders stays same).
+    let renders_before = rt.inspect()["metrics"]["renders"].as_u64().unwrap();
+    let out2 = rt.handle(5.0, Input::Layout { width: 767.0, height: 844.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    assert!(!out2.iter().any(|o| matches!(o, Output::Patch { .. })));
+    assert!(out2.iter().any(|o| matches!(o, Output::Frames { frames } if !frames.is_empty())));
+    assert_eq!(rt.inspect()["metrics"]["renders"].as_u64().unwrap(), renders_before);
+    assert!(measure_calls.get() > calls_before);
+
+    // 3. Crossing 767 -> 768 switches to desktop shell and keeps draft & selected item, preserving decimal textScale (1.3)!
+    let out3 = rt.handle(6.0, Input::Layout { width: 768.0, height: 1024.0, rtl: false, dark: Some(true), reduced_motion: Some(true), text_scale: Some(1.3) });
+    assert!(out3.iter().any(|o| matches!(o, Output::Patch { ops } if !ops.is_empty())));
+    assert!(!out3.iter().any(|o| matches!(o, Output::Frames { .. })));
+    let out4 = rt.handle(7.0, Input::Layout { width: 768.0, height: 1024.0, rtl: false, dark: Some(true), reduced_motion: Some(true), text_scale: Some(1.3) });
+    assert!(out4.iter().any(|o| matches!(o, Output::Frames { .. })));
+    snap = rt.inspect();
+    assert_eq!(snap["tree"][0]["kind"], json!("Row"));
+    assert_eq!(snap["tree"][0]["props"]["id"], json!("desktop"));
+    assert_eq!(snap["tree"][0]["props"]["background"], json!("#111827"));
+    assert_eq!(snap["tree"][0]["children"][0]["props"]["text"], json!("768x1024:true:true:1.3"));
+    assert_eq!(snap["tree"][0]["children"][1]["props"]["text"], json!("b"));
+    assert_eq!(snap["tree"][0]["children"][2]["props"]["value"], json!("hello"));
+
+    // 4. Same shell without info text change (e.g. a screen that branches only on s.width < 768, resizing 768 -> 900)
+    // emits Frames immediately when Patch is empty!
+    let branch_only = r#"
+function App() {
+  return viewport().width < 768 ? <Column id="p"><Text>Phone</Text></Column> : <Row id="d"><Text>Desktop</Text></Row>
+}
+"#;
+    let (mut brt, _) = Runtime::boot(compile(branch_only).unwrap(), Box::new(MemStore::default()), Options::new(1.0, 1)).unwrap();
+    brt.set_measure(Box::new(CountMeasure(measure_calls.clone())));
+    let _ = brt.handle(2.0, Input::Layout { width: 768.0, height: 800.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    let _ = brt.handle(3.0, Input::Layout { width: 768.0, height: 800.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    let resize_out = brt.handle(4.0, Input::Layout { width: 900.0, height: 800.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    assert!(!resize_out.iter().any(|o| matches!(o, Output::Patch { .. })));
+    assert!(resize_out.iter().any(|o| matches!(o, Output::Frames { frames } if !frames.is_empty())), "empty diff must emit Frames immediately");
+
+    // 5. Changing textScale invalidates measurement cache so widgets re-measure.
+    let m_before = measure_calls.get();
+    let _ = brt.handle(5.0, Input::Layout { width: 900.0, height: 800.0, rtl: false, dark: None, reduced_motion: None, text_scale: Some(1.5) });
+    assert!(measure_calls.get() > m_before, "textScale change must invalidate layout measurement cache");
+
+    // 6. Booking example (which never reads viewport()) must NOT render again on Layout changes!
+    let booking_src = example("booking");
+    let (mut bkt, _) = Runtime::boot(compile(&booking_src).unwrap(), Box::new(MemStore::default()), Options::new(1.0, 1)).unwrap();
+    let booking_renders = bkt.inspect()["metrics"]["renders"].as_u64().unwrap();
+    for (i, w) in [390.0f32, 768.0, 1280.0].into_iter().enumerate() {
+        let out = bkt.handle(2.0 + i as f64, Input::Layout { width: w, height: 844.0, rtl: false, dark: Some(i % 2 == 1), reduced_motion: Some(true), text_scale: Some(1.25) });
+        assert!(!out.iter().any(|o| matches!(o, Output::Patch { .. })));
+    }
+    assert_eq!(bkt.inspect()["metrics"]["renders"].as_u64().unwrap(), booking_renders);
+
+    // 7. Server compile error & runtime error guard (both server-only and combined single-runtime mode).
+    let err = compile("@server object S {\n  m(): number { return viewport().width }\n}").err().unwrap();
+    assert!(err.iter().any(|d| d.message.contains("viewport() cannot be called in @server code")), "{err:?}");
+    let field_err = compile("@server object S {\n  w: number = viewport().width\n}").err().unwrap();
+    assert!(field_err.iter().any(|d| d.message.contains("viewport() cannot be called in @server code")), "{field_err:?}");
+    let helper_src = r#"
+function helper(): number { return viewport().width }
+@server @read("anyone") object S {
+  @allow("anyone") m(): number { return helper() }
+}
+function App() {
+  return <Text>{`${viewport().width}`}</Text>
+}
+"#;
+    let (mut srt, _) = Runtime::boot(compile(helper_src).unwrap(), Box::new(MemStore::default()), Options { server: true, render: false, ..Options::new(1.0, 1) }).unwrap();
+    let srv_out = srt.handle(2.0, Input::Call { object: "S/main".into(), method: "m".into(), args: vec![], reply: Some(9), call: None, caller: who("user:ana", &[]) });
+    let srv_err = reply(&srv_out).unwrap_err();
+    assert!(srv_err.contains("only available on devices"), "{srv_err}");
+
+    // Single-runtime CLI mode (server: true, render: true): App() can call viewport(), while S.m() still rejects it.
+    let (mut crt, _) = Runtime::boot(compile(helper_src).unwrap(), Box::new(MemStore::default()), Options { server: true, render: true, ..Options::new(1.0, 1) }).unwrap();
+    let _ = crt.handle(2.0, Input::Layout { width: 500.0, height: 800.0, rtl: false, dark: None, reduced_motion: None, text_scale: None });
+    assert_eq!(crt.inspect()["tree"][0]["props"]["text"], json!("500"));
+    let csrv_out = crt.handle(3.0, Input::Call { object: "S/main".into(), method: "m".into(), args: vec![], reply: Some(10), call: None, caller: who("user:ana", &[]) });
+    let csrv_err = reply(&csrv_out).unwrap_err();
+    assert!(csrv_err.contains("only available on devices"), "{csrv_err}");
+
+    // Field initializer in @server object calling viewport() via helper also fails at runtime init.
+    let init_helper_src = r#"
+function helper(): number { return viewport().width }
+@server @read("anyone") object Bad {
+  w: number = helper()
+  @allow("anyone") ping(): number { return this.w }
+}
+"#;
+    let (mut irt, _) = Runtime::boot(compile(init_helper_src).unwrap(), Box::new(MemStore::default()), Options { server: true, render: true, ..Options::new(1.0, 1) }).unwrap();
+    let i_out = irt.handle(2.0, Input::Call { object: "Bad/main".into(), method: "ping".into(), args: vec![], reply: Some(11), call: None, caller: who("user:ana", &[]) });
+    let i_err = reply(&i_out).unwrap_err();
+    assert!(i_err.contains("only available on devices"), "{i_err}");
 }

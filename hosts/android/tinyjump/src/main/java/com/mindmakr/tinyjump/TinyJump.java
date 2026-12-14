@@ -83,13 +83,19 @@ public final class TinyJump {
     private TinyJump(Context context, ViewGroup root, String server) {
         renderer = new Renderer(context, root, this);
         sync = new Sync(this, server);
-        // A new screen size means a new layout.
+        // A new screen size or display preference means a new layout.
         renderer.root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override
             public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
                 if (r - l != or - ol || b - t != ob - ot) layout();
             }
         });
+        renderer.root.onConfigChange = new Runnable() {
+            @Override
+            public void run() {
+                layout();
+            }
+        };
     }
 
     /** Boots {@code source} into {@code root}. Throws with the compiler's message if it does not compile. */
@@ -216,7 +222,13 @@ public final class TinyJump {
         if (size == null) return;
         boolean rtl = renderer.root.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
         try {
-            send(input("layout").put("width", size[0]).put("height", size[1]).put("rtl", rtl));
+            send(input("layout")
+                    .put("width", size[0])
+                    .put("height", size[1])
+                    .put("rtl", rtl)
+                    .put("dark", renderer.isDark())
+                    .put("reducedMotion", renderer.reducedMotion())
+                    .put("textScale", Math.round(renderer.textScale() * 100.0) / 100.0));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }

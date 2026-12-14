@@ -82,7 +82,21 @@ impl AppState {
     fn layout(&mut self) {
         let (w, h) = self.renderer.viewport();
         if w > 0 && h > 0 {
-            let _ = self.send(json!({ "type": "layout", "width": w as f64, "height": h as f64, "rtl": self.renderer.rtl() }));
+            let dark = std::env::var("GTK_THEME")
+                .map(|t| {
+                    let lower = t.to_ascii_lowercase();
+                    lower.contains(":dark") || lower.contains("-dark")
+                })
+                .unwrap_or(false);
+            let _ = self.send(json!({
+                "type": "layout",
+                "width": w as f64,
+                "height": h as f64,
+                "rtl": self.renderer.rtl(),
+                "dark": dark,
+                "reducedMotion": false,
+                "textScale": 1.0
+            }));
         }
     }
 

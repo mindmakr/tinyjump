@@ -91,14 +91,20 @@ pub enum Input {
         #[serde(default)]
         seq: Option<u64>,
     },
-    /// Native hosts: lay the screen out in this viewport (points/dp) after applying patches
-    /// or when the screen size changes. Answered with [`Output::Frames`].
-    /// `rtl` mirrors the layout for right-to-left locales (Arabic, Urdu, Hebrew, ...).
+    /// Hosts: lay the screen out in this viewport (points/dp/CSS px) after applying patches
+    /// or when the screen size or display preferences change. Native hosts receive
+    /// [`Output::Frames`]; apps reading `viewport()` re-render when any value changes.
     Layout {
         width: f32,
         height: f32,
         #[serde(default)]
         rtl: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dark: Option<bool>,
+        #[serde(default, rename = "reducedMotion", skip_serializing_if = "Option::is_none")]
+        reduced_motion: Option<bool>,
+        #[serde(default, rename = "textScale", skip_serializing_if = "Option::is_none")]
+        text_scale: Option<f64>,
     },
     /// The host reached the server again (its change stream connected): queued server calls
     /// are retried now instead of waiting out their backoff.
@@ -274,6 +280,24 @@ impl Fields {
         }
     }
 
+    fn opt_flag(&mut self, key: &str) -> Result<Option<bool>, String> {
+        match self.take(key) {
+            Json::Null => Ok(None),
+            Json::Bool(b) => Ok(Some(b)),
+            _ => Err(format!("`{key}` must be true or false")),
+        }
+    }
+
+    fn opt_pos_f64(&mut self, key: &str) -> Result<Option<f64>, String> {
+        match self.take(key) {
+            Json::Null => Ok(None),
+            v => match v.as_f64() {
+                Some(n) if n.is_finite() && n > 0.0 => Ok(Some(n)),
+                _ => Err(format!("`{key}` must be a positive number")),
+            },
+        }
+    }
+
     fn opt_json(&mut self, key: &str) -> Option<Json> {
         Some(self.take(key)).filter(|v| !v.is_null())
     }
@@ -325,7 +349,24 @@ impl TryFrom<Json> for Input {
                     Input::EffectDone { id, ok: f.opt_json("ok"), error: f.opt_string("error")?, field: f.opt_string("field")?, unreachable: f.flag("unreachable")? }
                 }
                 "sync" => Input::Sync { object: f.string("object")?, state: f.take("state"), seq: f.opt_u64("seq")? },
-                "layout" => Input::Layout { width: f.number("width")? as f32, height: f.number("height")? as f32, rtl: f.flag("rtl")? },
+                "layout" => {
+                    let width = f.number("width")? as f32;
+                    if !width.is_finite() || width < 0.0 {
+                        return Err("`width` must be a finite non-negative number".into());
+                    }
+                    let height = f.number("height")? as f32;
+                    if !height.is_finite() || height < 0.0 {
+                        return Err("`height` must be a finite non-negative number".into());
+                    }
+                    Input::Layout {
+                        width,
+                        height,
+                        rtl: f.flag("rtl")?,
+                        dark: f.opt_flag("dark")?,
+                        reduced_motion: f.opt_flag("reducedMotion")?,
+                        text_scale: f.opt_pos_f64("textScale")?,
+                    }
+                }
                 "online" => Input::Online,
                 "identity" => Input::Identity { user: f.opt_string("user")?, roles: f.roles()? },
                 "entropy" => Input::Entropy { bytes: f.string("bytes")? },
@@ -392,7 +433,8 @@ mod tests {
             Input::EffectDone { id: 4, ok: None, error: Some("offline".into()), field: None, unreachable: true },
             Input::EffectDone { id: 5, ok: None, error: Some("Give a title".into()), field: Some("new-title".into()), unreachable: false },
             Input::Sync { object: "A/b".into(), state: json!({ "n": 1 }), seq: Some(9) },
-            Input::Layout { width: 390.0, height: 844.5, rtl: true },
+            Input::Layout { width: 390.0, height: 844.5, rtl: true, dark: None, reduced_motion: None, text_scale: None },
+            Input::Layout { width: 1024.0, height: 768.0, rtl: false, dark: Some(true), reduced_motion: Some(true), text_scale: Some(1.3) },
             Input::Online,
             Input::Identity { user: Some("user:ana".into()), roles: vec!["staff".into()] },
             Input::Identity { user: None, roles: Vec::new() },
@@ -417,6 +459,11 @@ mod tests {
         assert!(err(r#"{"type":"ui","target":{},"event":"onPress"}"#).contains("`target` needs `node`, `id` or `text`"));
         assert!(err(r#"{"type":"get","object":"A/b","caller":{"roles":["x"]}}"#).contains("missing `id`"));
         assert!(err(r#"{"type":"frame","dt":-0.1}"#).contains("finite non-negative"));
+        assert!(err(r#"{"type":"layout","width":-1,"height":100}"#).contains("finite non-negative"));
+        assert!(err(r#"{"type":"layout","width":1e300,"height":100}"#).contains("finite non-negative"));
+        assert!(err(r#"{"type":"layout","width":100,"height":1e300}"#).contains("finite non-negative"));
+        assert!(err(r#"{"type":"layout","width":100,"height":100,"dark":"yes"}"#).contains("true or false"));
+        assert!(err(r#"{"type":"layout","width":100,"height":100,"textScale":0}"#).contains("positive number"));
         assert!(err(r#"[1]"#).contains("an input must be a JSON object"));
     }
 }

@@ -34,6 +34,8 @@ pub const GLOBALS: &[Global] = &[
     ("check", || native("check", check)),
     // `t(key, params?)`: localized message lookup from `locales/*.json` (i18n.rs).
     ("t", || native("t", translate)),
+    // `viewport()`: screen size and display preferences on devices.
+    ("viewport", || native("viewport", viewport)),
     ("__fetch", || native("fetch", fetch)),
     // Only plugin modules (`tj:<name>`) may call these; apps import their typed functions.
     ("plugin", || native("plugin", plugin)),
@@ -183,6 +185,25 @@ fn object_entries(_: &mut Runtime, a: &[Value]) -> Result<Value, Exc> {
 fn date_now(rt: &mut Runtime, _: &[Value]) -> Result<Value, Exc> {
     rt.read_clock = true;
     Ok(Value::Num(rt.now()))
+}
+
+fn viewport(rt: &mut Runtime, _: &[Value]) -> Result<Value, Exc> {
+    if rt.in_server_context() {
+        return Err(Exc::msg("viewport() is only available on devices, not on the server"));
+    }
+    rt.read_viewport = true;
+    let v = rt.viewport;
+    Ok(Value::rec(
+        [
+            (Rc::from("width"), Value::Num(f64::from(v.width))),
+            (Rc::from("height"), Value::Num(f64::from(v.height))),
+            (Rc::from("dark"), Value::Bool(v.dark)),
+            (Rc::from("reducedMotion"), Value::Bool(v.reduced_motion)),
+            (Rc::from("textScale"), Value::Num(v.text_scale)),
+        ]
+        .into_iter()
+        .collect(),
+    ))
 }
 
 /// As JavaScript's: every byte of the UTF-8 text is `%XX` except letters, digits and

@@ -158,6 +158,17 @@ fn builtin(name: &str) -> Option<Ty> {
         "Error" => func(&[("message", Ty::Any, true)], None, rec(&[("name", Ty::Str), ("message", Ty::Str)])),
         "check" => func(&[("ok", Ty::Bool, false), ("field", Ty::Str, false), ("message", Ty::Str, false)], None, Ty::Null),
         "t" => func(&[("key", Ty::Str, false), ("params", Ty::Dict(Box::new(Ty::Any)), true)], None, Ty::Str),
+        "viewport" => func(
+            &[],
+            None,
+            rec(&[
+                ("width", Ty::Num),
+                ("height", Ty::Num),
+                ("dark", Ty::Bool),
+                ("reducedMotion", Ty::Bool),
+                ("textScale", Ty::Num),
+            ]),
+        ),
         "fetch" => func(&[("url", Ty::Str, false), ("init", Ty::Any, true)], None, Ty::Any),
         "caller" => rec(&[("id", Ty::Str), ("roles", Ty::Arr(Box::new(Ty::Str)))]),
         "plugin" => func(&[("name", Ty::Str, false), ("method", Ty::Str, false), ("args", Ty::Any, true)], None, Ty::Any),
@@ -260,6 +271,7 @@ struct Checker<'a> {
     scopes: Vec<HashMap<String, Var>>,
     generics: Vec<String>,
     this_obj: Option<Rc<str>>,
+    this_in_server_obj: bool,
     #[cfg(feature = "check")]
     this_server: bool,
     fns: Vec<FnCtx>,
@@ -285,6 +297,7 @@ pub fn check_with_locales(items: &[&Item], locales: &crate::i18n::Locales) -> Ve
         scopes: Vec::new(),
         generics: Vec::new(),
         this_obj: None,
+        this_in_server_obj: false,
         #[cfg(feature = "check")]
         this_server: false,
         fns: Vec::new(),
@@ -339,12 +352,12 @@ pub fn check_with_locales(items: &[&Item], locales: &crate::i18n::Locales) -> Ve
             }
             Item::Object(o) => {
                 let name: Rc<str> = Rc::from(o.name.as_str());
-                #[cfg(feature = "check")]
                 let is_server = o.decorators.iter().any(|d| d.name == "server");
                 for m in &o.methods {
                     let saved = c.this_obj.replace(name.clone());
                     let is_inv = m.decorators.iter().any(|d| d.name == "invariant");
                     let is_frame = m.decorators.iter().any(|d| d.name == "frame");
+                    let saved_in_server = std::mem::replace(&mut c.this_in_server_obj, is_server);
                     #[cfg(feature = "check")]
                     let saved_server = std::mem::replace(&mut c.this_server, is_server && !is_inv);
                     let fn_ty = c.function(&m.func, None);
@@ -382,6 +395,7 @@ pub fn check_with_locales(items: &[&Item], locales: &crate::i18n::Locales) -> Ve
                         }
                     }
                     c.this_obj = saved;
+                    c.this_in_server_obj = saved_in_server;
                     #[cfg(feature = "check")]
                     {
                         c.this_server = saved_server;
@@ -543,6 +557,9 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_object(&mut self, o: &ObjectDecl) {
+        let is_server = o.decorators.iter().any(|d| d.name == "server");
+        let prev_server = self.this_in_server_obj;
+        self.this_in_server_obj = is_server;
         let mut fields = IndexMap::new();
         for f in &o.fields {
             self.type_span = f.span;
@@ -561,8 +578,9 @@ impl<'a> Checker<'a> {
             };
             fields.insert(Rc::from(f.name.as_str()), ty);
         }
+        self.this_in_server_obj = prev_server;
         #[cfg(feature = "check")]
-        let server = o.decorators.iter().any(|d| d.name == "server");
+        let server = is_server;
         let methods = o.methods.iter().map(|m| (Rc::from(m.func.name.as_str()), self.signature(&m.func))).collect();
         #[cfg(feature = "check")]
         let private_methods = o.methods.iter().filter(|m| m.private).map(|m| Rc::from(m.func.name.as_str())).collect();
@@ -865,6 +883,12 @@ impl<'a> Checker<'a> {
                     if let ExprKind::Ident(name) = &callee.kind {
                         if name == "t" && self.var("t").is_none() {
                             return self.check_translate(args, sp);
+                        }
+                        if name == "viewport" && self.var("viewport").is_none() && self.this_in_server_obj {
+                            self.errors.push(
+                                Diagnostic::new("viewport() cannot be called in @server code", sp)
+                                    .hint("read viewport() in UI components or device-local objects and pass only the data a @server method needs"),
+                            );
                         }
                     }
                     let t = self.expr(callee, None);
@@ -1689,5 +1713,18 @@ mod tests {
             let in_prelude = prelude.items.iter().any(|i| matches!(i, Item::Function(f) if f.name == format!("__arr_{name}")));
             assert!(native || in_prelude, "runtime lacks array method {name}");
         }
+    }
+
+    #[test]
+    fn checks_viewport_builtin_and_rejects_server_calls() {
+        ok("function App() {\n  const v = viewport()\n  return v.width < 768 && !v.dark && !v.reducedMotion && v.textScale > 0 ? <Text>{`${v.width}x${v.height}`}</Text> : <Text>wide</Text>\n}");
+        assert_eq!(errors("function f() { return viewport().width + 1 }"), Vec::<String>::new());
+        assert_eq!(errors("function f() { return viewport().bogus }"), vec!["no field 'bogus' on { width: number; height: number; dark: boolean; reducedMotion: boolean; … }"]);
+        let server_errs = errors("@server object Room {\n  f() { return viewport().width }\n}");
+        assert_eq!(server_errs, vec!["viewport() cannot be called in @server code"]);
+        let inv_errs = errors("@server object Room {\n  @invariant ok(): boolean { return viewport().width >= 0 }\n}");
+        assert!(inv_errs.iter().any(|e| e.contains("viewport() cannot be called in @server code")), "{inv_errs:?}");
+        let field_errs = errors("@server object Room {\n  w: number = viewport().width\n}");
+        assert_eq!(field_errs, vec!["viewport() cannot be called in @server code"]);
     }
 }

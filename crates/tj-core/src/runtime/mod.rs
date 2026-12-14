@@ -210,6 +210,22 @@ impl Ord for Timer {
 /// together, requests are answered in between.
 const TIMER_BATCH: usize = 16;
 
+/// Current viewport dimensions and display preferences reported by the host.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Viewport {
+    pub width: f32,
+    pub height: f32,
+    pub dark: bool,
+    pub reduced_motion: bool,
+    pub text_scale: f64,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self { width: 0.0, height: 0.0, dark: false, reduced_motion: false, text_scale: 1.0 }
+    }
+}
+
 /// What a caller is told when the disk refused the change; nothing happened.
 pub(crate) const NOT_SAVED: &str = "the change could not be saved; try again";
 
@@ -283,6 +299,9 @@ pub struct Runtime {
     ran_code: bool,
     /// Set by `Date.now()`: a screen that read it is drawn again each minute.
     pub(crate) read_clock: bool,
+    /// Set by `viewport()`: a screen that read it is drawn again when viewport values change.
+    pub(crate) read_viewport: bool,
+    pub(crate) viewport: Viewport,
     /// When the pending `Clock` timer fires.
     clock: Option<f64>,
     now: f64,
@@ -334,6 +353,8 @@ pub struct Runtime {
     unload_after: f64,
     /// True while evaluating an `@invariant` method (forbids state mutation and I/O).
     pub(crate) in_invariant: bool,
+    /// True while evaluating `@server` class field defaults (rejects device-only `viewport()`).
+    pub(crate) in_server_init: bool,
     /// Active BCP-47 locale tag for `t()` translations (default `"en"`, or `"pseudo"`).
     pub(crate) locale: Rc<str>,
     outputs: Vec<Output>,
@@ -431,6 +452,8 @@ impl Runtime {
             max_object_bytes: opts.max_object_bytes,
             ran_code: false,
             read_clock: false,
+            read_viewport: false,
+            viewport: Viewport::default(),
             clock: None,
             now: opts.now,
             rng: if opts.seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { opts.seed },
@@ -464,6 +487,7 @@ impl Runtime {
             #[cfg(feature = "server")]
             unload_after: 0.0,
             in_invariant: false,
+            in_server_init: false,
             locale: Rc::from("en"),
             outputs: Vec::new(),
             metrics: Metrics::default(),
@@ -647,17 +671,38 @@ impl Runtime {
                     self.reply(None, Err((e, None)));
                 }
             }
-            // Without the layout engine (the web build) there is nothing to compute.
-            #[cfg(not(feature = "layout"))]
-            Input::Layout { .. } => {}
-            #[cfg(feature = "layout")]
-            Input::Layout { width, height, rtl } => {
-                if let Some(m) = self.measure.as_deref_mut() {
-                    let frames = self.layout.compute(&self.tree, width, height, rtl, m);
-                    if !frames.is_empty() {
-                        self.outputs.push(Output::Frames { frames });
+            Input::Layout { width, height, rtl, dark, reduced_motion, text_scale } => {
+                let next = Viewport {
+                    width,
+                    height,
+                    dark: dark.unwrap_or(self.viewport.dark),
+                    reduced_motion: reduced_motion.unwrap_or(self.viewport.reduced_motion),
+                    text_scale: text_scale.unwrap_or(self.viewport.text_scale),
+                };
+                let changed = next != self.viewport;
+                #[cfg(feature = "layout")]
+                let scale_changed = next.text_scale != self.viewport.text_scale;
+                self.viewport = next;
+                #[cfg(feature = "layout")]
+                if scale_changed {
+                    self.layout.clear_cache();
+                }
+                let patched = if changed && self.read_viewport && self.render {
+                    self.render_app()
+                } else {
+                    false
+                };
+                #[cfg(feature = "layout")]
+                if !patched {
+                    if let Some(m) = self.measure.as_deref_mut() {
+                        let frames = self.layout.compute(&self.tree, width, height, rtl, m);
+                        if !frames.is_empty() {
+                            self.outputs.push(Output::Frames { frames });
+                        }
                     }
                 }
+                #[cfg(not(feature = "layout"))]
+                let _ = (rtl, patched);
             }
             Input::Online => self.retry_calls_now(),
             Input::Frame { dt } => {
@@ -703,6 +748,26 @@ impl Runtime {
 
     pub(crate) fn now(&self) -> f64 {
         self.now
+    }
+
+    /// True while executing `@server` code: always on `server: true, render: false` servers,
+    /// and inside `@server` objects (methods, timers, invariants, or field defaults) in
+    /// combined single-runtime mode (`tj test`, `tj review`, `tj bench`).
+    pub(crate) fn in_server_context(&self) -> bool {
+        if self.in_server_init {
+            return true;
+        }
+        if !self.server {
+            return false;
+        }
+        if !self.render {
+            return true;
+        }
+        #[cfg(feature = "server")]
+        if self.running_this.as_ref().is_some_and(|o| self.program.objects[o.class as usize].server) {
+            return true;
+        }
+        false
     }
 
     /// Bytes no one can guess, once the host has sent `entropy`.

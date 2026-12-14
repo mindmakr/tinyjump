@@ -158,6 +158,14 @@ final class RootView: UIView {
             onResize?()
         }
     }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection)
+            || traitCollection.preferredContentSizeCategory != previousTraitCollection?.preferredContentSizeCategory {
+            onResize?()
+        }
+    }
 }
 
 /// A label that draws its own padding (leaf padding is part of a leaf's measured size).
@@ -239,6 +247,8 @@ final class Renderer {
 
     weak var tj: TinyJump?
     let root = RootView()
+    private weak var hostView: UIView?
+    private var bottomConstraint: NSLayoutConstraint?
     private var nodes: [Int: Node] = [:]
     var localeId: String = Locale.current.identifier.replacingOccurrences(of: "_", with: "-")
 
@@ -289,17 +299,34 @@ final class Renderer {
     /// The root follows `host`'s direction: set `host.semanticContentAttribute` to
     /// `.forceRightToLeft` (or `.forceLeftToRight`) to override the app's language.
     init(host: UIView) {
+        self.hostView = host
         root.semanticContentAttribute = host.semanticContentAttribute
         root.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(root)
         let safe = host.safeAreaLayoutGuide
+        let bottom = root.bottomAnchor.constraint(equalTo: safe.bottomAnchor)
+        bottomConstraint = bottom
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: safe.topAnchor),
             root.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             root.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            root.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
+            bottom,
         ])
         nodes[0] = Node(id: 0, kind: "Root", view: root, container: root)
+    }
+
+    func updateKeyboard(_ notification: Notification) {
+        guard let host = hostView, let bottom = bottomConstraint else { return }
+        if notification.name == UIResponder.keyboardWillHideNotification {
+            bottom.constant = 0
+        } else if let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+                  let win = host.window {
+            let local = host.convert(endFrame, from: win.screen.coordinateSpace)
+            let safeBottom = host.bounds.maxY - host.safeAreaInsets.bottom
+            let overlap = local.maxY > safeBottom ? max(0, safeBottom - local.minY) : 0
+            bottom.constant = -overlap
+        }
+        host.layoutIfNeeded()
     }
 
     /// Applies a patch; true if anything changed, so the screen needs a new layout.
@@ -388,6 +415,10 @@ final class Renderer {
     func viewportSize() -> CGSize? {
         root.bounds.width > 0 && root.bounds.height > 0 ? root.bounds.size : nil
     }
+
+    var isDark: Bool { root.traitCollection.userInterfaceStyle == .dark }
+    var reducedMotion: Bool { UIAccessibility.isReduceMotionEnabled }
+    var textScale: Double { Double(UIFontMetrics.default.scaledValue(for: 16.0) / 16.0) }
 
     // ---------- widgets ----------
 
