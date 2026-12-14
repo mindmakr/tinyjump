@@ -112,7 +112,7 @@ public final class MainActivity extends Activity {
         }
         if (children == null) return;
         for (String child : children) {
-            if (child.endsWith(".tj")) out.add(prefix + child);
+            if (child.endsWith(".tj") || ("locales/".equals(prefix) && child.endsWith(".json"))) out.add(prefix + child);
             else collect(dir + "/" + child, prefix + child + "/", out);
         }
     }

@@ -1,0 +1,532 @@
+// Neutral cross-platform Inbox example exercising scrolling, viewport(),
+// tappable rows, wrapped chips, style props, <Overlay> sheets/dialogs/toasts,
+// enter transitions, RTL mirroring, dark mode, and responsive split panes.
+
+type Reply = { id: number, from: string, body: string, mine: boolean, at: number }
+type Message = {
+  id: number,
+  from: string,
+  subject: string,
+  preview: string,
+  at: number,
+  unread: boolean,
+  starred: boolean,
+  archived: boolean,
+  replies: Reply[],
+}
+
+object Inbox {
+  items: Message[] = [
+    {
+      id: 1,
+      from: "Claire Bennett",
+      subject: "Q4 release checklist",
+      preview: "Updated the build matrix and verified offline sync.",
+      at: 1800000000000,
+      unread: true,
+      starred: true,
+      archived: false,
+      replies: [
+        { id: 101, from: "Claire Bennett", body: "Updated the build matrix and verified offline sync across mobile and desktop targets.", mine: false, at: 1800000000000 },
+        { id: 102, from: "You", body: "Looks solid — running the final verification pass this afternoon.", mine: true, at: 1800001800000 }
+      ]
+    },
+    {
+      id: 2,
+      from: "Tariq Al-Mansoor",
+      subject: "Arabic typography & spacing",
+      preview: "Checked right-to-left alignment on 390dp phones.",
+      at: 1799992000000,
+      unread: true,
+      starred: false,
+      archived: false,
+      replies: [
+        { id: 201, from: "Tariq Al-Mansoor", body: "Checked right-to-left alignment on 390dp phones; headers and chips mirror cleanly now.", mine: false, at: 1799992000000 }
+      ]
+    },
+    {
+      id: 3,
+      from: "Hana Takahashi",
+      subject: "Weekend maintenance window",
+      preview: "Database snapshot finishes at 02:00 UTC Sunday.",
+      at: 1799978000000,
+      unread: false,
+      starred: false,
+      archived: false,
+      replies: [
+        { id: 301, from: "Hana Takahashi", body: "Database snapshot finishes at 02:00 UTC Sunday with zero expected downtime.", mine: false, at: 1799978000000 }
+      ]
+    },
+    {
+      id: 4,
+      from: "Jonas Lindqvist",
+      subject: "Battery test notes",
+      preview: "Measured idle CPU usage across background wake timers.",
+      at: 1799960000000,
+      unread: false,
+      starred: true,
+      archived: false,
+      replies: [
+        { id: 401, from: "Jonas Lindqvist", body: "Measured idle CPU usage across background wake timers; all readings stay well below 1%.", mine: false, at: 1799960000000 }
+      ]
+    },
+    {
+      id: 5,
+      from: "Maya Patel",
+      subject: "Design workshop summary",
+      preview: "Shared the updated component tokens and contrast ratios.",
+      at: 1799940000000,
+      unread: false,
+      starred: false,
+      archived: false,
+      replies: [
+        { id: 501, from: "Maya Patel", body: "Shared the updated component tokens and contrast ratios for light and dark surfaces.", mine: false, at: 1799940000000 }
+      ]
+    }
+  ]
+
+  filter: string = "all"
+  tab: string = "inbox"
+  selectedId: number = 1
+  mobileDetail: boolean = false
+  replyDraft: string = ""
+  composeOpen: boolean = false
+  composeTo: string = ""
+  composeSubject: string = ""
+  composeBody: string = ""
+  confirmArchiveId: number = 0
+  toastKey: string = ""
+  themeMode: string = "system"
+  nextId: number = 6
+  nextReplyId: number = 600
+
+  setFilter(f: string) {
+    this.tab = "inbox"
+    this.filter = f
+  }
+  openNav(nav: string) {
+    if (nav === "starred") {
+      this.tab = "inbox"
+      this.filter = "starred"
+    } else if (nav === "inbox") {
+      this.tab = "inbox"
+      this.filter = "all"
+    } else {
+      this.tab = nav
+    }
+    this.mobileDetail = false
+  }
+  toggleSettings() {
+    this.tab = this.tab === "settings" ? "inbox" : "settings"
+    this.mobileDetail = false
+  }
+  backToList() { this.mobileDetail = false }
+
+  open(id: number) {
+    if (this.selectedId !== id) {
+      this.replyDraft = ""
+    }
+    this.selectedId = id
+    this.mobileDetail = true
+    const m = this.items.find(x => x.id === id)
+    if (m !== null) { m.unread = false }
+  }
+
+  toggleStar(id: number) {
+    const m = this.items.find(x => x.id === id)
+    if (m !== null) { m.starred = !m.starred }
+  }
+
+  setReply(s: string) { this.replyDraft = s }
+
+  sendReply() {
+    const body = this.replyDraft.trim()
+    if (body === "") { return }
+    const m = this.items.find(x => x.id === this.selectedId && !x.archived)
+    if (m === null) { return }
+    this.nextReplyId += 1
+    m.replies.push({ id: this.nextReplyId, from: "You", body, mine: true, at: Date.now() })
+    m.preview = body
+    this.replyDraft = ""
+    this.toastKey = "toast.sent"
+  }
+
+  openCompose() { this.composeOpen = true }
+  closeCompose() { this.composeOpen = false }
+  setComposeTo(v: string) { this.composeTo = v }
+  setComposeSubject(v: string) { this.composeSubject = v }
+  setComposeBody(v: string) { this.composeBody = v }
+
+  submitCompose() {
+    const to = this.composeTo.trim()
+    const sub = this.composeSubject.trim()
+    const body = this.composeBody.trim()
+    if (to === "" || sub === "" || body === "") { return }
+    const id = this.nextId
+    this.nextId += 1
+    this.nextReplyId += 1
+    this.items.unshift({
+      id,
+      from: to,
+      subject: sub,
+      preview: body,
+      at: Date.now(),
+      unread: false,
+      starred: false,
+      archived: false,
+      replies: [{ id: this.nextReplyId, from: "You", body, mine: true, at: Date.now() }]
+    })
+    this.selectedId = id
+    this.tab = "inbox"
+    this.filter = "all"
+    this.replyDraft = ""
+    this.composeTo = ""
+    this.composeSubject = ""
+    this.composeBody = ""
+    this.composeOpen = false
+    this.toastKey = "toast.composed"
+  }
+
+  askArchive(id: number) { this.confirmArchiveId = id }
+  closeConfirm() { this.confirmArchiveId = 0 }
+  confirmArchive() {
+    const m = this.items.find(x => x.id === this.confirmArchiveId)
+    if (m !== null) {
+      m.archived = true
+      m.unread = false
+      this.toastKey = "toast.archived"
+    }
+    this.confirmArchiveId = 0
+    this.mobileDetail = false
+    this.replyDraft = ""
+    const next = this.items.find(x => !x.archived)
+    this.selectedId = next !== null ? next.id : 0
+  }
+
+  restore(id: number) {
+    const m = this.items.find(x => x.id === id)
+    if (m !== null) {
+      m.archived = false
+      this.selectedId = m.id
+      this.toastKey = "toast.restored"
+    }
+  }
+
+  dismissToast() { this.toastKey = "" }
+
+  setTheme(mode: string) { this.themeMode = mode }
+  cycleTheme() {
+    this.themeMode = this.themeMode === "system" ? "dark" : this.themeMode === "dark" ? "light" : "system"
+  }
+}
+
+function App() {
+  const inbox = Inbox.get("main")
+  const vp = viewport()
+  const wide = vp.width >= 768
+  const dark = inbox.themeMode === "dark" || (inbox.themeMode === "system" && vp.dark)
+  const bgSurface = dark ? "#0f172a" : "#f8fafc"
+  const bgCard = dark ? "#1e293b" : "#ffffff"
+  const bgMine = dark ? "#1d4ed8" : "#dbeafe"
+  const fgOnMine = dark ? "#f8fafc" : "#0f172a"
+  const fgMutedOnMine = dark ? "#e2e8f0" : "#334155"
+  const accentCol = dark ? "#60a5fa" : "#2563eb"
+  const fgMuted = dark ? "#94a3b8" : "#64748b"
+  const borderCol = dark ? "#334155" : "#e2e8f0"
+  const chipBg = dark ? "#1e293b" : "#e2e8f0"
+
+  const visible = inbox.items.filter(m => {
+    if (inbox.filter === "unread") { return m.unread && !m.archived }
+    if (inbox.filter === "starred") { return m.starred && !m.archived }
+    return !m.archived
+  })
+  const archivedItems = inbox.items.filter(m => m.archived)
+  const unreadCount = inbox.items.filter(m => m.unread && !m.archived).length
+  const selected = inbox.items.find(m => m.id === inbox.selectedId && !m.archived)
+  const showSettings = inbox.tab === "settings"
+
+  return <Theme height="100%" width="100%" mode={inbox.themeMode} accent={accentCol} surface={bgSurface} muted={fgMuted}>
+    <Column id="shell" height="100%" width="100%">
+      <Row id="header" width="100%" justify="between" align="center" paddingX={14} paddingY={10} border={`1px ${borderCol}`}>
+        <Row gap={8} align="center" grow={1}>
+          <Text size={20} weight="bold">{t("app.title")}</Text>
+          <Text id="unread-badge" size={13} color={fgMuted}>{t("inbox.count", { count: unreadCount })}</Text>
+        </Row>
+        <Row gap={8} align="center">
+          {wide && (
+            <Button key="wide-settings-btn" id="wide-settings-btn" paddingX={10} paddingY={6} onPress={() => inbox.toggleSettings()}>
+              {showSettings ? t("nav.inbox") : t("nav.settings")}
+            </Button>
+          )}
+          <Button id="theme-toggle" paddingX={10} paddingY={6} onPress={() => inbox.cycleTheme()}>
+            {inbox.themeMode === "dark" ? t("theme.dark") : inbox.themeMode === "light" ? t("theme.light") : t("theme.system")}
+          </Button>
+          <Button id="new-msg-btn" paddingX={12} paddingY={6} onPress={() => inbox.openCompose()}>{t("action.new")}</Button>
+        </Row>
+      </Row>
+
+      {showSettings ? (
+        <Scroll key="settings-scroll" id="settings-scroll" grow={1} width="100%" padding={16}>
+          <Column gap={12}>
+            <Text size={18} weight="bold">{t("settings.heading")}</Text>
+            <Text color={fgMuted}>{t("settings.size", { w: Math.round(vp.width), h: Math.round(vp.height) })}</Text>
+            <Text color={fgMuted}>
+              {t("settings.prefs", {
+                dark: vp.dark ? t("pref.on") : t("pref.off"),
+                motion: vp.reducedMotion ? t("pref.on") : t("pref.off"),
+                scale: vp.textScale.toFixed(2)
+              })}
+            </Text>
+            <Text weight="bold">{t("theme.label")}</Text>
+            <Row wrap={true} gap={8}>
+              {["system", "light", "dark"].map(mode => (
+                <Row
+                  key={mode}
+                  id={`mode-${mode}`}
+                  minWidth={64}
+                  height={44}
+                  paddingX={16}
+                  align="center"
+                  justify="center"
+                  radius={12}
+                  background={inbox.themeMode === mode ? "#2563eb" : chipBg}
+                  onPress={() => inbox.setTheme(mode)}>
+                  <Text color={inbox.themeMode === mode ? "#ffffff" : null}>{t(`theme.${mode}`)}</Text>
+                </Row>
+              ))}
+            </Row>
+            <Text weight="bold">{t("settings.archived")}</Text>
+            {archivedItems.map(a => (
+              <Row key={a.id} width="100%" justify="between" align="center" paddingX={12} paddingY={8} radius={10} background={bgCard} opacity={0.75}>
+                <Column grow={1} gap={2}>
+                  <Text lines={1} weight="bold">{a.subject}</Text>
+                  <Text lines={1} size={12} color={fgMuted}>{a.from}</Text>
+                </Column>
+                <Button id={`restore-${a.id}`} paddingX={12} paddingY={6} onPress={() => inbox.restore(a.id)}>{t("action.restore")}</Button>
+              </Row>
+            ))}
+            {archivedItems.length === 0 && (
+              <Text color={fgMuted}>{t("empty.list")}</Text>
+            )}
+          </Column>
+        </Scroll>
+      ) : (
+        <Row key="workspace" id="workspace" grow={1} width="100%">
+          {(wide || !inbox.mobileDetail) && (
+            <Column key="list-pane" id="list-pane" width={wide ? 320 : "100%"} height="100%" border={wide ? `1px ${borderCol}` : null}>
+              <Row id="filter-chips" wrap={true} gap={8} paddingX={12} paddingY={8}>
+                {["all", "unread", "starred"].map(f => (
+                  <Row
+                    key={f}
+                    id={`chip-${f}`}
+                    minWidth={56}
+                    height={44}
+                    paddingX={16}
+                    align="center"
+                    justify="center"
+                    radius={16}
+                    background={inbox.filter === f ? "#2563eb" : chipBg}
+                    onPress={() => inbox.setFilter(f)}>
+                    <Text size={13} color={inbox.filter === f ? "#ffffff" : null}>{t(`filter.${f}`)}</Text>
+                  </Row>
+                ))}
+              </Row>
+              <Scroll key="list-scroll" id="list-scroll" grow={1} width="100%" paddingX={10} paddingY={4}>
+                <Column gap={8} paddingY={4}>
+                  {visible.map(m => {
+                    const isSel = m.id === inbox.selectedId && wide
+                    return <Row
+                      key={m.id}
+                      id={`thread-${m.id}`}
+                      label={`${m.from}: ${m.subject}`}
+                      width="100%"
+                      paddingX={12}
+                      paddingY={10}
+                      gap={8}
+                      align="center"
+                      radius={12}
+                      shadow={1}
+                      background={isSel ? bgMine : bgCard}
+                      onPress={() => inbox.open(m.id)}>
+                      <Column grow={1} gap={4}>
+                        <Row justify="between" align="center" gap={6}>
+                          <Text lines={1} grow={1} weight={m.unread ? "bold" : "normal"} color={isSel ? fgOnMine : null}>{m.from}</Text>
+                          <Time value={m.at} show="time" size={12} color={isSel ? fgMutedOnMine : fgMuted} />
+                        </Row>
+                        <Text weight={m.unread ? "bold" : "normal"} lines={1} color={isSel ? fgOnMine : null}>{m.subject}</Text>
+                        <Text size={13} color={isSel ? fgMutedOnMine : fgMuted} lines={1}>{m.preview}</Text>
+                      </Column>
+                      <Button
+                        id={`star-${m.id}`}
+                        label={m.starred ? t("action.unstar") : t("action.star")}
+                        minWidth={44}
+                        height={44}
+                        paddingX={10}
+                        onPress={() => inbox.toggleStar(m.id)}>
+                        {m.starred ? "★" : "☆"}
+                      </Button>
+                    </Row>
+                  })}
+                  {visible.length === 0 && (
+                    <Text textAlign="center" color={fgMuted} padding={24}>{t("empty.list")}</Text>
+                  )}
+                </Column>
+              </Scroll>
+            </Column>
+          )}
+
+          {(wide || inbox.mobileDetail) && (
+            <Column key="detail-pane" id="detail-pane" grow={1} height="100%">
+              {selected === null ? (
+                <Column key="detail-empty" grow={1} justify="center" align="center" padding={24}>
+                  <Text textAlign="center" color={fgMuted}>{t("empty.select")}</Text>
+                </Column>
+              ) : (
+                <Column key="detail-body" grow={1} height="100%">
+                  <Row key="detail-header" id="detail-header" width="100%" justify="between" align="center" paddingX={14} paddingY={10} gap={8} border={`1px ${borderCol}`}>
+                    <Row gap={8} align="center" grow={1}>
+                      {!wide && (
+                        <Button key="back-btn" id="back-btn" paddingX={10} paddingY={6} onPress={() => inbox.backToList()}>{t("action.back")}</Button>
+                      )}
+                      <Text id="detail-subject" size={17} weight="bold" lines={1} grow={1}>{selected.subject}</Text>
+                    </Row>
+                    <Button key="archive-btn" id="archive-btn" paddingX={10} paddingY={6} onPress={() => inbox.askArchive(selected.id)}>{t("action.archive")}</Button>
+                  </Row>
+                  <Scroll key={`thread-scroll-${selected.id}`} id="thread-scroll" grow={1} width="100%" padding={14}>
+                    <Column gap={10}>
+                      <Text textAlign="center" size={12} color={fgMuted}>{t("day.today")}</Text>
+                      {selected.replies.map(r => (
+                        <Row key={r.id} width="100%" justify={r.mine ? "end" : "start"}>
+                          <Column
+                            minWidth={120}
+                            maxWidth={480}
+                            paddingX={14}
+                            paddingY={10}
+                            gap={4}
+                            radius={14}
+                            shadow={1}
+                            enter="rise"
+                            background={r.mine ? bgMine : bgCard}>
+                            <Row justify="between" gap={12} align="center">
+                              <Text size={12} weight="bold" color={r.mine ? fgMutedOnMine : fgMuted}>
+                                {r.mine ? t("sender.you") : r.from}
+                              </Text>
+                              <Time value={r.at} show="time" size={12} color={r.mine ? fgMutedOnMine : fgMuted} />
+                            </Row>
+                            <Text color={r.mine ? fgOnMine : null}>{r.body}</Text>
+                          </Column>
+                        </Row>
+                      ))}
+                    </Column>
+                  </Scroll>
+                  <Row key="composer" id="composer" width="100%" gap={8} padding={12} align="center" border={`1px ${borderCol}`}>
+                    <Input
+                      key="reply-input"
+                      id="reply-input"
+                      grow={1}
+                      label={t("reply.placeholder")}
+                      placeholder={t("reply.placeholder")}
+                      value={inbox.replyDraft}
+                      onChange={v => inbox.setReply(v)}
+                      onSubmit={() => inbox.sendReply()} />
+                    <Button
+                      key="send-reply"
+                      id="send-reply"
+                      disabled={inbox.replyDraft.trim() === ""}
+                      paddingX={14}
+                      paddingY={8}
+                      onPress={() => inbox.sendReply()}>
+                      {t("action.send")}
+                    </Button>
+                  </Row>
+                </Column>
+              )}
+            </Column>
+          )}
+        </Row>
+      )}
+
+      {!wide && !inbox.mobileDetail && (
+        <Row id="bottom-bar" width="100%" justify="around" align="center" paddingY={6} border={`1px ${borderCol}`} background={bgCard}>
+          {[
+            { id: "inbox", icon: "mail", label: t("nav.inbox"), active: inbox.tab === "inbox" && inbox.filter !== "starred" },
+            { id: "starred", icon: "star", label: t("nav.starred"), active: inbox.tab === "inbox" && inbox.filter === "starred" },
+            { id: "settings", icon: "settings", label: t("nav.settings"), active: inbox.tab === "settings" }
+          ].map(item => (
+            <Column
+              key={item.id}
+              id={`nav-${item.id}`}
+              align="center"
+              paddingX={14}
+              paddingY={6}
+              gap={2}
+              radius={10}
+              onPress={() => inbox.openNav(item.id)}>
+              <Icon name={item.icon} size={18} color={item.active ? accentCol : fgMuted} />
+              <Text size={12} color={item.active ? accentCol : fgMuted}>{item.label}</Text>
+            </Column>
+          ))}
+        </Row>
+      )}
+
+      {inbox.composeOpen && (
+        <Overlay
+          id="compose-sheet"
+          justify="end"
+          align="center"
+          background="#00000073"
+          enter="sheet"
+          onClose={() => inbox.closeCompose()}>
+          <Column id="compose-card" width="100%" maxWidth={560} padding={16} gap={10} radius={16} shadow={3} background={bgCard}>
+            <Row justify="between" align="center">
+              <Text size={18} weight="bold">{t("compose.title")}</Text>
+              <Button id="compose-cancel" paddingX={10} paddingY={6} onPress={() => inbox.closeCompose()}>{t("action.cancel")}</Button>
+            </Row>
+            <Input id="compose-to" label={t("compose.to")} placeholder={t("compose.to")} value={inbox.composeTo} onChange={v => inbox.setComposeTo(v)} />
+            <Input id="compose-subject" label={t("compose.subject")} placeholder={t("compose.subject")} value={inbox.composeSubject} onChange={v => inbox.setComposeSubject(v)} />
+            <Input id="compose-body" label={t("compose.body")} placeholder={t("compose.body")} value={inbox.composeBody} onChange={v => inbox.setComposeBody(v)} />
+            <Row justify="end" gap={8}>
+              <Button
+                id="compose-send"
+                disabled={inbox.composeTo.trim() === "" || inbox.composeSubject.trim() === "" || inbox.composeBody.trim() === ""}
+                paddingX={16}
+                paddingY={8}
+                onPress={() => inbox.submitCompose()}>
+                {t("action.send")}
+              </Button>
+            </Row>
+          </Column>
+        </Overlay>
+      )}
+
+      {inbox.confirmArchiveId > 0 && (
+        <Overlay
+          id="confirm-dialog"
+          justify="center"
+          align="center"
+          padding={24}
+          background="#00000073"
+          enter="fade"
+          onClose={() => inbox.closeConfirm()}>
+          <Column id="confirm-card" width="100%" maxWidth={360} padding={20} gap={12} radius={16} shadow={3} background={bgCard}>
+            <Text size={18} weight="bold">{t("dialog.archiveTitle")}</Text>
+            <Text color={fgMuted}>{t("dialog.archiveBody")}</Text>
+            <Row justify="end" gap={8}>
+              <Button id="confirm-cancel" paddingX={12} paddingY={8} onPress={() => inbox.closeConfirm()}>{t("action.cancel")}</Button>
+              <Button id="confirm-yes" paddingX={12} paddingY={8} onPress={() => inbox.confirmArchive()}>{t("action.confirmArchive")}</Button>
+            </Row>
+          </Column>
+        </Overlay>
+      )}
+
+      {inbox.toastKey !== "" && (
+        <Overlay id="toast-ov" modal={false} justify="start" align="center" padding={16} enter="rise">
+          <Row id="toast-pill" background="#065f46" paddingX={14} paddingY={8} gap={10} radius={10} shadow={2} align="center">
+            <Text id="toast-text" color="#ffffff">{t(inbox.toastKey)}</Text>
+            <Button id="toast-dismiss" minWidth={44} height={44} color="#ffffff" background="#047857" paddingX={10} onPress={() => inbox.dismissToast()}>{t("action.dismiss")}</Button>
+          </Row>
+        </Overlay>
+      )}
+    </Column>
+  </Theme>
+}

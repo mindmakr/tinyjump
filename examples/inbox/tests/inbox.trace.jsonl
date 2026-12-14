@@ -1,0 +1,64 @@
+# Deterministic UI trace test for examples/inbox/app.tj across breakpoints, overlays & RTL
+{"do": "boot", "now": 1800000000000, "seed": 1, "server": false, "render": true}
+{"do": "assertScreen", "contains": ["Inbox", "Claire Bennett", "Q4 release checklist"]}
+{"do": "assertLayout", "width": 360, "height": 800, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 390, "height": 844, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 768, "height": 1024, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 960, "height": 680, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 1440, "height": 900, "review": true, "maxFindings": 0}
+
+# Switch to phone width before testing phone row selection and Back navigation
+{"do": "assertLayout", "width": 390, "height": 844, "review": true, "maxFindings": 0}
+
+# Tapping inner star button toggles star without navigating into thread-2 mobile detail
+{"do": "ui", "target": "#star-2", "event": "onPress"}
+{"do": "assertScreen", "contains": ["2 unread"], "notContains": ["Back"]}
+
+# Tapping row opens thread-2 detail on phone and marks it read
+{"do": "ui", "target": "#thread-2", "event": "onPress"}
+{"do": "assertScreen", "contains": ["1 unread", "Arabic typography & spacing", "Back"]}
+{"do": "assertLayout", "width": 390, "height": 844, "review": true, "maxFindings": 0}
+
+# Reply sends, adds bubble, and opens non-modal toast
+{"do": "ui", "target": "#reply-input", "event": "onChange", "value": "Checked RTL spacing too"}
+{"do": "ui", "target": "#send-reply", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Checked RTL spacing too", "Reply sent"]}
+{"do": "ui", "target": "#toast-dismiss", "event": "onPress"}
+
+# Compose sheet opens, validates & submits a new conversation
+{"do": "ui", "target": "#new-msg-btn", "event": "onPress"}
+{"do": "assertScreen", "contains": ["New message"]}
+{"do": "assertLayout", "width": 390, "height": 844, "review": true, "maxFindings": 0}
+{"do": "ui", "target": "#compose-to", "event": "onChange", "value": "Alex Rivera"}
+{"do": "ui", "target": "#compose-subject", "event": "onChange", "value": "Sync check"}
+{"do": "ui", "target": "#compose-body", "event": "onChange", "value": "Everything is green."}
+{"do": "ui", "target": "#compose-send", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Sync check", "Message sent"], "notContains": ["New message"]}
+
+# Archive confirm dialog opens & archives the thread (returning to phone list and advancing selection)
+{"do": "ui", "target": "#archive-btn", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Archive conversation?"]}
+{"do": "assertLayout", "width": 768, "height": 1024, "review": true, "maxFindings": 0}
+{"do": "ui", "target": "#confirm-yes", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Conversation archived"], "notContains": ["Archive conversation?", "Sync check"]}
+
+# Restore archived thread from Settings (phone nav) and verify wide-mode Settings toggle
+{"do": "assertLayout", "width": 390, "height": 844, "review": true, "maxFindings": 0}
+{"do": "ui", "target": "#nav-settings", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Archived", "Sync check"]}
+{"do": "ui", "target": "#restore-6", "event": "onPress"}
+{"do": "ui", "target": "#nav-inbox", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Sync check"]}
+{"do": "assertLayout", "width": 960, "height": 680, "review": true, "maxFindings": 0}
+{"do": "ui", "target": "#wide-settings-btn", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Display & Viewport"]}
+{"do": "ui", "target": "#wide-settings-btn", "event": "onPress"}
+{"do": "assertScreen", "contains": ["Sync check"]}
+
+# Arabic RTL check across short & desktop widths
+{"do": "locale", "locale": "ar"}
+{"do": "assertScreen", "contains": ["البريد"]}
+{"do": "assertLayout", "width": 360, "height": 800, "rtl": true, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 390, "height": 844, "rtl": true, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 960, "height": 680, "rtl": true, "review": true, "maxFindings": 0}
+{"do": "assertLayout", "width": 1440, "height": 900, "rtl": true, "review": true, "maxFindings": 0}

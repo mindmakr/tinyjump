@@ -25,8 +25,8 @@ xcrun --sdk iphonesimulator swiftc -O -D DEBUG -parse-as-library -target "$swift
 mkdir -p "$app/examples"
 for dir in examples/*/; do
   name=$(basename "$dir")
-  # Every .tj file of the example: apps can be several files.
-  (cd "$dir" && find . -name '*.tj') | while read -r f; do
+  # Every .tj file and locale JSON of the example: apps can be several files.
+  (cd "$dir" && find . \( -name '*.tj' -o -path './locales/*.json' \)) | while read -r f; do
     mkdir -p "$app/examples/$name/$(dirname "$f")"
     cp "$dir/$f" "$app/examples/$name/$f"
   done
@@ -194,9 +194,24 @@ expect "$api/_tj/inspect" "cancel-$slot_id"
 curl -sf "$api/_tj/screenshot" -o "$out/booking-customer.png"
 "$tj" review --target "$api"
 
-echo "== packaging: tj build --ios --aot --assemble (turnkey compiler-free .app)"
+echo "== inbox: adaptive shell, overlays, compose sheet & Arabic RTL"
 kill $server 2>/dev/null || true
 xcrun simctl terminate "$udid" "$bundle" 2>/dev/null || true
+xcrun simctl launch "$udid" "$bundle" -example inbox
+wait_up
+expect "$api/_tj/inspect" 'Q4 release checklist'
+"$tj" review --target "$api"
+input '{"type":"ui","target":{"id":"new-msg-btn"},"event":"onPress"}'
+expect "$api/_tj/inspect" 'New message'
+"$tj" review --target "$api"
+input '{"type":"ui","target":{"id":"compose-cancel"},"event":"onPress"}'
+input '{"type":"locale","locale":"ar"}'
+expect "$api/_tj/inspect" 'البريد'
+curl -sf "$api/_tj/screenshot" -o "$out/inbox-rtl.png"
+"$tj" review --target "$api"
+xcrun simctl terminate "$udid" "$bundle"
+
+echo "== packaging: tj build --ios --aot --assemble (turnkey compiler-free .app)"
 rm -rf "$out/packaged-ios"
 "$tj" build examples/todo/app.tj --ios --aot --out "$out/packaged-ios" --assemble
 test -x "$out/packaged-ios/Todo.app/Todo"

@@ -1221,6 +1221,7 @@ mod tests {
         for (app, trace) in [
             ("examples/todo/app.tj", "examples/todo/tests/basic.trace.jsonl"),
             ("examples/booking/app.tj", "examples/booking/tests/booking.trace.jsonl"),
+            ("examples/inbox/app.tj", "examples/inbox/tests/inbox.trace.jsonl"),
         ] {
             let app_path = workspace().join(app);
             let trace_path = workspace().join(trace);

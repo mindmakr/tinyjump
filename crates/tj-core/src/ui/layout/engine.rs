@@ -136,6 +136,8 @@ fn style(n: &Node, direction: Direction, in_scroll_parent: bool) -> Style {
     }
     if in_scroll_parent {
         s.flex_shrink = 0.0;
+    } else if !is_measured(n) && (s.flex_grow > 0.0 || s.size.height != Dimension::auto()) {
+        s.min_size.height = LengthPercentageAuto::length(0.0);
     }
     if kind == "Spacer" {
         s.flex_grow = s.flex_grow.max(1.0);
@@ -650,5 +652,32 @@ mod tests {
         // Second stacked overlay centers its dialog independently at viewport center.
         assert_eq!((ov_dialog.x, ov_dialog.y, ov_dialog.w, ov_dialog.h), (0.0, 0.0, 390.0, 844.0));
         assert_eq!((dialog.x, dialog.y, dialog.w, dialog.h), (115.0, 382.0, 160.0, 80.0));
+    }
+
+    #[test]
+    fn nested_growing_wrapper_clamps_inner_scroll_on_short_viewport() {
+        let mut texts = HashMap::new();
+        for i in 0..30u32 {
+            texts.insert(5 + i, format!("Row {i}"));
+        }
+        let rows: Vec<_> = (0..30).map(|i| text(&format!("Row {i}"), json!({}))).collect();
+        let mut tree = Tree::default();
+        tree.update(vec![v("Column", json!({ "width": "100%", "height": "100%" }), vec![
+            v("Row", json!({ "grow": 1, "width": "100%" }), vec![
+                v("Column", json!({ "width": 320, "height": "100%" }), vec![
+                    v("Scroll", json!({ "grow": 1, "width": "100%" }), vec![
+                        v("Column", json!({ "gap": 8 }), rows),
+                    ]),
+                ]),
+            ]),
+        ])]);
+        let frames = Layout::default().compute(&tree, 960.0, 680.0, false, &mut Fake(texts));
+        let shell = frames.iter().find(|f| f.id == 1).unwrap();
+        let workspace = frames.iter().find(|f| f.id == 2).unwrap();
+        let scroll = frames.iter().find(|f| f.id == 4).unwrap();
+        assert_eq!(shell.h, 680.0);
+        assert_eq!(workspace.h, 680.0);
+        assert_eq!(scroll.h, 680.0);
+        assert!(scroll.content.unwrap_or(0.0) > 680.0);
     }
 }

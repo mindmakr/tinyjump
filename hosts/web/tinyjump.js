@@ -983,11 +983,23 @@ export async function start(opts) {
       case 'gap': s.gap = none ? '' : px(v); break;
       case 'align': s.alignItems = none ? '' : (ALIGN[v] || v); break;
       case 'justify': s.justifyContent = none ? '' : (JUSTIFY[v] || v); break;
-      case 'grow': s.flexGrow = none ? '' : String(v); break;
+      case 'grow':
+        s.flexGrow = none ? '' : String(v);
+        if (kind === 'Column' || kind === 'Row' || kind === 'Theme') {
+          el.__hasGrow = !none && Number(v) > 0;
+          s.minHeight = (el.__hasGrow || el.__hasHeight) ? '0' : '';
+        }
+        break;
       case 'width': s.width = none ? '' : px(v); break;
       case 'minWidth': s.minWidth = none ? '' : px(v); break;
       case 'maxWidth': s.maxWidth = none ? '' : px(v); break;
-      case 'height': s.height = none ? '' : px(v); break;
+      case 'height':
+        s.height = none ? '' : px(v);
+        if (kind === 'Column' || kind === 'Row' || kind === 'Theme') {
+          el.__hasHeight = !none;
+          s.minHeight = (el.__hasGrow || el.__hasHeight) ? '0' : '';
+        }
+        break;
       case 'wrap': s.flexWrap = !none && v ? 'wrap' : ''; break;
       case 'color': s.color = none ? '' : v; break;
       case 'background': s.background = none ? '' : v; break;

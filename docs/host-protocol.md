@@ -127,6 +127,11 @@ The cycle has three steps:
    wraps because layout snapped to whole points.
 
 Containers handle no layout props themselves. They place children at their frames.
+`<Overlay>` nodes are excluded from their parent's flow (taking zero parent space) and laid
+out independently across the full viewport `(0, 0, width, height)`, mounted in a dedicated
+overlay layer above `root`. When unmounting nodes, the core emits `remove` patches for
+children before their parent so hosts can keep exiting overlay subtrees alive briefly for
+reverse exit transitions.
 
 ## Storage
 
