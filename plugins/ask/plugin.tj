@@ -3,8 +3,18 @@
 // app's own @allow rules; AskInbox.respond is the only method open to the outside.
 // An inbox's id is its person's, so only they read it, and export and erase cover it.
 
+/// What one field in a response contract asks for (`type` defaults to `"string"`, or `"any"`
+/// when `from` is set; `required` defaults to `true` unless `default` is given).
+export type AskField = { type?: string, required?: boolean, default?: any, from?: string, label?: string }
+
+/// Expected response fields per decision branch (`yes`, `no`, or `default` fallback).
+export type AskExpect = { yes?: Record<string, AskField>, no?: Record<string, AskField>, default?: Record<string, AskField> }
+
+/// Client callbacks that resolve `from` attributes (sync or async).
+export type AskProviders = Record<string, () => any>
+
 /// A question waiting for this person's answer.
-export type AskItem = { id: string, from: string, summary: string, data: any, at: number, until: number }
+export type AskItem = { id: string, from: string, summary: string, data: any, at: number, until: number, expect?: AskExpect | null }
 
 /// What the asking object's method is given. `decision` is "yes", "no", "abstain" or "expired".
 export type Answer = { ask: string, from: string, decision: string, message: string, data: any }
@@ -31,18 +41,112 @@ function askSummary(summary: string): string {
   return t
 }
 
+function askIsRec(v: any): boolean {
+  try { Object.keys(v); return true } catch (e) { return false }
+}
+function askIsStr(v: any): boolean { return String(v) === v }
+function askIsNum(v: any): boolean { return Number(v) === v && v - v === 0 }
+function askIsBool(v: any): boolean { return v === true || v === false }
+
+function askBytes(json: string): number {
+  if (json.length > 4096) { return json.length }
+  // Each byte that is not plain text is written %XX.
+  const encoded = encodeURIComponent(json)
+  return encoded.length - 2 * (encoded.split("%").length - 1)
+}
+
 /// A copy of a payload, at most 4 KB as JSON.
 function askData(data: any): any {
   if (data === null) { return null }
   const json = JSON.stringify(data)
-  let bytes = json.length
-  if (bytes <= 4096) {
-    // Each byte that is not plain text is written %XX.
-    const encoded = encodeURIComponent(json)
-    bytes = encoded.length - 2 * (encoded.split("%").length - 1)
-  }
-  check(bytes <= 4096, "data", "data holds at most 4 KB of JSON; upload anything larger and send a link to it")
+  check(askBytes(json) <= 4096, "data", "data holds at most 4 KB of JSON; upload anything larger and send a link to it")
   return JSON.parse(json)
+}
+
+function askHasDefault(spec: AskField): boolean {
+  return Object.keys(spec).includes("default") && spec.default !== null
+}
+
+function askIsRequired(spec: AskField): boolean {
+  return spec.required !== false && !askHasDefault(spec)
+}
+
+function askFieldType(spec: AskField): string {
+  return spec.type !== null ? spec.type : (spec.from !== null ? "any" : "string")
+}
+
+function askCheckType(v: any, ty: string, key: string, label: string) {
+  if (ty === "string") { check(askIsStr(v), key, `${label} must be text`) }
+  else if (ty === "number") { check(askIsNum(v), key, `${label} must be a number`) }
+  else if (ty === "boolean") { check(askIsBool(v), key, `${label} must be true or false`) }
+}
+
+function askValidateExpect(expect: any): AskExpect | null {
+  if (expect === null) { return null }
+  check(askIsRec(expect), "expect", "expect must be an object with yes, no or default")
+  const clean: any = JSON.parse(JSON.stringify(expect))
+  for (const b of Object.keys(clean)) {
+    check(["yes", "no", "default"].includes(b), "expect", "expect branches must be yes, no or default")
+    const branch = clean[b]
+    if (branch === null) { continue }
+    check(askIsRec(branch), "expect", `expect.${b} must be an object of fields`)
+    for (const k of Object.keys(branch)) {
+      check(k.trim() !== "", "expect", "Field names in expect cannot be blank")
+      const spec = branch[k]
+      check(askIsRec(spec), "expect", `expect.${b}.${k} must be an object`)
+      for (const sk of Object.keys(spec)) {
+        check(["type", "required", "default", "from", "label"].includes(sk), "expect", `Unknown field option "${sk}" in expect.${b}.${k}`)
+      }
+      if (spec.type !== null) {
+        check(askIsStr(spec.type) && ["string", "number", "boolean", "any"].includes(spec.type), "expect", "Field type must be string, number, boolean or any")
+      }
+      if (spec.required !== null) { check(askIsBool(spec.required), "expect", "Field required must be true or false") }
+      if (spec.from !== null) { check(askIsStr(spec.from) && spec.from.trim() !== "", "expect", "Field from must be a non-empty string") }
+      if (spec.label !== null) { check(askIsStr(spec.label), "expect", "Field label must be text") }
+      if (askHasDefault(spec)) { askCheckType(spec.default, askFieldType(spec), "expect", `${k} default`) }
+    }
+  }
+  return clean
+}
+
+function askPayloadPair(data: any, expect: any): { data: any, expect: AskExpect | null } {
+  const cleanData = askData(data)
+  const cleanExpect = askValidateExpect(expect)
+  if (cleanExpect !== null) {
+    const total = (cleanData === null ? 0 : askBytes(JSON.stringify(cleanData))) + askBytes(JSON.stringify(cleanExpect))
+    check(total <= 4096, "expect", "data and expect hold at most 4 KB of JSON; upload anything larger and send a link to it")
+  }
+  return { data: cleanData, expect: cleanExpect }
+}
+
+/// Returns the expected fields for `decision` (`yes`, `no`, or `default` fallback), or null.
+export function askFields(expect: AskExpect | null, decision: string): Record<string, AskField> | null {
+  if (expect === null) { return null }
+  if (decision === "yes" && expect.yes !== null) { return expect.yes }
+  if (decision === "no" && expect.no !== null) { return expect.no }
+  if (expect.default !== null) { return expect.default }
+  return null
+}
+
+function askProject(fields: Record<string, AskField>, raw: any): any {
+  if (raw !== null && !askIsRec(raw)) { check(false, "data", "Response data must be an object") }
+  const src: any = raw === null ? {} : raw
+  const out: any = {}
+  for (const k of Object.keys(fields)) {
+    const spec = fields[k]
+    const label = spec.label !== null && spec.label !== "" ? spec.label : k
+    const ty = askFieldType(spec)
+    const v = src[k]
+    if (v === null) {
+      if (askHasDefault(spec)) { out[k] = JSON.parse(JSON.stringify(spec.default)) }
+      else if (askIsRequired(spec)) { check(false, k, `Give ${label}`) }
+    } else {
+      askCheckType(v, ty, k, label)
+      if (ty === "string" && askIsRequired(spec)) { check(v.trim() !== "", k, `Give ${label}`) }
+      out[k] = v
+    }
+  }
+  return out
 }
 
 /// The state of one ask. "owner" lets nobody read it, as no person has its random id; it is
@@ -57,7 +161,7 @@ function askData(data: any): any {
   targetClass: string = ""
   method: string = ""
 
-  open(to: string, summary: string, data: any, ttlMs: number, target: any, method: string) {
+  open(to: string, summary: string, data: any, ttlMs: number, target: any, method: string, expect: AskExpect | null = null) {
     // Everything that can refuse the ask comes before the first change: an app that catches
     // the error must not have asked.
     const key = target === null ? "" : __callback(this, target, method)
@@ -76,7 +180,10 @@ function askData(data: any): any {
       this.method = method
     }
     __callback(this, null, "expire", ttlMs)
-    inbox.add({ id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until })
+    const item: AskItem = expect === null
+      ? { id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until }
+      : { id: this.id, from: caller.id, summary, data, at: Date.now(), until: this.until, expect }
+    inbox.add(item)
   }
 
   finish(decision: string, message: string, data: any) {
@@ -112,7 +219,14 @@ export @server @read("owner") object AskInbox {
     const item = this.list.find(a => a.id === id)
     if (item === null || item.until <= Date.now()) { throw new Error("This ask is no longer waiting for an answer") }
     check(["yes", "no", "abstain"].includes(decision), "decision", "Answer yes, no or abstain")
-    AskRecord.get(id).finish(decision, askText(message, "message"), askData(data))
+    const cleanMsg = askText(message, "message")
+    const raw = askData(data)
+    let payload = raw
+    if (item.expect !== null) {
+      const fields = askFields(item.expect, decision)
+      payload = fields === null ? null : askData(askProject(fields, raw))
+    }
+    AskRecord.get(id).finish(decision, cleanMsg, payload)
   }
 
   checkRoom() {
@@ -159,12 +273,51 @@ export @server @read("signedIn") object NoteChannel {
 /// Asks `to` (a caller id, such as "user:ana" or "key:agent") a question and returns the ask's
 /// id. The answer, or "expired" after `ttlMs`, goes to the inbox of the person asking and,
 /// when given, to `target`'s `method`.
-export function ask(to: string, summary: string, data: any, ttlMs: number, target: any = null, method: string = ""): string {
+export function ask(to: string, summary: string, data: any, ttlMs: number, target: any = null, method: string = "", expect: AskExpect | null = null): string {
   if (caller.id === "") { throw new Error("Sign in to ask") }
   check(ttlMs !== null && ttlMs >= 1000 && ttlMs <= 2592000000, "ttlMs", "An ask waits 1 second to 30 days")
+  const text = askSummary(summary)
+  const pair = askPayloadPair(data, expect)
   const id = crypto.randomId()
-  AskRecord.get(id).open(to, askSummary(summary), askData(data), ttlMs, target, method)
+  AskRecord.get(id).open(to, text, pair.data, ttlMs, target, method, pair.expect)
   return id
+}
+
+/// Resolves `from` attributes (with built-in `time`), applies defaults, validates required
+/// fields and projects only the requested keys for `decision`.
+export async function prepareResponse(item: AskItem, decision: string, values: any = null, providers: AskProviders | null = null): Promise<any> {
+  check(["yes", "no", "abstain"].includes(decision), "decision", "Answer yes, no or abstain")
+  if (item.expect === null) { return values === null ? null : askData(values) }
+  const fields = askFields(item.expect, decision)
+  if (fields === null) { return null }
+  if (values !== null && !askIsRec(values)) { check(false, "data", "Response data must be an object") }
+  const merged: any = values === null ? {} : { ...values }
+  for (const k of Object.keys(fields)) {
+    const spec = fields[k]
+    if (spec.from !== null && merged[k] === null) {
+      const fn = providers !== null && providers[spec.from] !== null
+        ? providers[spec.from]
+        : (spec.from === "time" ? () => Date.now() : null)
+      if (fn !== null) {
+        try {
+          const v = await fn()
+          if (v !== null) { merged[k] = v }
+        } catch (e) {
+          if (askIsRequired(spec)) {
+            const label = spec.label !== null && spec.label !== "" ? spec.label : k
+            check(false, k, `Could not read ${label}: ${e.message}`)
+          }
+        }
+      }
+    }
+  }
+  return askData(askProject(fields, merged))
+}
+
+/// Client responder: prepares the payload for `item` and submits it to `AskInbox`.
+export async function respondAsk(item: AskItem, decision: string, values: any = null, providers: AskProviders | null = null, message: string = "") {
+  const payload = await prepareResponse(item, decision, values, providers)
+  await AskInbox.get(caller.id).respond(item.id, decision, message, payload)
 }
 
 /// "pending", "yes", "no", "abstain" or "expired"; null for an ask that does not exist, or

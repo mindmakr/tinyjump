@@ -319,16 +319,17 @@ time, nothing runs. Details: [approvals](plugins.md#approvals).
 from `@server` methods, behind your own `@allow`:
 
 ```tsx
-import { ask, tell, post, askState, Answer, AskInbox } from "tj:ask"
+import { ask, tell, post, askState, respondAsk, Answer, AskInbox } from "tj:ask"
 // Waits up to an hour; then, or when answered, this.answered(answer) runs.
-const id = ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered")
+// Optional 7th arg `expect` specifies per-branch response fields (`yes`, `no`, `default`).
+const id = ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered", { yes: { price: { type: "number" } } })
 // No @allow on it, or ask() refuses. a.from says who answered; caller is "system", no roles.
 answered(a: Answer) { if (a.decision === "yes") { ... } }  // "yes", "no", "abstain", "expired"
 askState(id)                                               // also "pending"; null: no such ask
 tell(["user:ana", "key:agent"], "Order ready", { link: "https://..." })   // no answer
 post("news", "Closed on Friday")                           // anyone signed in reads it
-// On the recipient's screen, once caller.id is not "": list, then answer.
-AskInbox.get(caller.id).list                               // { id, from, summary, data, at, until }
+// On the recipient's screen, once caller.id is not "": list, then answer (or use <AskPresenter> from "tj:ask-ui").
+AskInbox.get(caller.id).list                               // { id, from, summary, data, at, until, expect? }
 AskInbox.get(caller.id).respond(item.id, "yes", "from noon", { price: 900 })
 ```
 

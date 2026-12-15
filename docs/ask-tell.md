@@ -40,20 +40,52 @@ import { ask, tell, post, Answer } from "tj:ask"
 
 | Function | What it does |
 |---|---|
-| `ask(to, summary, data, ttlMs, target?, method?)` | Asks one person and returns the ask's id. The result goes to the sender's inbox and, when given, to `target.method(answer)`. |
+| `ask(to, summary, data, ttlMs, target?, method?, expect?)` | Asks one person and returns the ask's id. The result goes to the sender's inbox and, when given, to `target.method(answer)`. Optional `expect` declares the response fields wanted per decision. |
 | `askState(id)` | `"pending"`, `"yes"`, `"no"`, `"abstain"` or `"expired"`; `null` when there is no such ask, or it ended over 90 days ago. |
+| `askFields(expect, decision)` | Returns the expected field map for `decision` (`yes`, `no`, or `default` fallback), or `null`. |
+| `prepareResponse(item, decision, values?, providers?)` | Client Responder helper: resolves `from` attributes (`time` built in), applies defaults, validates required fields, and projects only requested keys. |
+| `respondAsk(item, decision, values?, providers?, message?)` | Runs `prepareResponse` and submits to `AskInbox.get(caller.id).respond(...)`. |
 | `tell(people, summary, data?)` | Puts a note in the inbox of each person listed (up to 100). The app owns its groups and passes their members. |
 | `post(channel, summary, data?)` | Adds a note to a channel, saved once. Anyone signed in can read every channel, so use `tell` for anything private. |
 
 `Answer` is `{ ask, from, decision, message, data }`.
 
 **The recipient** reads `AskInbox.get(caller.id).list` and answers with
-`AskInbox.get(caller.id).respond(id, decision, message, data)`. Both work offline. Notes are
+`AskInbox.get(caller.id).respond(id, decision, message, data)` (or via `respondAsk` / the
+opt-in UI `<AskPresenter item={a} />` from `tj:ask-ui`). Both work offline. Notes are
 in `NoteInbox.get(caller.id).list`, the sender's answers (each with its question, `summary`)
 in `AnswerInbox.get(caller.id).list`, and posts in `NoteChannel.get(channel).list`. Read an
 inbox only once `caller.id` is not `""`: before sign-in there is none. Outside agents make
 the same calls over the HTTP API with their own key, for example
 `POST /api/AskInbox/key:agent/respond`.
+
+## Expected response payloads (`expect`)
+
+Pass an optional `expect?: AskExpect` as the 7th argument of `ask(...)` to tell responders (UI
+or HTTP agents) what JSON fields to return per branch:
+
+```ts
+ask(userId, "Confirm registration?", { ref: "r1" }, 3600000, this, "answered", {
+  yes: {
+    name:    { label: "Full name" },                   // required string by default
+    address: { required: false },                      // optional string
+    age:     { type: "number" },                       // required number
+  },
+  no: {
+    age:     { type: "number", default: 0 },           // optional with default 0
+  },
+  default: {
+    time:    { from: "time" },                         // auto-filled client attribute
+  },
+})
+```
+
+- **Branches (`1A`):** `yes` applies to `"yes"`, `no` to `"no"`, and `default` is the fallback for `"abstain"` or any branch not listed (an explicit `yes: {}` does not fall back to `default`). When the chosen branch has no spec, `data` becomes `null`.
+- **Projection (`2A`):** extra keys not listed in the active branch are stripped.
+- **Defaults & requirements (`5B`):** fields are required unless `required: false` or a non-null `default` is given. `type` defaults to `"string"` (or `"any"` when `from` is set) and may be `"string"`, `"number"`, `"boolean"`, or `"any"`.
+- **Client attributes (`from`):** `prepareResponse` / `respondAsk` / `<AskPresenter>` resolve `from` keys through an app-supplied `providers: AskProviders` map (`Record<string, () => any>`, sync or async). `"time"` (`() => Date.now()`) is built in; other attributes (e.g. `location` via `tj:location`) are wired by the app.
+- **UI Presenter (`tj:ask-ui`):** `import { AskPresenter } from "tj:ask-ui"` renders decision buttons, inputs for user-editable fields, inline field errors, and a notice for `from` attributes (`"Includes automatically: ..."`). Keeps UI imports out of server-only apps using `tj:ask`.
+- **Combined 4 KB cap & `@pii`:** `data` and `expect` together share the 4 KB JSON limit, and `@pii` is refused in both `expect` and `respondAsk(...)`. If `expect` collects personal data from a responder, store it in a `@pii` object inside `target.method` rather than leaving it in `AnswerInbox`.
 
 ## Payloads
 

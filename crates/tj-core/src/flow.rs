@@ -314,7 +314,7 @@ fn analyze(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destinatio
         }
     }
     if files.iter().any(|(name, _)| *name == "tj:ask") {
-        for f in ["ask", "tell", "post"] {
+        for f in ["ask", "tell", "post", "respondAsk"] {
             c.plugin_fns.insert(f.into(), "tj:ask".into());
         }
     }
@@ -995,7 +995,7 @@ impl Checker {
                 // needs approval is shown to the approver whole, so `withApproval` is the same.
                 _ if self.plugin_fns.get(name).is_some_and(|m| m == "tj:ask" || m == "tj:approve") => {
                     let who = match name.as_str() {
-                        "post" => None,
+                        "post" | "respondAsk" => None,
                         "withApproval" => Some(1),
                         _ => Some(0),
                     };
@@ -1003,7 +1003,7 @@ impl Checker {
                         let v = self.expr(a, fr);
                         if Some(i) == who {
                             self.sink(&v, a.span, &format!("`{name}`"));
-                        } else if i != 4 {
+                        } else if !(name == "ask" && i == 4) {
                             self.message(&v, a.span, name);
                         }
                     }

@@ -5449,6 +5449,256 @@ fn an_ask_or_tell_that_failed_did_not_happen_even_when_the_error_is_caught() {
     assert_eq!((&state(&mut rt, 60_100.0, "Quote/q1")["log"], &state(&mut rt, 60_100.0, "Quote/q2")["log"]), (&json!([]), &json!([])));
 }
 
+#[test]
+fn ask_expect_branches_projection_defaults_and_validation() {
+    let src = r#"import { ask, Answer } from "tj:ask"
+@server @read("anyone") object Reg {
+  last: any = null
+  @allow("signedIn") send(to: string, data: any, expect: any): string {
+    return ask(to, "Register?", data, 60000, this, "got", expect)
+  }
+  got(a: Answer) { this.last = a }
+}
+"#;
+    let (sam, bo) = (who("user:sam", &[]), who("user:bo", &[]));
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, max_object_bytes: 262_144, ..Options::new(0.0, 7) }).unwrap().0;
+    rt.handle(0.0, Input::Entropy { bytes: "ab".repeat(32) });
+    let expect = json!({
+        "yes": {
+            "name": { "label": "Full name" },
+            "address": { "required": false },
+            "age": { "type": "number" }
+        },
+        "no": {
+            "age": { "type": "number", "default": 0 }
+        },
+        "default": {
+            "code": { "type": "number", "default": 1 },
+            "note": { "required": false }
+        }
+    });
+    let id1 = call_as(&mut rt, 1.0, "Reg/r1", "send", json!(["user:bo", { "ref": "r1" }, expect]), sam.clone()).unwrap();
+    assert_eq!(state(&mut rt, 1.0, "AskInbox/user:bo")["list"][0]["expect"], expect);
+
+    // Required-by-default & type checks leave the ask pending so the responder can retry.
+    assert!(call_as(&mut rt, 2.0, "AskInbox/user:bo", "respond", json!([id1, "yes", "", "bad"]), bo.clone()).unwrap_err().1.contains("must be an object"));
+    let err = rt.handle(2.0, Input::Call { object: "AskInbox/user:bo".into(), method: "respond".into(), args: json!([id1, "yes", "", { "name": "   ", "age": 30 }]).as_array().unwrap().clone(), reply: Some(9), call: None, caller: bo.clone() });
+    assert!(err.iter().any(|o| matches!(o, Output::Reply { error: Some(e), field: Some(f), .. } if e.contains("Give Full name") && f == "name")), "{err:?}");
+    let err = rt.handle(2.0, Input::Call { object: "AskInbox/user:bo".into(), method: "respond".into(), args: json!([id1, "yes", "", { "name": "Ana", "age": "30" }]).as_array().unwrap().clone(), reply: Some(10), call: None, caller: bo.clone() });
+    assert!(err.iter().any(|o| matches!(o, Output::Reply { error: Some(e), field: Some(f), .. } if e.contains("age must be a number") && f == "age")), "{err:?}");
+    assert_eq!(state(&mut rt, 2.0, "AskInbox/user:bo")["list"].as_array().unwrap().len(), 1);
+
+    // Valid yes strips unrequested keys and omits omitted optional fields.
+    call_as(&mut rt, 3.0, "AskInbox/user:bo", "respond", json!([id1, "yes", "", { "name": "Ana", "age": 30, "extra": "drop" }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 3.0, "Reg/r1")["last"]["data"], json!({ "name": "Ana", "age": 30 }));
+
+    // `no` uses `no` branch and fills default 0 when omitted.
+    let id2 = call_as(&mut rt, 4.0, "Reg/r2", "send", json!(["user:bo", null, expect]), sam.clone()).unwrap();
+    call_as(&mut rt, 5.0, "AskInbox/user:bo", "respond", json!([id2, "no", "", { "extra": 1 }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 5.0, "Reg/r2")["last"]["data"], json!({ "age": 0 }));
+
+    // `abstain` falls back to `default`.
+    let id3 = call_as(&mut rt, 6.0, "Reg/r3", "send", json!(["user:bo", null, expect]), sam.clone()).unwrap();
+    call_as(&mut rt, 7.0, "AskInbox/user:bo", "respond", json!([id3, "abstain", "", { "note": "later", "extra": 1 }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 7.0, "Reg/r3")["last"]["data"], json!({ "code": 1, "note": "later" }));
+
+    // Explicit empty `yes: {}` overrides `default` (does not fall back) and strips extra keys.
+    let id4 = call_as(&mut rt, 8.0, "Reg/r4", "send", json!(["user:bo", null, { "yes": {}, "default": { "code": { "type": "number", "default": 9 } } }]), sam.clone()).unwrap();
+    call_as(&mut rt, 9.0, "AskInbox/user:bo", "respond", json!([id4, "yes", "", { "code": 42 }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 9.0, "Reg/r4")["last"]["data"], json!({}));
+
+    // Unspecified branch with no `default` strips data to null.
+    let id5 = call_as(&mut rt, 10.0, "Reg/r5", "send", json!(["user:bo", null, { "yes": { "ok": { "type": "boolean" } } }]), sam.clone()).unwrap();
+    call_as(&mut rt, 11.0, "AskInbox/user:bo", "respond", json!([id5, "no", "", { "ok": true }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 11.0, "Reg/r5")["last"]["data"], Json::Null);
+}
+
+#[test]
+fn ask_expect_invalid_specs_and_4kb_cap_refuse_atomically() {
+    let src = r#"import { ask } from "tj:ask"
+@server @read("anyone") object Reg {
+  @allow("signedIn") send(to: string, data: any, expect: any): string {
+    return ask(to, "Check?", data, 60000, null, "", expect)
+  }
+}
+"#;
+    let sam = who("user:sam", &[]);
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    for bad in [
+        json!("nope"),
+        json!({ "maybe": { "a": {} } }),
+        json!({ "yes": "not-rec" }),
+        json!({ "yes": { " ": {} } }),
+        json!({ "yes": { "a": "not-rec" } }),
+        json!({ "yes": { "a": { "min": 1 } } }),
+        json!({ "yes": { "a": { "type": "date" } } }),
+        json!({ "yes": { "a": { "required": "yes" } } }),
+        json!({ "yes": { "a": { "from": "  " } } }),
+        json!({ "yes": { "a": { "label": 123 } } }),
+        json!({ "yes": { "a": { "type": "number", "default": "abc" } } }),
+    ] {
+        assert!(call_as(&mut rt, 1.0, "Reg/r1", "send", json!(["user:bo", null, bad]), sam.clone()).is_err(), "{bad}");
+    }
+    // Combined data + expect > 4096 bytes fails, as does oversized expect with null data.
+    let big_data = json!({ "s": "x".repeat(3900) });
+    let big_expect = json!({ "yes": { "a": { "label": "y".repeat(250) } } });
+    assert!(call_as(&mut rt, 1.0, "Reg/r1", "send", json!(["user:bo", big_data, big_expect]), sam.clone()).unwrap_err().1.contains("send a link"));
+    let huge_expect = json!({ "yes": { "a": { "label": "y".repeat(4100) } } });
+    assert!(call_as(&mut rt, 1.0, "Reg/r1", "send", json!(["user:bo", null, huge_expect]), sam.clone()).unwrap_err().1.contains("send a link"));
+    assert_eq!(state(&mut rt, 2.0, "AskInbox/user:bo")["list"], json!([]));
+    assert_eq!(state(&mut rt, 2.0, "AnswerInbox/user:sam")["waiting"], json!([]));
+}
+
+#[test]
+fn ask_responder_resolves_providers_and_checks_pii() {
+    let src = r#"import { ask, prepareResponse, respondAsk, AskInbox, Answer } from "tj:ask"
+@server @read("anyone") object Flow {
+  last: any = null
+  @allow("signedIn") send(to: string, expect: any): string {
+    return ask(to, "Check in?", null, 60000, this, "got", expect)
+  }
+  got(a: Answer) { this.last = a.data }
+  @allow("signedIn") async prep(id: string, decision: string, values: any, mode: string): Promise<any> {
+    const item = AskInbox.get(caller.id).list.find(a => a.id === id)
+    if (mode === "ok") {
+      return await prepareResponse(item, decision, values, { location: async () => ({ lat: 12, lng: 34 }) })
+    }
+    if (mode === "override") {
+      return await prepareResponse(item, decision, values, { time: () => 999999 })
+    }
+    if (mode === "fail") {
+      return await prepareResponse(item, decision, values, { location: () => { throw new Error("GPS off") } })
+    }
+    return await prepareResponse(item, decision, values)
+  }
+  @allow("signedIn") async reply(id: string, decision: string, values: any) {
+    const item = AskInbox.get(caller.id).list.find(a => a.id === id)
+    await respondAsk(item, decision, values, { location: async () => ({ lat: 12, lng: 34 }) })
+  }
+}
+"#;
+    let (sam, bo) = (who("user:sam", &[]), who("user:bo", &[]));
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, ..Options::new(12345.0, 7) }).unwrap().0;
+    rt.handle(12345.0, Input::Entropy { bytes: "ab".repeat(32) });
+    let expect = json!({
+        "yes": {
+            "note": {},
+            "at": { "from": "time" },
+            "pos": { "from": "location" }
+        },
+        "no": {
+            "at": { "from": "time" },
+            "pos": { "from": "location", "required": false }
+        }
+    });
+    let id = call_as(&mut rt, 12345.0, "Flow/f1", "send", json!(["user:bo", expect]), sam.clone()).unwrap();
+    // Missing required provider fails; throwing optional provider succeeds without key; throwing required fails.
+    assert!(call_as(&mut rt, 12345.0, "Flow/f1", "prep", json!([id, "yes", { "note": "hi" }, "none"]), bo.clone()).unwrap_err().1.contains("Give pos"));
+    assert!(call_as(&mut rt, 12345.0, "Flow/f1", "prep", json!([id, "yes", { "note": "hi" }, "fail"]), bo.clone()).unwrap_err().1.contains("Could not read pos: GPS off"));
+    assert_eq!(call_as(&mut rt, 12345.0, "Flow/f1", "prep", json!([id, "no", null, "fail"]), bo.clone()).unwrap(), json!({ "at": 12345 }));
+    assert_eq!(call_as(&mut rt, 12345.0, "Flow/f1", "prep", json!([id, "no", null, "override"]), bo.clone()).unwrap(), json!({ "at": 999999 }));
+    // respondAsk fills built-in time + async location provider and submits to AskInbox.
+    call_as(&mut rt, 12345.0, "Flow/f1", "reply", json!([id, "yes", { "note": "arrived", "extra": 1 }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 12346.0, "Flow/f1")["last"], json!({ "note": "arrived", "at": 12345, "pos": { "lat": 12, "lng": 34 } }));
+
+    // @pii is refused in expect and in respondAsk.
+    let pii_err = |body: &str| errors(&format!("import {{ ask, respondAsk, AskItem }} from \"tj:ask\"\nconst lawfulBasis = {{ account: \"contract\" }}\n@server @read(\"owner\") object A {{\n  @pii(\"contact\", \"account\") email: string = \"\"\n  @allow(\"owner\") async f(item: AskItem) {{ {body} }}\n}}\n"));
+    assert!(pii_err("ask(\"user:bo\", \"Hi\", null, 60000, null, \"\", { yes: { e: { default: this.email } } })").contains("personal data cannot go in `ask`"));
+    assert!(pii_err("await respondAsk(item, \"yes\", { e: this.email })").contains("personal data cannot go in `respondAsk`"));
+}
+
+#[test]
+fn ask_presenter_ui_collects_fields_and_submits_with_providers() {
+    let src = r#"import { AskInbox } from "tj:ask"
+import { AskPresenter } from "tj:ask-ui"
+function App() {
+  if (caller.id === "") { return <Column><Text>Sign in</Text></Column> }
+  const providers = { location: async () => ({ lat: 1, lng: 2 }) }
+  return <Scroll padding={16} gap={12}>
+    {AskInbox.get(caller.id).list.map(a => <AskPresenter key={a.id} item={a} providers={providers} />)}
+  </Scroll>
+}
+"#;
+    let ui = |id: &str, event: &str, value: Json| Input::Ui { target: Target::Id { id: id.into() }, event: event.into(), value, reply: None };
+    let calls = |out: &[Output]| -> Vec<(u32, String, String, Vec<Json>)> {
+        out.iter().filter_map(|o| if let Output::Effect { id, effect: Effect::Call { object, method, args, .. } } = o { Some((*id, object.clone(), method.clone(), args.clone())) } else { None }).collect()
+    };
+    let (mut dev, _) = boot_as(src, Shared::default(), 5000.0, false);
+    dev.handle(5000.0, Input::Identity { user: Some("user:bo".into()), roles: vec![] });
+    let ask1 = json!({
+        "id": "a1", "from": "user:sam", "summary": "Quote?", "data": null, "at": 1000, "until": 999999,
+        "expect": {
+            "yes": { "price": { "type": "number", "label": "Price" }, "urgent": { "type": "boolean", "default": false, "label": "Urgent" } },
+            "no": {},
+            "default": { "time": { "from": "time", "label": "Timestamp" } }
+        }
+    });
+    let ask2 = json!({
+        "id": "a2", "from": "user:sam", "summary": "Check-in?", "data": null, "at": 1000, "until": 999999,
+        "expect": { "yes": { "tag": { "label": "Tag" }, "gps": { "from": "location", "label": "GPS" } } }
+    });
+    let out = dev.handle(5001.0, Input::Sync { object: "AskInbox/user:bo".into(), state: json!({ "list": [ask1, ask2] }), seq: Some(1) });
+    assert!(format!("{out:?}").contains("Quote?") && format!("{out:?}").contains("Check-in?"), "{out:?}");
+
+    // Pressing No on a1 (empty branch) submits immediately.
+    let c = calls(&dev.handle(5002.0, ui("ask-a1-no", "onPress", Json::Null)));
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].1.as_str(), c[0].2.as_str(), &c[0].3), ("AskInbox/user:bo", "respond", &vec![json!("a1"), json!("no"), json!(""), json!({})]));
+    dev.handle(5002.1, Input::EffectDone { id: c[0].0, ok: Some(Json::Null), error: None, field: None, unreachable: false });
+
+    // Pressing Abstain on a1 (only `from: "time"` field) resolves built-in time and submits immediately.
+    let c = calls(&dev.handle(5003.0, ui("ask-a1-abstain", "onPress", Json::Null)));
+    assert_eq!(c[0].3, vec![json!("a1"), json!("abstain"), json!(""), json!({ "time": 5003 })]);
+    dev.handle(5003.1, Input::EffectDone { id: c[0].0, ok: Some(Json::Null), error: None, field: None, unreachable: false });
+
+    // Pressing Yes on a1 opens the branch form without submitting yet.
+    let open = dev.handle(5004.0, ui("ask-a1-yes", "onPress", Json::Null));
+    assert!(calls(&open).is_empty());
+    assert!(format!("{open:?}").contains("ask-a1-price") && format!("{open:?}").contains("ask-a1-urgent"), "{open:?}");
+
+    // Submitting with missing or non-numeric Price shows inline field error.
+    let missing = dev.handle(5005.0, ui("ask-a1-submit", "onPress", Json::Null));
+    assert!(calls(&missing).is_empty() && format!("{missing:?}").contains("Give Price") && format!("{missing:?}").contains("ask-a1-price-error"), "{missing:?}");
+    dev.handle(5006.0, ui("ask-a1-price", "onChange", json!("abc")));
+    let bad_num = dev.handle(5006.1, ui("ask-a1-submit", "onPress", Json::Null));
+    assert!(calls(&bad_num).is_empty() && format!("{bad_num:?}").contains("Price must be a number"), "{bad_num:?}");
+
+    // Valid inputs submit `{ price: 450, urgent: true }`.
+    dev.handle(5007.0, ui("ask-a1-price", "onChange", json!("450")));
+    dev.handle(5007.1, ui("ask-a1-urgent", "onChange", json!(true)));
+    let c = calls(&dev.handle(5007.2, ui("ask-a1-submit", "onPress", Json::Null)));
+    assert_eq!(c[0].3, vec![json!("a1"), json!("yes"), json!(""), json!({ "price": 450, "urgent": true })]);
+    dev.handle(5007.3, Input::EffectDone { id: c[0].0, ok: Some(Json::Null), error: None, field: None, unreachable: false });
+
+    // Ask 2 shows disclosure for `from` fields and resolves async `location` provider.
+    let open2 = dev.handle(5008.0, ui("ask-a2-yes", "onPress", Json::Null));
+    assert!(format!("{open2:?}").contains("Includes automatically: GPS"), "{open2:?}");
+    dev.handle(5009.0, ui("ask-a2-tag", "onChange", json!("gate-2")));
+    let c2 = calls(&dev.handle(5009.1, ui("ask-a2-submit", "onPress", Json::Null)));
+    assert_eq!(c2[0].3, vec![json!("a2"), json!("yes"), json!(""), json!({ "tag": "gate-2", "gps": { "lat": 1, "lng": 2 } })]);
+}
+
+#[test]
+fn full_inboxes_with_expect_stay_under_the_object_size_limit() {
+    let src = r#"import { ask } from "tj:ask"
+@server @read("anyone") object Reg {
+  @allow("signedIn") send(to: string, data: any, expect: any): string {
+    return ask(to, "Check?", data, 60000, null, "", expect)
+  }
+}
+"#;
+    let store = Shared::default();
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(store.clone()), Options { server: true, render: false, max_object_bytes: 262_144, ..Options::new(0.0, 7) }).unwrap().0;
+    rt.handle(0.0, Input::Entropy { bytes: "ab".repeat(32) });
+    let data = json!({ "pad": "a".repeat(2000) });
+    let expect = json!({ "yes": { "note": { "label": "b".repeat(1900) } } });
+    for n in 0..30 {
+        call_as(&mut rt, 1.0, "Reg/r", "send", json!(["user:bo", data, expect]), who(&format!("user:s{n}"), &[])).unwrap();
+    }
+    let bytes = store.0.borrow().data.get("AskInbox/user:bo").unwrap().len();
+    assert!(bytes < 250_000, "AskInbox/user:bo: {bytes} bytes");
+}
+
 /// A till whose agent needs a yes before it refunds (tj:approve).
 const APPROVING: &str = r#"import { act } from "tj:agent"
 import { withApproval } from "tj:approve"

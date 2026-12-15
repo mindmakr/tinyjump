@@ -1,0 +1,187 @@
+// tj:ask-ui: opt-in UI presenter for tj:ask questions (docs/ask-tell.md).
+
+import { AskItem, AskField, AskProviders, askFields, respondAsk } from "tj:ask"
+import { Field, Notice } from "tj:ui"
+
+let askSending: string[] = []
+
+function askLabel(key: string, spec: AskField): string {
+  return spec.label !== null && spec.label !== "" ? spec.label : key
+}
+
+function askEditable(fields: Record<string, AskField> | null): string[] {
+  return fields === null ? [] : Object.keys(fields).filter(k => fields[k].from === null)
+}
+
+function askAutoLabels(fields: Record<string, AskField> | null): string[] {
+  if (fields === null) { return [] }
+  return Object.keys(fields).filter(k => fields[k].from !== null).map(k => askLabel(k, fields[k]))
+}
+
+function askCoerce(fields: Record<string, AskField> | null, values: Record<string, any>): any {
+  if (fields === null) { return null }
+  const out: any = {}
+  for (const k of Object.keys(fields)) {
+    const spec = fields[k]
+    if (spec.from !== null) { continue }
+    const label = askLabel(k, spec)
+    const ty = spec.type !== null ? spec.type : "string"
+    const raw = values[k]
+    if (ty === "boolean") {
+      if (raw === true || raw === false) { out[k] = raw }
+      else if (spec.required !== false && !(Object.keys(spec).includes("default") && spec.default !== null)) { out[k] = false }
+    } else if (ty === "number") {
+      if (raw !== null) {
+        if (Number(raw) === raw && raw - raw === 0) { out[k] = raw }
+        else {
+          const t = String(raw).trim()
+          if (t !== "") {
+            const n = Number(t)
+            check(n === n && n - n === 0, k, `${label} must be a number`)
+            out[k] = n
+          }
+        }
+      }
+    } else if (ty === "any") {
+      if (raw !== null) {
+        if (String(raw) === raw) {
+          const t = raw.trim()
+          if (t !== "") {
+            if (t.startsWith("{") || t.startsWith("[")) {
+              try { out[k] = JSON.parse(t) } catch (e) { out[k] = raw }
+            } else { out[k] = raw }
+          }
+        } else { out[k] = raw }
+      }
+    } else if (raw !== null && raw !== "") {
+      out[k] = String(raw)
+    }
+  }
+  return out
+}
+
+object AskDraft {
+  decision: string = ""
+  values: Record<string, any> = {}
+  message: string = ""
+  errors: Record<string, string> = {}
+  error: string = ""
+
+  pick(d: string) {
+    this.decision = d
+    this.errors = {}
+    this.error = ""
+  }
+
+  set(name: string, v: any) {
+    this.values[name] = v
+    this.errors[name] = ""
+  }
+
+  setMessage(t: string) { this.message = t }
+
+  cancel() {
+    this.decision = ""
+    this.errors = {}
+    this.error = ""
+  }
+
+  busy(): boolean { return askSending.includes(this.id) }
+
+  async send(item: AskItem, decision: string, providers: AskProviders | null, onDone: any = null) {
+    if (this.busy()) { return }
+    askSending.push(this.id)
+    this.errors = {}
+    this.error = ""
+    const fields = askFields(item.expect ?? null, decision)
+    const editable = askEditable(fields)
+    try {
+      const coerced = askCoerce(fields, this.values)
+      await respondAsk(item, decision, coerced, providers, this.message)
+      this.decision = ""
+      this.values = {}
+      this.message = ""
+      if (onDone !== null) { onDone(decision) }
+    } catch (e) {
+      if (e.field !== null && editable.includes(e.field)) {
+        this.errors[e.field] = e.message
+      } else {
+        this.error = e.message
+      }
+    }
+    askSending = askSending.filter(id => id !== this.id)
+  }
+}
+
+/// Renders an `AskItem` with decision buttons, inputs for expected fields, and `from` notices.
+export function AskPresenter(props: {
+  key?: string,
+  item: AskItem,
+  providers?: AskProviders | null,
+  yesLabel?: string,
+  noLabel?: string,
+  abstainLabel?: string,
+  showMessage?: boolean,
+  onDone?: (decision: string) => any,
+}) {
+  const item = props.item
+  const draft = AskDraft.get(item.id)
+  const providers = props.providers ?? null
+  const onDone: any = props.onDone
+  const yesText = props.yesLabel !== null ? props.yesLabel : "Yes"
+  const noText = props.noLabel !== null ? props.noLabel : "No"
+  const abstainText = props.abstainLabel !== null ? props.abstainLabel : "Abstain"
+  const busy = draft.busy()
+  const active = draft.decision
+  const fields = active === "" ? null : askFields(item.expect ?? null, active)
+  const editable = askEditable(fields)
+  const auto = askAutoLabels(fields)
+
+  const choose = (d: string) => {
+    const branch = askFields(item.expect ?? null, d)
+    if (askEditable(branch).length === 0 && props.showMessage !== true) {
+      draft.send(item, d, providers, onDone)
+    } else {
+      draft.pick(d)
+    }
+  }
+
+  return <Column key={props.key ?? item.id} id={`ask-${item.id}`} gap={8}>
+    <Text>{item.summary}</Text>
+    {draft.error !== "" && <Notice id={`ask-${item.id}-error`} text={draft.error} />}
+    <Row gap={8} wrap={true}>
+      <Button id={`ask-${item.id}-yes`} disabled={busy} onPress={() => choose("yes")}>{yesText}</Button>
+      <Button id={`ask-${item.id}-no`} disabled={busy} onPress={() => choose("no")}>{noText}</Button>
+      {abstainText !== "" && <Button id={`ask-${item.id}-abstain`} disabled={busy} onPress={() => choose("abstain")}>{abstainText}</Button>}
+    </Row>
+    {active !== "" && <Column gap={8}>
+      {fields !== null && editable.map(k => {
+        const spec = fields[k]
+        const label = askLabel(k, spec)
+        const ty = spec.type !== null ? spec.type : "string"
+        const fid = `ask-${item.id}-${k}`
+        if (ty === "boolean") {
+          const checked = draft.values[k] !== null ? draft.values[k] === true : spec.default === true
+          return <Column key={k} gap={4}>
+            <Toggle id={fid} value={checked} onChange={(v) => draft.set(k, v)}>{label}</Toggle>
+            {draft.errors[k] !== null && draft.errors[k] !== "" && <Text id={`${fid}-error`} color="#b00020">{draft.errors[k]}</Text>}
+          </Column>
+        }
+        const hasDef = Object.keys(spec).includes("default") && spec.default !== null
+        const ph = hasDef ? String(spec.default) : label
+        const val = draft.values[k] !== null ? String(draft.values[k]) : ""
+        return <Column key={k}><Field id={fid} label={label} error={draft.errors[k]}>
+          <Input id={fid} label={label} type={ty === "number" ? "number" : "text"} value={val} placeholder={ph} onChange={(v) => draft.set(k, v)} />
+        </Field></Column>
+      })}
+      {props.showMessage === true && <Field id={`ask-${item.id}-message`} label="Note">
+        <Input id={`ask-${item.id}-message`} label="Note" value={draft.message} placeholder="Optional note" onChange={(v) => draft.setMessage(v)} />
+      </Field>}
+      {auto.length > 0 && <Text size={12} color="#666666">{`Includes automatically: ${auto.join(", ")}`}</Text>}
+      <Row gap={8}>
+        <Button id={`ask-${item.id}-submit`} disabled={busy} onPress={() => draft.send(item, active, providers, onDone)}>Send</Button>
+        <Button id={`ask-${item.id}-cancel`} disabled={busy} onPress={() => draft.cancel()}>Cancel</Button>
+      </Row>
+    </Column>}
+  </Column>
+}
