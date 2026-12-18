@@ -40,13 +40,14 @@ import { ask, tell, post, Answer } from "tj:ask"
 
 | Function | What it does |
 |---|---|
-| `ask(to, summary, data, ttlMs, target?, method?, expect?)` | Asks one person and returns the ask's id. The result goes to the sender's inbox and, when given, to `target.method(answer)`. Optional `expect` declares the response fields wanted per decision. |
-| `askState(id)` | `"pending"`, `"yes"`, `"no"`, `"abstain"` or `"expired"`; `null` when there is no such ask, or it ended over 90 days ago. |
-| `askFields(expect, decision)` | Returns the expected field map for `decision` (`yes`, `no`, or `default` fallback), or `null`. |
+| `ask(to, summary, data, ttlMs, target?, method?, expect?)` | Asks one person and returns the ask's id. The result goes to the sender's inbox and, when given, to `target.method(answer)`. Optional `expect` declares the response fields wanted per decision (`yes`, `no`, opt-in `report`, `default`). |
+| `askState(id)` | `"pending"`, `"yes"`, `"no"`, `"abstain"`, `"report"` or `"expired"`; `null` when there is no such ask, or it ended over 90 days ago. |
+| `askFields(expect, decision)` | Returns the expected field map for `decision` (`yes`, `no`, `report`, or `default` fallback), or `null`. |
 | `prepareResponse(item, decision, values?, providers?)` | Client Responder helper: resolves `from` attributes (`time` built in), applies defaults, validates required fields, and projects only requested keys. |
 | `respondAsk(item, decision, values?, providers?, message?)` | Runs `prepareResponse` and submits to `AskInbox.get(caller.id).respond(...)`. |
-| `tell(people, summary, data?)` | Puts a note in the inbox of each person listed (up to 100). The app owns its groups and passes their members. |
-| `post(channel, summary, data?)` | Adds a note to a channel, saved once. Anyone signed in can read every channel, so use `tell` for anything private. |
+| `prepareTell(schema, values?, providers?)` | Client helper for structured `tell` / `post` contracts (`TellSchema`): resolves `from` attributes, applies defaults, validates required fields, and projects schema keys. |
+| `tell(people, summary, data?, schema?)` | Puts a note in the inbox of each person listed (up to 100). Optional `schema` validates, defaults, projects `data`, and tags `NoteItem.kind`. |
+| `post(channel, summary, data?, schema?)` | Adds a note to a channel, saved once. Optional `schema` validates, defaults, projects `data`, and tags `PostItem.kind`. Anyone signed in reads every channel, so use `tell` for anything private. |
 
 `Answer` is `{ ask, from, decision, message, data }`.
 
@@ -74,18 +75,40 @@ ask(userId, "Confirm registration?", { ref: "r1" }, 3600000, this, "answered", {
   no: {
     age:     { type: "number", default: 0 },           // optional with default 0
   },
+  report: {
+    reason:  { label: "What is wrong?" },              // opt-in escalation; requires target
+  },
   default: {
     time:    { from: "time" },                         // auto-filled client attribute
   },
 })
 ```
 
-- **Branches (`1A`):** `yes` applies to `"yes"`, `no` to `"no"`, and `default` is the fallback for `"abstain"` or any branch not listed (an explicit `yes: {}` does not fall back to `default`). When the chosen branch has no spec, `data` becomes `null`.
-- **Projection (`2A`):** extra keys not listed in the active branch are stripped.
-- **Defaults & requirements (`5B`):** fields are required unless `required: false` or a non-null `default` is given. `type` defaults to `"string"` (or `"any"` when `from` is set) and may be `"string"`, `"number"`, `"boolean"`, or `"any"`.
-- **Client attributes (`from`):** `prepareResponse` / `respondAsk` / `<AskPresenter>` resolve `from` keys through an app-supplied `providers: AskProviders` map (`Record<string, () => any>`, sync or async). `"time"` (`() => Date.now()`) is built in; other attributes (e.g. `location` via `tj:location`) are wired by the app.
-- **UI Presenter (`tj:ask-ui`):** `import { AskPresenter } from "tj:ask-ui"` renders decision buttons, inputs for user-editable fields, inline field errors, and a notice for `from` attributes (`"Includes automatically: ..."`). Keeps UI imports out of server-only apps using `tj:ask`.
-- **Combined 4 KB cap & `@pii`:** `data` and `expect` together share the 4 KB JSON limit, and `@pii` is refused in both `expect` and `respondAsk(...)`. If `expect` collects personal data from a responder, store it in a `@pii` object inside `target.method` rather than leaving it in `AnswerInbox`.
+- **Branches:** `yes` applies to `"yes"`, `no` to `"no"`, opt-in `report` to `"report"`, and `default` is the fallback for `"abstain"` or any branch not listed (an explicit `yes: {}` does not fall back to `default`). When the chosen branch has no spec, `data` becomes `null`.
+- **Opt-in `report` escalation:** `"report"` is accepted **only** when `expect.report` is set, and `ask(...)` requires a `target` + `method` whenever `expect.report` is declared. A `"report"` answer goes to `target.method` and clears the ask from the sender's `AnswerInbox.waiting`, without putting report details into the sender's `AnswerInbox.list`. `<AskPresenter>` shows a `Report` button (`reportLabel?`) only when `expect.report` is present.
+- **Projection:** extra keys not listed in the active branch are stripped.
+- **Defaults & requirements:** fields are required unless `required: false` or a non-null `default` is given. `type` defaults to `"string"` (or `"any"` when `from` is set) and may be `"string"`, `"number"`, `"boolean"`, or `"any"`.
+- **Client attributes (`from`):** `prepareResponse` / `respondAsk` / `prepareTell` / `<AskPresenter>` / `<TellComposer>` resolve `from` keys through an app-supplied `providers: AskProviders` map (`Record<string, () => any>`, sync or async). `"time"` (`() => Date.now()`) is built in; other attributes (e.g. `location` via `tj:location`) are wired by the app.
+- **UI (`tj:ask-ui`):** `import { AskPresenter, TellComposer } from "tj:ask-ui"` renders `<AskPresenter>` for asks (with decision buttons, typed inputs, inline errors, `from` notices, and opt-in `Report`) and `<TellComposer>` for predefined `TellSchema` contracts. Keeps UI imports out of server-only apps using `tj:ask`.
+- **Combined 4 KB cap & `@pii`:** `data` and `expect` together share the 4 KB JSON limit, and `@pii` is refused in `expect`, `respondAsk(...)`, `tell(..., schema)`, and `post(..., schema)`. If `expect` collects personal data from a responder, store it in a `@pii` object inside `target.method` rather than leaving it in `AnswerInbox`.
+
+## Predefined contracts for `tell` and `post` (`TellSchema`)
+
+Structured reports or one-way notices can declare a reusable `TellSchema = { kind?: string, fields: Record<string, AskField> }` using the same `AskField` rules:
+
+```ts
+import { tell, prepareTell, TellSchema } from "tj:ask"
+
+const MeterReport: TellSchema = {
+  kind: "meter.reading",
+  fields: { meterId: { type: "string" }, kwh: { type: "number" }, at: { from: "time" } },
+}
+
+const payload = await prepareTell(MeterReport, { meterId: "m-1", kwh: 412 })
+tell([opsId], "Meter reading submitted", payload, MeterReport)
+```
+
+When `schema.kind` is set, `NoteItem` / `PostItem` include `kind` (omitted when unset). Client UIs can render `<TellComposer id="meter" schema={MeterReport} onSend={(payload, summary) => ...} />` from `tj:ask-ui`.
 
 ## Payloads
 

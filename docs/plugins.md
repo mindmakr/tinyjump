@@ -193,10 +193,11 @@ is told that nothing has happened yet. `examples/refunds` shows it.
    from the catalog's components, so no host changes. Found missing in Milestone 1:
    labels vanished once a field was filled, and good news was shown in red.
 9. **Done: `tj:ask`** (`plugins/ask/plugin.tj`): ask one person a question with a time limit,
-   or tell people something (docs/ask-tell.md), with optional response contracts (`expect`)
-   and client responder helpers (`prepareResponse`, `respondAsk`). Written in tinyjump; the
+   or tell people something (docs/ask-tell.md), with optional response contracts (`expect`,
+   including opt-in `report` escalation), predefined `TellSchema` contracts for `tell`/`post`,
+   and client helpers (`prepareResponse`, `respondAsk`, `prepareTell`). Written in tinyjump; the
    runtime adds one function only it may call, `__callback`, which keeps where an answer goes
-   across restarts. Opt-in UI presenter `<AskPresenter>` lives in `tj:ask-ui`
+   across restarts. Opt-in UI `<AskPresenter>` and `<TellComposer>` live in `tj:ask-ui`
    (`plugins/ask-ui/plugin.tj`).
 10. **Done: `tj:approve`** (`plugins/approve/plugin.tj`): agent tools that wait for a person's
     yes. A library of its own, so that agents without approvals do not carry `tj:ask`. The

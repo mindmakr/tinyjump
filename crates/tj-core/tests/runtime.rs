@@ -5699,6 +5699,182 @@ fn full_inboxes_with_expect_stay_under_the_object_size_limit() {
     assert!(bytes < 250_000, "AskInbox/user:bo: {bytes} bytes");
 }
 
+#[test]
+fn ask_report_is_opt_in_and_private_from_sender_inbox() {
+    let src = r#"import { ask, askState, prepareResponse, AskInbox, Answer } from "tj:ask"
+@server @read("anyone") object Gate {
+  last: any = null
+  @allow("signedIn") send(to: string, withTarget: boolean, expect: any): string {
+    return ask(to, "Approve access?", null, 60000, withTarget ? this : null, withTarget ? "got" : "", expect)
+  }
+  got(a: Answer) { this.last = a }
+  @allow("signedIn") async prepReport(id: string): Promise<any> {
+    const item = AskInbox.get(caller.id).list.find(a => a.id === id)
+    return await prepareResponse(item, "report", { reason: "spam" })
+  }
+}
+"#;
+    let (sam, bo) = (who("user:sam", &[]), who("user:bo", &[]));
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    rt.handle(0.0, Input::Entropy { bytes: "ab".repeat(32) });
+
+    // Plain ask without `expect.report` refuses "report" on both respond and prepareResponse.
+    let plain_id = call_as(&mut rt, 1.0, "Gate/g1", "send", json!(["user:bo", true, null]), sam.clone()).unwrap();
+    assert!(call_as(&mut rt, 1.0, "AskInbox/user:bo", "respond", json!([plain_id, "report", "", null]), bo.clone()).unwrap_err().1.contains("yes, no or abstain"));
+    assert!(call_as(&mut rt, 1.0, "Gate/g1", "prepReport", json!([plain_id]), bo.clone()).unwrap_err().1.contains("yes, no or abstain"));
+
+    // Declaring `expect.report` without a target fails atomically at ask() time.
+    let rep_expect = json!({ "yes": {}, "report": { "reason": { "label": "Reason" }, "severity": { "type": "number", "default": 1 } } });
+    assert!(call_as(&mut rt, 1.0, "Gate/g2", "send", json!(["user:bo", false, rep_expect]), sam.clone()).unwrap_err().1.contains("requires a target"));
+    assert_eq!(state(&mut rt, 1.0, "AskInbox/user:bo")["list"].as_array().unwrap().len(), 1);
+
+    // Valid opt-in report ask: invalid payload fails with field error and stays pending.
+    let rep_id = call_as(&mut rt, 2.0, "Gate/g2", "send", json!(["user:bo", true, rep_expect]), sam.clone()).unwrap();
+    let bad = rt.handle(2.0, Input::Call { object: "AskInbox/user:bo".into(), method: "respond".into(), args: vec![json!(rep_id), json!("report"), json!(""), json!({ "reason": "  " })], reply: Some(1), call: None, caller: bo.clone() });
+    assert!(bad.iter().any(|o| matches!(o, Output::Reply { error: Some(e), field: Some(f), .. } if e.contains("Give Reason") && f == "reason")), "{bad:?}");
+
+    // Valid report delivers full Answer to target.method, clears AnswerInbox.waiting, and omits from AnswerInbox.list.
+    call_as(&mut rt, 3.0, "AskInbox/user:bo", "respond", json!([rep_id, "report", "phishing", { "reason": "spam", "extra": "drop" }]), bo.clone()).unwrap();
+    assert_eq!(state(&mut rt, 3.0, "Gate/g2")["last"], json!({
+        "ask": rep_id, "from": "user:bo", "decision": "report", "message": "phishing", "data": { "reason": "spam", "severity": 1 }
+    }));
+    assert!(call_as(&mut rt, 3.0, "Gate/g2", "send", json!(["user:bo", true, null]), sam.clone()).is_ok());
+    let sam_answers = state(&mut rt, 3.0, "AnswerInbox/user:sam");
+    assert_eq!(sam_answers["list"], json!([]));
+    assert!(!sam_answers["waiting"].as_array().unwrap().contains(&json!(rep_id)));
+    // AnswerInbox.drop is not open to external callers.
+    assert_eq!(call_as(&mut rt, 3.0, "AnswerInbox/user:sam", "drop", json!(["x"]), sam).unwrap_err().0, Some(403));
+}
+
+#[test]
+fn tell_and_post_enforce_predefined_schemas_and_prepare_tell() {
+    let src = r#"import { tell, post, prepareTell, TellSchema } from "tj:ask"
+const MeterReport: TellSchema = {
+  kind: "meter.reading",
+  fields: {
+    meterId: { type: "string" },
+    kwh: { type: "number" },
+    note: { required: false },
+    at: { from: "time" },
+  },
+}
+const PlainNotice: TellSchema = {
+  fields: { code: { type: "number", default: 7 } },
+}
+@server @read("anyone") object Hub {
+  @allow("signedIn") send(people: string[], summary: string, data: any, schema: any) {
+    tell(people, summary, data, schema)
+  }
+  @allow("signedIn") sendMeter(to: string, data: any) { tell([to], "Reading", data, MeterReport) }
+  @allow("signedIn") postMeter(ch: string, data: any) { post(ch, "Reading", data, MeterReport) }
+  @allow("signedIn") sendPlain(to: string, data: any) { tell([to], "Ping", data, PlainNotice) }
+  @allow("signedIn") async prep(values: any, asyncLoc: boolean): Promise<any> {
+    const s: TellSchema = { kind: "loc", fields: { tag: {}, pos: { from: "location" }, at: { from: "time" } } }
+    const providers = asyncLoc ? { location: async () => ({ lat: 5, lng: 6 }) } : null
+    return await prepareTell(s, values, providers)
+  }
+}
+"#;
+    let sam = who("user:sam", &[]);
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, ..Options::new(7777.0, 7) }).unwrap().0;
+    rt.handle(7777.0, Input::Entropy { bytes: "ab".repeat(32) });
+
+    // Missing/wrong field or invalid schema fails atomically without writing NoteInbox.
+    assert!(call_as(&mut rt, 7777.0, "Hub/h1", "sendMeter", json!(["user:bo", { "meterId": "m1", "kwh": "bad", "at": 1 }]), sam.clone()).unwrap_err().1.contains("kwh must be a number"));
+    assert!(call_as(&mut rt, 7777.0, "Hub/h1", "send", json!([["user:bo"], "Bad", {}, { "fields": {}, "extra": 1 }]), sam.clone()).unwrap_err().1.contains("Unknown schema option"));
+    assert_eq!(state(&mut rt, 7777.0, "NoteInbox/user:bo")["list"], json!([]));
+
+    // Valid structured tell & post strip extra keys and attach `kind`.
+    call_as(&mut rt, 7777.0, "Hub/h1", "sendMeter", json!(["user:bo", { "meterId": "m1", "kwh": 412, "at": 7777, "extra": 9 }]), sam.clone()).unwrap();
+    call_as(&mut rt, 7777.0, "Hub/h1", "postMeter", json!(["readings", { "meterId": "m1", "kwh": 412, "at": 7777, "extra": 9 }]), sam.clone()).unwrap();
+    let note = state(&mut rt, 7777.0, "NoteInbox/user:bo")["list"][0].clone();
+    assert_eq!((&note["kind"], &note["data"]), (&json!("meter.reading"), &json!({ "meterId": "m1", "kwh": 412, "at": 7777 })));
+    let ch = state(&mut rt, 7777.0, "NoteChannel/readings")["list"][0].clone();
+    assert_eq!((&ch["kind"], &ch["data"]), (&json!("meter.reading"), &json!({ "meterId": "m1", "kwh": 412, "at": 7777 })));
+
+    // Schema without `kind` omits the `kind` field on NoteItem.
+    call_as(&mut rt, 7777.0, "Hub/h1", "sendPlain", json!(["user:cy", {}]), sam.clone()).unwrap();
+    let cy_note = state(&mut rt, 7777.0, "NoteInbox/user:cy")["list"][0].clone();
+    assert_eq!((cy_note.get("kind"), &cy_note["data"]), (None, &json!({ "code": 7 })));
+
+    // prepareTell resolves built-in time + async provider.
+    assert_eq!(call_as(&mut rt, 7777.0, "Hub/h1", "prep", json!([{ "tag": "g1", "drop": 1 }, true]), sam).unwrap(), json!({ "tag": "g1", "pos": { "lat": 5, "lng": 6 }, "at": 7777 }));
+
+    // @pii is rejected in tell(..., schema) at the app's call site.
+    let e = errors("import { tell, TellSchema } from \"tj:ask\"\nconst lawfulBasis = { account: \"contract\" }\n@server @read(\"owner\") object A {\n  @pii(\"contact\", \"account\") email: string = \"\"\n  @allow(\"owner\") f() { const s: TellSchema = { fields: { e: { default: this.email } } }; tell([\"user:bo\"], \"Hi\", {}, s) }\n}\n");
+    assert!(e.contains("demo/app.tj:5:") && e.contains("personal data cannot go in `tell`"), "{e}");
+}
+
+#[test]
+fn ask_presenter_report_and_tell_composer_ui() {
+    let src = r#"import { AskInbox, TellSchema } from "tj:ask"
+import { AskPresenter, TellComposer } from "tj:ask-ui"
+const ReportSchema: TellSchema = {
+  kind: "meter.reading",
+  fields: {
+    kwh: { type: "number", label: "kWh" },
+    urgent: { type: "boolean", default: false, label: "Urgent" },
+    at: { from: "time", label: "Time" },
+    pos: { from: "location", label: "GPS" },
+  },
+}
+@server @read("anyone") object Sink {
+  saved: any = null
+  @allow("signedIn") submit(summary: string, data: any) { this.saved = { summary, data } }
+}
+function App() {
+  if (caller.id === "") { return <Column><Text>Sign in</Text></Column> }
+  const providers = { location: async () => ({ lat: 9, lng: 8 }) }
+  return <Scroll padding={16} gap={12}>
+    {AskInbox.get(caller.id).list.map(a => <AskPresenter key={a.id} item={a} providers={providers} />)}
+    <TellComposer id="meter" title="Meter report" schema={ReportSchema} providers={providers}
+      onSend={(payload, summary) => Sink.get("s1").submit(summary, payload)} />
+  </Scroll>
+}
+"#;
+    let ui = |id: &str, event: &str, value: Json| Input::Ui { target: Target::Id { id: id.into() }, event: event.into(), value, reply: None };
+    let calls = |out: &[Output]| -> Vec<(u32, String, String, Vec<Json>)> {
+        out.iter().filter_map(|o| if let Output::Effect { id, effect: Effect::Call { object, method, args, .. } } = o { Some((*id, object.clone(), method.clone(), args.clone())) } else { None }).collect()
+    };
+    let (mut dev, _) = boot_as(src, Shared::default(), 9000.0, false);
+    let init = dev.handle(9000.0, Input::Identity { user: Some("user:bo".into()), roles: vec![] });
+    assert!(format!("{init:?}").contains("Includes automatically: Time, GPS"), "{init:?}");
+    let plain = json!({ "id": "p1", "from": "user:sam", "summary": "Plain?", "data": null, "at": 1000, "until": 999999 });
+    let reportable = json!({
+        "id": "r1", "from": "user:sam", "summary": "Suspicious?", "data": null, "at": 1000, "until": 999999,
+        "expect": { "yes": {}, "report": { "reason": { "label": "Reason" } } }
+    });
+    let synced = dev.handle(9001.0, Input::Sync { object: "AskInbox/user:bo".into(), state: json!({ "list": [plain, reportable] }), seq: Some(1) });
+    let s = format!("{synced:?}");
+    assert!(!s.contains("ask-p1-report") && s.contains("ask-r1-report"), "{s}");
+
+    // Report flow on AskPresenter: opens Reason field, validates inline, then submits decision "report".
+    assert!(calls(&dev.handle(9002.0, ui("ask-r1-report", "onPress", Json::Null))).is_empty());
+    let err = dev.handle(9002.1, ui("ask-r1-submit", "onPress", Json::Null));
+    assert!(calls(&err).is_empty() && format!("{err:?}").contains("Give Reason"), "{err:?}");
+    dev.handle(9002.2, ui("ask-r1-reason", "onChange", json!("phishing")));
+    let rep_call = calls(&dev.handle(9002.3, ui("ask-r1-submit", "onPress", Json::Null)));
+    assert_eq!(rep_call[0].3, vec![json!("r1"), json!("report"), json!(""), json!({ "reason": "phishing" })]);
+
+    // TellComposer: validates blank summary + bad number inline, then submits with providers.
+    let bad_sum = dev.handle(9003.0, ui("tell-meter-submit", "onPress", Json::Null));
+    assert!(calls(&bad_sum).is_empty() && format!("{bad_sum:?}").contains("Give a summary") && format!("{bad_sum:?}").contains("tell-meter-summary-error"), "{bad_sum:?}");
+    dev.handle(9003.1, ui("tell-meter-summary", "onChange", json!(" March reading ")));
+    dev.handle(9003.2, ui("tell-meter-kwh", "onChange", json!("abc")));
+    let bad_num = dev.handle(9003.3, ui("tell-meter-submit", "onPress", Json::Null));
+    assert!(calls(&bad_num).is_empty() && format!("{bad_num:?}").contains("kWh must be a number"), "{bad_num:?}");
+    dev.handle(9004.0, ui("tell-meter-kwh", "onChange", json!("250")));
+    dev.handle(9004.1, ui("tell-meter-urgent", "onChange", json!(true)));
+    let tell_call = calls(&dev.handle(9004.2, ui("tell-meter-submit", "onPress", Json::Null)));
+    assert_eq!(tell_call.len(), 1);
+    assert_eq!((tell_call[0].1.as_str(), tell_call[0].2.as_str(), &tell_call[0].3), ("Sink/s1", "submit", &vec![
+        json!("March reading"),
+        json!({ "kwh": 250, "urgent": true, "at": 9004.2, "pos": { "lat": 9, "lng": 8 } })
+    ]));
+    let done = dev.handle(9005.0, Input::EffectDone { id: tell_call[0].0, ok: Some(Json::Null), error: None, field: None, unreachable: false });
+    assert!(!format!("{done:?}").contains("March reading"), "draft cleared: {done:?}");
+}
+
 /// A till whose agent needs a yes before it refunds (tj:approve).
 const APPROVING: &str = r#"import { act } from "tj:agent"
 import { withApproval } from "tj:approve"
