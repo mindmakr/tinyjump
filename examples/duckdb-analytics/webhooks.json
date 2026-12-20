@@ -1,0 +1,12 @@
+{
+  "outgoing": {
+    "duckdb": {
+      "url": "https://analytics.example.com/webhooks/tinyjump",
+      "secretEnv": "DUCKDB_WEBHOOK_SECRET",
+      "objects": ["Order/*"],
+      "events": ["changed"],
+      "roles": ["analytics"],
+      "maxRetries": 5
+    }
+  }
+}

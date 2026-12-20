@@ -1073,7 +1073,7 @@
               </a>
               <a class="btn" href="demo/">Try live WASM demo</a>
               <a class="btn" href="https://github.com/mindmakr/tinyjump/blob/main/docs/language.md">Language (1 page)</a>
-              <a class="btn" href="https://mindmakr.github.io/tj-plugins/">Registry (12 Official)</a>
+              <a class="btn" href="https://mindmakr.github.io/tj-plugins/">Registry (13 Official)</a>
             </div>
             <div class="hero-trust">
               <span><i>✓</i> Closed by default</span>
@@ -1141,7 +1141,7 @@
           </div>
           <div class="proof-item">
             <b>0 B core</b>
-            <span>Device plugins, WebRTC, desktop hosts &amp; 12 registry pkgs</span>
+            <span>Device plugins, DuckDB, WebRTC, desktop hosts &amp; 13 registry pkgs</span>
           </div>
         </div>
       </div>
@@ -1407,7 +1407,7 @@
             <p>Package native artifacts in one command and connect cleanly to existing systems.</p>
             <ul class="feature-list">
               <li><code>tj build</code>: <code>--web</code>, standalone <code>--linux</code>, <code>--android --assemble</code>, <code>--ios --assemble</code></li>
-              <li>MCP plugins (<code>tj:ai</code> for Claude, OpenAI, Gemini &amp; local Ollama/<code>llama.cpp</code>; <code>tj:agent</code>) &amp; <code>tj bridge openapi</code></li>
+              <li>MCP plugins (<code>tj:ai</code>, <code>tj:agent</code>, <code>tj:duckdb</code>) &amp; <code>tj bridge openapi</code></li>
               <li>Server-to-server object replicas &amp; HMAC-signed webhooks</li>
               <li>Live <a href="https://mindmakr.github.io/tj-plugins/"><code>tj-plugins</code></a> registry: <code>tj search</code>, <code>tj add</code>, SHA-256 lockfile</li>
             </ul>
@@ -1433,7 +1433,7 @@
           </div>
           <div class="num-card">
             <b>0 B wgpu cost</b>
-            <span>Opt-in <code>tj-gfx</code> (<code>wgpu</code>), <code>gfx.js</code>, device plugins (<code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>), WebRTC screen sharing, Whiteboard canvas, desktop hosts, audit log, and encryption add zero bytes to non-opting-in apps.</span>
+            <span>Opt-in <code>tj-gfx</code> (<code>wgpu</code>), <code>gfx.js</code>, <code>tj:duckdb</code>, device plugins (<code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>), WebRTC screen sharing, Whiteboard canvas, desktop hosts, audit log, and encryption add zero bytes to non-opting-in apps.</span>
           </div>
           <div class="num-card">
             <b>6 native targets</b>
@@ -1472,7 +1472,7 @@
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">04</span> What it can</div>
           <h2>Real systems in the agentic world — humans and AI acting on the same truth.</h2>
-          <p class="sec-sub">Explore five runnable applications from the repository. In every one, humans, HTTP callers, and AI agents share the exact same durable objects, rules, and audit trail.</p>
+          <p class="sec-sub">Explore six runnable applications from the repository. In every one, humans, HTTP callers, and AI agents share the exact same durable objects, rules, and audit trail.</p>
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Agentic runtime examples">
@@ -1481,6 +1481,7 @@
           <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-privacy" id="tab-privacy" type="button">3. Privacy &amp; Consent (GDPR/PDPL)</button>
           <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-meter" id="tab-meter" type="button">4. Event-Driven Smart Meter</button>
           <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-ask" id="tab-ask" type="button">5. Ask &amp; Tell Quotes (tj:ask)</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="ex-duckdb" id="tab-duckdb" type="button">6. DuckDB Analytics (tj:duckdb)</button>
         </div>
 
         <!-- Example 1 -->
@@ -1710,6 +1711,55 @@
     <span class="k">if</span> (a.decision !== <span class="s">"yes"</span>) { <span class="k">return</span> }
     <span class="k">this</span>.price = Number(a.data?.price)
     tell([a.from], <span class="s">"Thank you, ordered"</span>)
+  }
+}</pre>
+          </div>
+        </div>
+
+        <!-- Example 6 -->
+        <div class="tab-panel" role="tabpanel" id="ex-duckdb" aria-labelledby="tab-duckdb" hidden>
+          <div class="example-meta">
+            <h3>Analytical queries &amp; Parquet export at 0 B core cost</h3>
+            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/duckdb-analytics</code>, operational orders and personal data stay in tinyjump while non-PII change events stream over HMAC-signed <code>webhooks.json</code> (<code>roles: ["analytics"]</code>) into DuckDB or DuckDB 2.0 Quack. <code>@allow</code>-guarded server methods run parameterized SQL via the locked <code>tj:duckdb</code> MCP plugin — callers never pass raw SQL, and PII is masked to <code>"•••"</code> before leaving the runtime.</p>
+            <div class="tag-row">
+              <span class="mini-tag">tj:duckdb MCP plugin</span>
+              <span class="mini-tag">DuckDB 2.0 Quack</span>
+              <span class="mini-tag">Non-PII webhooks</span>
+              <span class="mini-tag">Parquet archival</span>
+              <span class="mini-tag">0 B core cost</span>
+            </div>
+            <p style="color:var(--muted);font-size:13.5px;margin:0;">Run deterministic trace tests or boot locally with the scripted fake plugin:</p>
+            <div class="cmd-box">cargo tj test examples/duckdb-analytics/app.tj<br>cargo tj dev examples/duckdb-analytics/app.tj --plugin duckdb=fake:examples/duckdb-analytics/fake-duckdb.json</div>
+          </div>
+          <div class="code-win">
+            <div class="code-bar">
+              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span>examples/duckdb-analytics/app.tj (shortened)</span>
+              <span class="code-tag">OLAP companion · 0 B core</span>
+            </div>
+<pre><span class="k">import</span> { queryObjects, tables } <span class="k">from</span> <span class="s">"tj:duckdb"</span>
+
+<span class="a">@server</span> <span class="a">@read</span>(<span class="s">"signedIn"</span>) <span class="k">object</span> <span class="t">Analytics</span> {
+  regions: <span class="t">RegionMetric</span>[] = []
+
+  <span class="c">// Staff-only rollup with bound parameter ($1)</span>
+  <span class="a">@allow</span>(<span class="s">"staff"</span>) <span class="k">async</span> refreshRegionalRevenue(minCents: <span class="t">number</span>) {
+    <span class="k">const</span> sql = <span class="s">"SELECT json_extract_string(state_json, '$.region') AS region, "</span> +
+      <span class="s">"count(*) AS orders FROM tj_objects "</span> +
+      <span class="s">"WHERE class_name = 'Order' AND NOT deleted "</span> +
+      <span class="s">"AND CAST(json_extract(state_json, '$.amountCents') AS BIGINT) &gt;= $1 GROUP BY 1"</span>
+    <span class="k">const</span> res = <span class="k">await</span> queryObjects(sql, [minCents])
+    <span class="k">this</span>.regions = res.rows
+    <span class="k">return</span> <span class="k">this</span>.regions
+  }
+
+  <span class="c">// Owner-scoped query: caller.id is bound server-side</span>
+  <span class="a">@allow</span>(<span class="s">"signedIn"</span>) <span class="k">async</span> mySpend(): <span class="t">Promise</span>&lt;<span class="t">OwnerSpend</span>&gt; {
+    <span class="k">const</span> res = <span class="k">await</span> queryObjects(
+      <span class="s">"SELECT count(*) AS orders FROM tj_objects WHERE json_extract_string(state_json, '$.customer') = $1"</span>,
+      [caller.id]
+    )
+    <span class="k">return</span> { customer: caller.id, orders: res.rows[0].orders, revenueCents: res.rows[0].revenueCents }
   }
 }</pre>
           </div>

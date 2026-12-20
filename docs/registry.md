@@ -190,12 +190,14 @@ enterprise needs:
 
 **Live external registry (`https://github.com/mindmakr/tj-plugins`):**
 
-- Public index repository with 6 Official packages (`money`, `slug`, `csv`, `validate`
-  pure-`.tj` libraries plus `gdpr-eu` and `pdpl-sa` compliance packs) and `catalog.json`
-  installable via `tj add <name>` and searchable via `tj search` / `tj info`, structured
-  GitHub Issue Forms (`request-library`, `request-port`, `request-bridge`), and
-  `.github/workflows/review.yml` running `tj registry check` on pull requests (with
-  community trust-mark gating) plus daily `04:00 UTC` re-scans.
+- Public index repository with 13 Official packages (libraries `money`, `slug`, `csv`,
+  `validate`, `whiteboard`; server MCP plugin `duckdb` with Python MCP server and HMAC
+  webhook sink; device plugins `camera`, `files`, `location`, `notifications`, `webrtc`;
+  compliance packs `gdpr-eu`, `pdpl-sa`) and `catalog.json` installable via
+  `tj add <name>` and searchable via `tj search` / `tj info`, structured GitHub Issue Forms
+  (`request-library`, `request-port`, `request-bridge`), and `.github/workflows/review.yml`
+  running `tj registry check` on pull requests (with community trust-mark gating) plus daily
+  `04:00 UTC` re-scans.
 
 **Later steps (post-v1):**
 

@@ -1,0 +1,37 @@
+{
+  "queryObjects": [
+    {
+      "columns": ["region", "orders", "revenueCents"],
+      "rows": [
+        { "region": "eu", "orders": 12, "revenueCents": 184000 },
+        { "region": "mena", "orders": 7, "revenueCents": 96500 }
+      ],
+      "truncated": false
+    },
+    {
+      "columns": ["orders", "revenueCents"],
+      "rows": [
+        { "orders": 1, "revenueCents": 4500 }
+      ],
+      "truncated": false
+    }
+  ],
+  "tables": [
+    [
+      {
+        "name": "tj_objects",
+        "columns": [
+          { "name": "object_key", "type": "VARCHAR" },
+          { "name": "seq", "type": "BIGINT" }
+        ]
+      },
+      {
+        "name": "tj_events",
+        "columns": [
+          { "name": "delivery_id", "type": "VARCHAR" },
+          { "name": "event_type", "type": "VARCHAR" }
+        ]
+      }
+    ]
+  ]
+}

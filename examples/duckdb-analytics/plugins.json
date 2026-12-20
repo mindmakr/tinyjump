@@ -1,0 +1,14 @@
+{
+  "duckdb": {
+    "command": ["python3", "../../../tj-plugins/packages/duckdb/mcp_server.py"],
+    "env": [
+      "DUCKDB_PATH",
+      "DUCKDB_QUACK_URL",
+      "DUCKDB_QUACK_TOKEN",
+      "DUCKDB_ALLOW_WRITE",
+      "DUCKDB_EXPORT_DIR",
+      "DUCKDB_MAX_ROWS"
+    ],
+    "maxCallsPerHour": 600
+  }
+}

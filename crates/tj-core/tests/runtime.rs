@@ -1618,6 +1618,16 @@ fn example(name: &str) -> String {
             files.push((rel, std::fs::read_to_string(&p).unwrap()));
         }
     }
+    let packages_dir = dir.join(".tj-packages");
+    if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+        for p in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let plugin_file = p.join("plugin.tj");
+            if p.is_dir() && plugin_file.is_file() {
+                let pkg = p.file_name().unwrap().to_string_lossy();
+                files.push((format!("tj:{pkg}"), std::fs::read_to_string(&plugin_file).unwrap()));
+            }
+        }
+    }
     files.sort_by_key(|(n, _)| (n != "app.tj", n.clone()));
     tj_core::modules::bundle(&files)
 }

@@ -676,11 +676,12 @@ cargo tj build my-app/app.tj --linux --out dist/my-app-server</pre>
 
         <div class="card" style="margin-top:22px;">
           <h3>Add Optional Capabilities from the Registry (0 KB overhead when unused)</h3>
-          <p>Browse and pin audited Official packages from <a href="https://mindmakr.github.io/tj-plugins/"><code>mindmakr/tj-plugins</code></a> (utility modules, regional GDPR/PDPL compliance packs, opt-in device plugins for <code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>, and WebRTC <code>webrtc</code> video calls) or generate a typed bridge from any OpenAPI 3.x spec:</p>
+          <p>Browse and pin audited Official packages from <a href="https://mindmakr.github.io/tj-plugins/"><code>mindmakr/tj-plugins</code></a> (utility modules, regional GDPR/PDPL compliance packs, the <code>duckdb</code> server analytics/Parquet plugin with DuckDB 2.0 Quack &amp; HMAC webhook sink, opt-in device plugins for <code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>, and WebRTC <code>webrtc</code> video calls) or generate a typed bridge from any OpenAPI 3.x spec:</p>
           <div class="code-box">
             <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-<pre>cargo tj search                         # browse all 11 Official packages
+<pre>cargo tj search                         # browse all 13 Official packages
 cargo tj add money --dir my-app         # pin commit + SHA-256 in tj.lock
+cargo tj add duckdb --dir my-app        # opt-in DuckDB &amp; Quack analytics plugin
 cargo tj add camera --dir my-app        # opt-in native camera plugin
 cargo tj bridge openapi api.json --out my-app/api.tj</pre>
           </div>

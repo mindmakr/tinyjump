@@ -1,0 +1,148 @@
+// DuckDB analytics companion example (0 bytes added to tj-core).
+// Operational state lives in tinyjump @server objects; non-PII change events stream out
+// via webhooks.json (`roles: ["analytics"]`) to DuckDB, and @server methods query it back
+// through the opt-in `tj:duckdb` MCP plugin with bound SQL parameters (`$1`).
+//
+//   cargo tj check examples/duckdb-analytics/app.tj --privacy --access --min-trust official
+//   cargo tj test examples/duckdb-analytics/app.tj
+//   cargo tj dev examples/duckdb-analytics/app.tj --plugin duckdb=fake:examples/duckdb-analytics/fake-duckdb.json
+
+import { queryObjects, tables } from "tj:duckdb"
+
+const lawfulBasis = { account: "contract" }
+
+type RegionMetric = {
+  region: string,
+  orders: number,
+  revenueCents: number,
+}
+
+type OwnerSpend = {
+  customer: string,
+  orders: number,
+  revenueCents: number,
+}
+
+// Per-person PII stays strictly on Customer (keyed by caller.id, @read("owner"))
+// so crypto-shredding and erase(caller.id) work automatically.
+@server @read("owner") @retain("2y") object Customer {
+  @pii("contact", "account") email: string = ""
+
+  @allow("owner") save(email: string) {
+    const clean = email === null ? "" : email.trim()
+    check(clean !== "" && clean.includes("@"), "email", "Enter a valid email address")
+    this.email = clean
+  }
+}
+
+// Non-PII operational records. The outgoing webhook runs with `roles: ["analytics"]`,
+// so `customer` (`@read("staff", "self")`) is automatically masked to "•••" before
+// leaving tinyjump, and erased automatically when `Customer` is erased.
+@server @read("signedIn", "staff", "analytics") object Order {
+  sku: string = ""
+  amountCents: number = 0
+  region: string = ""
+  status: string = "placed"
+  createdAt: number = 0
+  @read("staff", "self") customer: string = ""
+
+  @allow("signedIn") place(sku: string, amountCents: number, region: string) {
+    check(this.sku === "", "sku", "Order already exists")
+    const s = sku === null ? "" : sku.trim()
+    const r = region === null ? "" : region.trim().toLowerCase()
+    check(s !== "", "sku", "Enter a SKU")
+    check(Math.floor(amountCents) === amountCents && amountCents > 0, "amountCents", "Amount must be positive cents")
+    check(r === "eu" || r === "us" || r === "mena" || r === "apac", "region", "Use region eu, us, mena, or apac")
+    this.sku = s
+    this.amountCents = amountCents
+    this.region = r
+    this.status = "placed"
+    this.createdAt = Date.now()
+    this.customer = caller.id
+  }
+
+  @allow("staff") ship() {
+    check(this.sku !== "", "sku", "Order does not exist")
+    check(this.status === "placed", "status", "Order is already shipped")
+    this.status = "shipped"
+  }
+}
+
+// Analytical facade backed by the out-of-process `tj:duckdb` MCP server.
+// TinyJump stays the sole access-control authority: callers never pass raw SQL.
+@server @read("signedIn") object Analytics {
+  regions: RegionMetric[] = []
+  tableCount: number = 0
+  lastError: string = ""
+
+  @allow("staff") async refreshRegionalRevenue(minCents: number): Promise<RegionMetric[]> {
+    check(Math.floor(minCents) === minCents && minCents >= 0, "minCents", "Minimum cents must be non-negative")
+    const sql =
+      "SELECT json_extract_string(state_json, '$.region') AS region, " +
+      "count(*) AS orders, " +
+      "sum(CAST(json_extract(state_json, '$.amountCents') AS BIGINT)) AS revenueCents " +
+      "FROM tj_objects " +
+      "WHERE class_name = 'Order' AND NOT deleted AND CAST(json_extract(state_json, '$.amountCents') AS BIGINT) >= $1 " +
+      "GROUP BY 1 ORDER BY revenueCents DESC"
+    try {
+      const res = await queryObjects(sql, [minCents])
+      this.regions = res.rows
+      this.lastError = ""
+      return this.regions
+    } catch (e) {
+      this.lastError = "analytics query failed"
+      throw new Error("analytics query failed")
+    }
+  }
+
+  @allow("signedIn") async mySpend(): Promise<OwnerSpend> {
+    const sql =
+      "SELECT count(*) AS orders, " +
+      "coalesce(sum(CAST(json_extract(state_json, '$.amountCents') AS BIGINT)), 0) AS revenueCents " +
+      "FROM tj_objects " +
+      "WHERE class_name = 'Order' AND NOT deleted AND json_extract_string(state_json, '$.customer') = $1"
+    const res = await queryObjects(sql, [caller.id])
+    const row = res.rows.length > 0 ? res.rows[0] : { orders: 0, revenueCents: 0 }
+    return {
+      customer: caller.id,
+      orders: row.orders,
+      revenueCents: row.revenueCents,
+    }
+  }
+
+  @allow("staff") async inspectSchema(): Promise<number> {
+    const list = await tables()
+    this.tableCount = list.length
+    return this.tableCount
+  }
+}
+
+function App() {
+  const analytics = Analytics.get("main")
+  const staff = caller.roles.includes("staff")
+  const signedIn = caller.id !== ""
+
+  return <Scroll padding={16} gap={12}>
+    <Text size={22} weight="bold">DuckDB Analytics</Text>
+    <Text color="#4b5563">Operational orders run in tinyjump; regional rollups run in DuckDB via tj:duckdb.</Text>
+
+    {!signedIn && <Text id="signin-hint">Sign in to view orders and analytics.</Text>}
+
+    {staff && <Row gap={8}>
+      <Button id="refresh-revenue" onPress={() => analytics.refreshRegionalRevenue(0)}>Refresh revenue</Button>
+      <Button id="inspect-schema" onPress={() => analytics.inspectSchema()}>Check schema</Button>
+    </Row>}
+
+    <Column id="regions" gap={6}>
+      <Text size={16} weight="bold">Regional revenue</Text>
+      {analytics.regions.map(r => <Row key={r.region} gap={8}>
+        <Text weight="bold">{r.region.toUpperCase()}</Text>
+        <Text>{`${r.orders} orders`}</Text>
+        <Text>{`$${r.revenueCents / 100}`}</Text>
+      </Row>)}
+      {analytics.regions.length === 0 && <Text color="#6b7280">No analytics loaded yet.</Text>}
+    </Column>
+
+    <Text id="table-count" color="#4b5563">{`DuckDB tables: ${analytics.tableCount}`}</Text>
+  </Scroll>
+}

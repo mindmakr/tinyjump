@@ -1,0 +1,38 @@
+# Deterministic trace test for examples/duckdb-analytics/app.tj:
+# verifies @pii isolation, webhook `analytics` role masking of "self" fields,
+# @allow gating on tj:duckdb queries, fake plugin responses, GDPR erasure, layout, and metrics.
+{"do": "boot", "now": 1800000000000, "seed": 1, "server": true, "render": true}
+
+# Scripted answers for the out-of-process `duckdb` MCP plugin.
+{"do": "plugin", "name": "duckdb", "file": "fake-duckdb.json"}
+
+# Customer saves @pii email on their own Customer object.
+{"do": "call", "object": "Customer/user:ana", "method": "save", "args": ["ana@example.com"], "as": "user:ana"}
+{"do": "assertInspect", "object": "Customer/user:ana", "expectContains": {"email": "•••"}}
+
+# Signed-in customer places an order; staff ships it.
+{"do": "call", "object": "Order/o1", "method": "place", "args": ["tea-box", 4500, "eu"], "as": "user:ana"}
+{"do": "call", "object": "Order/o1", "method": "ship", "args": [], "as": "key:ops:staff"}
+
+# Outgoing webhook reader (`roles: ["analytics"]`) sees operational fields with `customer` masked.
+{"do": "get", "object": "Order/o1", "as": "webhook:duckdb:analytics", "expectContains": {"sku": "tea-box", "amountCents": 4500, "region": "eu", "status": "shipped", "customer": "•••"}}
+
+# Staff-only analytics methods refuse regular callers (403) and succeed for staff.
+{"do": "call", "object": "Analytics/main", "method": "refreshRegionalRevenue", "args": [0], "as": "user:ana", "expectStatus": 403}
+{"do": "call", "object": "Analytics/main", "method": "refreshRegionalRevenue", "args": [0], "as": "key:ops:staff", "expectContains": [{"region": "eu", "orders": 12, "revenueCents": 184000}]}
+
+# Parameterized owner-scoped query refuses anonymous callers and works for signed-in users.
+{"do": "call", "object": "Analytics/main", "method": "mySpend", "args": [], "as": "anon", "expectStatus": 403}
+{"do": "call", "object": "Analytics/main", "method": "mySpend", "args": [], "as": "user:ana", "expectContains": {"customer": "user:ana", "orders": 1, "revenueCents": 4500}}
+
+# Schema inspection is staff-only.
+{"do": "call", "object": "Analytics/main", "method": "inspectSchema", "args": [], "as": "user:ana", "expectStatus": 403}
+{"do": "call", "object": "Analytics/main", "method": "inspectSchema", "args": [], "as": "key:ops:staff", "expect": 2}
+
+# GDPR erasure clears Customer/user:ana and blanks Order/o1.customer.
+{"do": "privacy", "action": "erase", "subject": "user:ana"}
+{"do": "get", "object": "Order/o1", "as": "key:ops:staff", "expectContains": {"customer": ""}}
+
+# Layout review and VM step ceiling.
+{"do": "assertLayout", "width": 390, "height": 844, "review": true}
+{"do": "assertMetrics", "maxVmSteps": 200000}

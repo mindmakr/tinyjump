@@ -203,3 +203,7 @@ is told that nothing has happened yet. `examples/refunds` shows it.
     yes. A library of its own, so that agents without approvals do not carry `tj:ask`. The
     runtime adds two functions only it may call: `__mayCall` checks a call without making it,
     and `__runNow` brings a timer forward, which runs as the person who set it.
+11. **Reference external plugin: `tj:duckdb`** (`mindmakr/tj-plugins` `packages/duckdb`):
+    out-of-process stdio MCP server for local DuckDB or DuckDB 2.0 Quack HTTP queries and
+    Parquet export, paired with an HMAC-verifying `webhooks.json` sink (0 bytes in
+    `tj-core`). See `examples/duckdb-analytics`.

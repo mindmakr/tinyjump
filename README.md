@@ -42,6 +42,11 @@ Examples (`cargo tj dev examples/<name>/app.tj`):
   save profiles, book and cancel with `@exclusive` guards, keyed reminder alarms, `Form`
   and `Actions` in `tj:ui`, per-field `@read` rules with `"self"` presence masking,
   `@pii`/`@retain`, `tj:privacy` export/erase and a sample GDPR compliance check.
+- **duckdb-analytics:** opt-in DuckDB & DuckDB 2.0 Quack analytics and Parquet companion
+  via `tj:duckdb` (from `mindmakr/tj-plugins`), HMAC-signed non-PII `webhooks.json`
+  ingestion (`roles: ["analytics"]`), parameterized `@allow`-guarded queries, and offline
+  fake plugin testing (`--plugin duckdb=fake:examples/duckdb-analytics/fake-duckdb.json`),
+  at 0 B core cost.
 - **durable-cart:** one cart shared by every device, the backend, the HTTP API and AI agents.
   Change it anywhere, and every subscribed screen updates at once. Held stock is released
   by a durable timer on the backend. A shop assistant changes the cart in plain words
