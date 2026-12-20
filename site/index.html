@@ -209,9 +209,9 @@
     }
     .btn.primary:hover { opacity: 0.92; }
     .btn.accent {
-      background: var(--accent);
+      background: #c8400c;
       color: #ffffff;
-      border-color: var(--accent);
+      border-color: #c8400c;
     }
     .btn.accent:hover { filter: brightness(1.06); }
     .btn.sm { padding: 7px 12px; font-size: 13px; border-radius: 8px; }
@@ -234,9 +234,7 @@
     .hero-section {
       position: relative;
       padding: 68px 0 48px;
-      background:
-        radial-gradient(60% 55% at 72% 10%, var(--accent-glow), transparent 65%),
-        linear-gradient(to bottom, transparent, var(--bg));
+      background: var(--bg);
       border-bottom: 1px solid var(--line);
     }
     .hero-grid {
@@ -259,13 +257,6 @@
       color: var(--fg-2);
       margin-bottom: 22px;
       box-shadow: var(--shadow-sm);
-    }
-    .pulse-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 999px;
-      background: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-soft);
     }
     h1 {
       margin: 0 0 18px;
@@ -321,8 +312,6 @@
       font-size: 12px;
       color: #a1a0ad;
     }
-    .dots { display: inline-flex; gap: 6px; }
-    .dots span { width: 10px; height: 10px; border-radius: 999px; background: #343442; }
     .code-tag {
       font-size: 11px;
       padding: 2px 9px;
@@ -362,7 +351,7 @@
     .code-foot strong { color: #f6f4ec; font-weight: 600; }
     .k { color: #ff9866; }
     .s { color: #a7e088; }
-    .c { color: #848394; }
+    .c { color: #9b9aab; }
     .t { color: #7cc9f5; }
     .a { color: #f4c977; }
 
@@ -402,6 +391,10 @@
       border-bottom: 1px solid var(--line);
     }
     .sec.tinted { background: var(--bg-subtle); }
+    .sec.tinted code { background: var(--bg-elev); }
+    .sec.tinted .card code,
+    .sec.tinted .roles-card code,
+    .sec.tinted .example-meta code { background: var(--bg-subtle); }
     .sec-head {
       max-width: 720px;
       margin-bottom: 42px;
@@ -889,6 +882,15 @@
       margin: 0 0 12px;
     }
     .vision-banner p { color: #c7c5d0; margin: 0 0 14px; font-size: 15.5px; }
+    .vision-banner strong { color: #ffffff; }
+    .sec.tinted .vision-banner code,
+    .vision-banner code {
+      background: rgba(255, 255, 255, 0.14);
+      border-color: rgba(255, 255, 255, 0.24);
+      color: #f3f2ed;
+    }
+    .sec.tinted .vision-banner pre code,
+    .vision-banner pre code { background: none; border: 0; color: inherit; }
     .vision-banner .cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
     .vision-banner .btn.light {
       background: #ffffff;
@@ -1061,7 +1063,6 @@
         <div class="hero-grid">
           <div>
             <div class="eyebrow">
-              <span class="pulse-dot" aria-hidden="true"></span>
               Open Source · Web · Android · iOS · macOS · Linux · MIT / Apache-2.0
             </div>
             <h1>One tiny runtime where <span class="hl">humans and AI agents</span> build reliable software together.</h1>
@@ -1073,7 +1074,7 @@
               </a>
               <a class="btn" href="demo/">Try live WASM demo</a>
               <a class="btn" href="https://github.com/mindmakr/tinyjump/blob/main/docs/language.md">Language (1 page)</a>
-              <a class="btn" href="https://mindmakr.github.io/tj-plugins/">Registry (13 Official)</a>
+              <a class="btn" href="https://mindmakr.github.io/tj-plugins/">Registry (14 Official)</a>
             </div>
             <div class="hero-trust">
               <span><i>✓</i> Closed by default</span>
@@ -1085,7 +1086,6 @@
 
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/booking/app.tj</span>
               <span class="code-tag">283 lines · 4 platforms</span>
             </div>
@@ -1141,7 +1141,7 @@
           </div>
           <div class="proof-item">
             <b>0 B core</b>
-            <span>Device plugins, DuckDB, WebRTC, desktop hosts &amp; 13 registry pkgs</span>
+            <span>Device plugins, DuckDB, WebRTC, desktop hosts &amp; 14 registry packages</span>
           </div>
         </div>
       </div>
@@ -1176,8 +1176,8 @@
       <div class="wrap">
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">01</span> What it is</div>
-          <h2>One unified runtime. Zero fragile glue between UI, backend, and agents.</h2>
-          <p class="sec-sub">tinyjump is an open-source, deterministic runtime written in pure Rust. Its core building block is a durable, observable <strong>object</strong> that holds state, timers, alarms, access rules, and events — running identically on browsers, phones, and servers.</p>
+          <h2>One runtime for UI, backend, and agent automation.</h2>
+          <p class="sec-sub">tinyjump is an open-source runtime written in pure Rust. Its core building block is a durable, observable <strong>object</strong> that holds state, timers, alarms, access rules, and events. The same object code runs on browsers, phones, desktops, and servers.</p>
         </div>
 
         <div class="arch-compare">
@@ -1186,7 +1186,7 @@
               <span>Traditional App Stack</span>
               <span>10+ tools · fragile joins</span>
             </div>
-            <p style="margin:0;color:var(--fg-2);font-size:14.5px;">A web framework, two mobile stacks, a REST/GraphQL API, an ORM, a database, a realtime broker, a job queue, an auth layer, a privacy checklist, and brittle E2E scripts — each with its own language, schema, and failure modes.</p>
+            <p style="margin:0;color:var(--fg-2);font-size:14.5px;">A web framework, two mobile stacks, a REST/GraphQL API, an ORM, a database, a realtime broker, a job queue, an auth layer, a privacy checklist, and E2E scripts. Each piece has its own language, schema, and failure modes.</p>
             <div class="chip-cloud">
               <span class="chip broken">Web SPA</span>
               <span class="chip broken">iOS App</span>
@@ -1199,7 +1199,7 @@
               <span class="chip broken">PII Spreadsheets</span>
               <span class="chip broken">Flaky Browser Tests</span>
             </div>
-            <p style="margin:0;color:var(--muted);font-size:13.5px;">AI agents can write each part fast — and then spend days debugging the seams between them.</p>
+            <p style="margin:0;color:var(--muted);font-size:13.5px;">AI agents write each piece fast, then spend days debugging the joins between them.</p>
           </div>
 
           <div class="arch-box featured">
@@ -1241,7 +1241,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="14" height="12" rx="2"/><rect x="14" y="8" width="8" height="12" rx="2"/></svg>
             </div>
             <h3>Real native UI, one layout engine</h3>
-            <p>Not a web view. The core computes CSS flexbox layout once (Taffy) with RTL mirroring; hosts render real DOM, Android Views, and UIKit widgets that behave identically everywhere.</p>
+            <p>The core computes CSS flexbox layout once (Taffy) with RTL mirroring. Hosts draw real DOM, Android Views, and UIKit widgets with no web view wrapper.</p>
           </div>
           <div class="card">
             <div class="card-icon" aria-hidden="true">
@@ -1259,22 +1259,22 @@
       <div class="wrap">
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">02</span> Why it is</div>
-          <h2>Software powers our world and economy — it should be safe, small, and open to everyone.</h2>
-          <p class="sec-sub">In the agentic era, writing code is no longer the bottleneck. <strong>Trust, reliability, privacy, and maintainability</strong> are. We built tinyjump so humans and AI agents can ship dependable systems together without massive cloud complexity.</p>
+          <h2>Small, safe, open-source software that a small team can own.</h2>
+          <p class="sec-sub">Writing code quickly is easy with agents. <strong>Trust, reliability, privacy, and maintainability</strong> are still hard. tinyjump puts those guarantees in the runtime so people and AI agents can ship dependable software without heavy cloud plumbing.</p>
         </div>
 
         <div class="grid-2">
           <div>
-            <p class="story-quote">The joins between ten tools are where apps leak personal data, drop offline work, and break at 2 a.m. Removing the joins makes both humans and AI agents 10× more reliable.</p>
-            <p style="color:var(--fg-2);margin:0 0 14px;">Clinics, local shops, schools, cooperatives, startups, and public institutions everywhere need software that works offline, speaks local languages (including Arabic, Urdu, and CJK), respects personal data laws, and runs smoothly on affordable 10-year-old phones.</p>
-            <p style="color:var(--fg-2);margin:0 0 14px;">Today, delivering that reliability takes a whole platform team and a stack of proprietary cloud services. When the runtime itself guarantees closed-by-default access control, compile-time PII protection, durable state, and live-reload safety, a single founder or a small team collaborating with AI agents can build institutional-grade software — and own every byte on their own Linux server.</p>
-            <p style="color:var(--fg-2);margin:0;">Because tinyjump starts clean, there is no legacy bloat: every feature is measured against strict binary size and VM step budgets before it merges.</p>
+            <p class="story-quote">The joins between ten tools are where apps leak personal data, drop offline work, and break overnight. Removing the joins makes humans and AI agents much more reliable.</p>
+            <p style="color:var(--fg-2);margin:0 0 14px;">Clinics, local shops, schools, cooperatives, startups, and public institutions need software that works offline, supports local languages (including Arabic, Urdu, and CJK), meets personal data laws, and runs on older phones.</p>
+            <p style="color:var(--fg-2);margin:0 0 14px;">Normally that takes a platform team and a stack of managed cloud services. When the runtime enforces closed-by-default access control, compile-time PII tracking, durable state, and live-reload safety, a small team working with AI agents can run everything on a single Linux server.</p>
+            <p style="color:var(--fg-2);margin:0;">Every change is measured against binary size and VM step budgets before it merges.</p>
           </div>
 
           <div class="roles-card">
             <div class="kicker" style="margin-bottom:6px;">How humans &amp; AI collaborate here</div>
             <h3>Five explicit roles. Honest two-way debate.</h3>
-            <p style="margin:0;color:var(--fg-2);font-size:14.5px;">tinyjump itself is built using the exact collaboration model it enables: people and AI agents work in distinct roles through an open, conflict-free <code>feedback/</code> log — never rubber-stamping, never ignoring, always weighing value against cost.</p>
+            <p style="margin:0;color:var(--fg-2);font-size:14.5px;">tinyjump is built with the same model it enables: people and AI agents work in distinct roles through a conflict-free <code>feedback/</code> log. Findings are debated with evidence, weighing value against binary size, speed, and complexity.</p>
             <div class="role-list">
               <div class="role-row">
                 <span class="role-badge">Visionary</span>
@@ -1290,7 +1290,7 @@
               </div>
               <div class="role-row">
                 <span class="role-badge">Tester</span>
-                <span>Drives real apps on Web, Android, iOS, and Linux — testing restarts, offline queues, and RTL.</span>
+                <span>Drives real apps on Web, Android, iOS, and Linux to check restarts, offline queues, and RTL.</span>
               </div>
               <div class="role-row">
                 <span class="role-badge">Maintainer</span>
@@ -1305,14 +1305,14 @@
             <h3>For Founders &amp; Builders</h3>
             <ul>
               <li>Ship Web, Android, iOS, and a live server from one compact codebase.</li>
-              <li>Offline sync, audit logs, GDPR/PDPL compliance checks, and sign-in are built in — not separate quarters of work.</li>
+              <li>Offline sync, audit logs, GDPR/PDPL compliance checks, and sign-in are built in.</li>
               <li>MIT / Apache-2.0 open source. Run on your own Linux box; your data stays yours.</li>
             </ul>
           </div>
           <div class="card">
             <h3>For Engineers</h3>
             <ul>
-              <li>Pure Rust I/O-free core: deterministic replay, zero hidden async magic, sub-millisecond ticks.</li>
+              <li>Pure Rust I/O-free core: deterministic replay, explicit async effects, sub-millisecond ticks.</li>
               <li><code>@exclusive</code> actor turns, crash-safe atomic saves, resumable SSE change streams, and idempotent outbox retries.</li>
               <li>Escape hatches everywhere: <code>&lt;Native&gt;</code> views, MCP plugins, <code>fetch</code>, OpenAPI bridges, and webhooks.</li>
             </ul>
@@ -1334,8 +1334,8 @@
       <div class="wrap">
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">03</span> What it has</div>
-          <h2>Everything shipped and verified today — measured, not claimed.</h2>
-          <p class="sec-sub">No vaporware. Every capability below is built, tested by 270+ automated tests and live multi-platform runs, and guarded on every commit by <code>scripts/budget.sh</code>.</p>
+          <h2>Shipped and measured today.</h2>
+          <p class="sec-sub">Every feature below is built, covered by automated tests and multi-platform runs, and guarded by <code>scripts/budget.sh</code>.</p>
         </div>
 
         <div class="grid-3">
@@ -1380,7 +1380,7 @@
           <div class="card">
             <span class="bento-tag">Security &amp; Privacy</span>
             <h3>Closed by Default, Law-Ready</h3>
-            <p>Guarantees that fail closed in the compiler and runtime — never forgotten checklists.</p>
+            <p>Guarantees fail closed in the compiler and runtime.</p>
             <ul class="feature-list">
               <li><code>@read</code>, <code>@allow</code>, per-field <code>"self"</code> masking &amp; OIDC sign-in</li>
               <li>AES-256-GCM encryption at rest &amp; tamper-evident audit logs</li>
@@ -1417,7 +1417,7 @@
         <div class="numbers-grid" aria-label="Detailed runtime measurements">
           <div class="num-card">
             <b>221 KB gz</b>
-            <span>Compiler-free AOT web runtime (<code>557 KB</code> raw via <code>cargo web-aot</code>; <code>876 KB</code> / <code>329 KB</code> gz with compiler).</span>
+            <span>Compiler-free AOT web runtime (<code>557 KB</code> raw via <code>cargo web-aot</code>; <code>911 KB</code> raw with compiler).</span>
           </div>
           <div class="num-card">
             <b>531 KB APK</b>
@@ -1458,7 +1458,7 @@
                 <div class="decision"><b>The core does no I/O</b><span>Inputs in, outputs out. Every run replays identically in tests across platforms.</span></div>
                 <div class="decision"><b>Strictly additive</b><span>A one-file app stays zero-config; keys, privacy, manifests, and compliance switch on only when used.</span></div>
                 <div class="decision"><b>Runtime vs. plugin</b><span>Fail-closed guarantees live in core; integrations, vendor APIs, and regional packs stay plugins.</span></div>
-                <div class="decision"><b>Size &amp; speed budgets</b><span>Every commit is checked by <code>scripts/budget.sh</code> — regressions fail the build.</span></div>
+                <div class="decision"><b>Size &amp; speed budgets</b><span>Every commit is checked by <code>scripts/budget.sh</code>. Regressions fail the build.</span></div>
               </div>
             </div>
           </div>
@@ -1471,8 +1471,8 @@
       <div class="wrap">
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">04</span> What it can</div>
-          <h2>Real systems in the agentic world — humans and AI acting on the same truth.</h2>
-          <p class="sec-sub">Explore six runnable applications from the repository. In every one, humans, HTTP callers, and AI agents share the exact same durable objects, rules, and audit trail.</p>
+          <h2>Six runnable apps from the repository.</h2>
+          <p class="sec-sub">In each example, humans, HTTP callers, and AI agents share the same durable objects, access rules, and audit trail.</p>
         </div>
 
         <div class="tabs-bar" role="tablist" aria-label="Agentic runtime examples">
@@ -1488,7 +1488,7 @@
         <div class="tab-panel" role="tabpanel" id="ex-agent" aria-labelledby="tab-agent">
           <div class="example-meta">
             <h3>Agents that obey the exact same rules as people</h3>
-            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/durable-cart</code>, a customer can ask the AI assistant in plain language (<em>"two teas, please"</em>) while another shopper taps the UI and an integration calls the HTTP API. Every tool the model calls is an app method checked under the caller's identity: anyone can shop, only staff can restock — and API keys never leave the server.</p>
+            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/durable-cart</code>, a customer can ask the AI assistant in plain language (<em>"two teas, please"</em>) while another shopper taps the UI and an integration calls the HTTP API. Every tool the model calls is an app method checked under the caller's identity: anyone can shop, only staff can restock, and API keys stay on the server.</p>
             <div class="tag-row">
               <span class="mini-tag">tj:agent</span>
               <span class="mini-tag">tj:ai MCP plugin</span>
@@ -1501,7 +1501,6 @@
           </div>
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/durable-cart/assistant.tj</span>
               <span class="code-tag">Agentic tools = app methods</span>
             </div>
@@ -1538,7 +1537,7 @@
         <div class="tab-panel" role="tabpanel" id="ex-booking" aria-labelledby="tab-booking" hidden>
           <div class="example-meta">
             <h3>283 lines. Four platforms. Proven by blind AI review.</h3>
-            <p style="color:var(--fg-2);font-size:15px;">Milestone 1 proved the entire stack end-to-end: AI developers built an appointment booking app from a behaviour spec alone, and independent empty-mind reviewers graded it across 3 rounds — driving real primitives into the engine until the full 4-platform app dropped from 612 lines to 283 lines with zero <code>reveal</code> leaks.</p>
+            <p style="color:var(--fg-2);font-size:15px;">Milestone 1 proved the stack end-to-end: AI developers built an appointment booking app from a behaviour spec alone, and independent empty-mind reviewers graded it across 3 rounds. The recurring boilerplate became engine primitives, dropping the 4-platform app from 612 lines to 283 lines with zero <code>reveal</code> leaks.</p>
             <div class="tag-row">
               <span class="mini-tag">Web + Android + iOS + Linux</span>
               <span class="mini-tag">Offline queue</span>
@@ -1551,7 +1550,6 @@
           </div>
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/booking/app.tj</span>
               <span class="code-tag">Milestone 1 · 97/100 blind review</span>
             </div>
@@ -1584,8 +1582,8 @@
         <!-- Example 3 -->
         <div class="tab-panel" role="tabpanel" id="ex-privacy" aria-labelledby="tab-privacy" hidden>
           <div class="example-meta">
-            <h3>Compliance enforced by the compiler, not paperwork</h3>
-            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/members</code>, personal data is marked once with <code>@pii</code> and retention with <code>@retain</code>. The compiler refuses to let personal data reach <code>fetch</code>, logs, errors, or plugins without an explicit <code>reveal(value, purpose)</code> — and data-only regional packs (GDPR, Saudi PDPL, or your own) verify lawful basis and allowed hosts automatically.</p>
+            <h3>Compliance enforced by the compiler</h3>
+            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/members</code>, personal data is marked once with <code>@pii</code> and retention with <code>@retain</code>. The compiler refuses to let personal data reach <code>fetch</code>, logs, errors, or plugins without an explicit <code>reveal(value, purpose)</code>. Data-only regional packs (GDPR, Saudi PDPL, or your own) verify lawful basis and allowed hosts automatically.</p>
             <div class="tag-row">
               <span class="mini-tag">@pii flow check</span>
               <span class="mini-tag">@retain("2y")</span>
@@ -1598,7 +1596,6 @@
           </div>
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/members/app.tj</span>
               <span class="code-tag">Compile-time taint &amp; consent</span>
             </div>
@@ -1629,7 +1626,7 @@
         <div class="tab-panel" role="tabpanel" id="ex-meter" aria-labelledby="tab-meter" hidden>
           <div class="example-meta">
             <h3>Durable infrastructure &amp; autonomous event workflows</h3>
-            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/smart-meter</code>, hardware gateways post load readings over HTTP while <code>@every("5s")</code> samples and durable confirmation/escalation alarms drive state transitions across restarts. Every state change broadcasts live to operator screens and subscribed webhooks — and agents can inspect and test every edge case deterministically.</p>
+            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/smart-meter</code>, hardware gateways post load readings over HTTP while <code>@every("5s")</code> samples and durable confirmation and escalation alarms drive state transitions across restarts. State changes broadcast live to operator screens and subscribed webhooks, and agents can test every edge case deterministically.</p>
             <div class="tag-row">
               <span class="mini-tag">@every("5s")</span>
               <span class="mini-tag">Durable alarms</span>
@@ -1642,7 +1639,6 @@
           </div>
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/smart-meter/app.tj</span>
               <span class="code-tag">Timers, alarms &amp; live telemetry</span>
             </div>
@@ -1688,7 +1684,6 @@
           </div>
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/quotes/app.tj (shortened)</span>
               <span class="code-tag">Ask &amp; Tell</span>
             </div>
@@ -1720,7 +1715,7 @@
         <div class="tab-panel" role="tabpanel" id="ex-duckdb" aria-labelledby="tab-duckdb" hidden>
           <div class="example-meta">
             <h3>Analytical queries &amp; Parquet export at 0 B core cost</h3>
-            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/duckdb-analytics</code>, operational orders and personal data stay in tinyjump while non-PII change events stream over HMAC-signed <code>webhooks.json</code> (<code>roles: ["analytics"]</code>) into DuckDB or DuckDB 2.0 Quack. <code>@allow</code>-guarded server methods run parameterized SQL via the locked <code>tj:duckdb</code> MCP plugin — callers never pass raw SQL, and PII is masked to <code>"•••"</code> before leaving the runtime.</p>
+            <p style="color:var(--fg-2);font-size:15px;">In <code>examples/duckdb-analytics</code>, operational orders and personal data stay in tinyjump while non-PII change events stream over HMAC-signed <code>webhooks.json</code> (<code>roles: ["analytics"]</code>) into DuckDB or DuckDB 2.0 Quack. <code>@allow</code>-guarded server methods run parameterized SQL through the locked <code>tj:duckdb</code> MCP plugin. Callers never pass raw SQL, and PII is masked to <code>"•••"</code> before leaving the runtime.</p>
             <div class="tag-row">
               <span class="mini-tag">tj:duckdb MCP plugin</span>
               <span class="mini-tag">DuckDB 2.0 Quack</span>
@@ -1733,7 +1728,6 @@
           </div>
           <div class="code-win">
             <div class="code-bar">
-              <span class="dots" aria-hidden="true"><span></span><span></span><span></span></span>
               <span>examples/duckdb-analytics/app.tj (shortened)</span>
               <span class="code-tag">OLAP companion · 0 B core</span>
             </div>
@@ -1810,8 +1804,8 @@
       <div class="wrap">
         <div class="sec-head">
           <div class="kicker"><span class="num-pill">05</span> Timeline</div>
-          <h2>What we have done, and what we are building right now.</h2>
-          <p class="sec-sub">Built in the open with relentless focus, independent reviews on every milestone, and strict binary size budgets from day one.</p>
+          <h2>What we have done, and what comes next.</h2>
+          <p class="sec-sub">Built in the open with independent reviews on each milestone and binary size budgets enforced on every commit.</p>
         </div>
 
         <div class="timeline">
@@ -1858,7 +1852,7 @@
                 <span class="badge done">Done</span>
               </div>
             </div>
-            <p>Validated the entire platform with three blind AI build-and-review rounds on a real appointment booking app (<code>examples/booking/app.tj</code>). Turned recurring boilerplate into clean engine primitives — <code>Time</code>, <code>check()</code>, <code>Class.all()</code>, keyed alarms, <code>this.delete()</code>, per-field <code>@read("self")</code>, and <code>tj:ui</code> <code>Form</code>/<code>Actions</code> — cutting the app from 612 lines down to 283 lines, verified live on Web, Android emulator, iOS Simulator, and Linux.</p>
+            <p>Validated the stack with three blind AI build-and-review rounds on an appointment booking app (<code>examples/booking/app.tj</code>). Recurring boilerplate became engine primitives (<code>Time</code>, <code>check()</code>, <code>Class.all()</code>, keyed alarms, <code>this.delete()</code>, per-field <code>@read("self")</code>, and <code>tj:ui</code> <code>Form</code>/<code>Actions</code>), cutting the app from 612 lines to 283 lines across Web, Android emulator, iOS Simulator, and Linux.</p>
             <div class="tl-pills">
               <span class="mini-tag">612 → 283 lines</span>
               <span class="mini-tag">Blind review 96 &amp; 97</span>
@@ -1874,10 +1868,10 @@
                 <span class="badge done">Done</span>
               </div>
             </div>
-            <p>Completed all Living Apps milestones: scoped <code>--ops</code> keys, manifests, work leases, deterministic <code>tj test</code> traces, <code>@invariant</code> rollback, shadow-booted <code>tj reload</code>/<code>tj rollback</code>, <code>tj retro</code>, and crash-stable <code>crypto.idempotencyKey()</code>. Added server-to-server replicas, HMAC webhooks, <code>&lt;Native&gt;</code> &amp; expanded UI catalog, translations + CLDR plurals + pseudo-locale sweeps, golden-image screenshot diffs, turnkey compiler-free AOT packaging (215 KB Web / 531 KB Android APK / zero-Xcode iOS <code>.app</code>), <code>tj bridge openapi</code>, and the live <a href="https://mindmakr.github.io/tj-plugins/"><code>mindmakr/tj-plugins</code></a> registry.</p>
+            <p>Completed Living Apps: scoped <code>--ops</code> keys, manifests, work leases, deterministic <code>tj test</code> traces, <code>@invariant</code> rollback, shadow-booted <code>tj reload</code>/<code>tj rollback</code>, <code>tj retro</code>, and crash-stable <code>crypto.idempotencyKey()</code>. Added server-to-server replicas, HMAC webhooks, <code>&lt;Native&gt;</code> &amp; expanded UI catalog, translations + CLDR plurals + pseudo-locale sweeps, golden-image screenshot diffs, turnkey compiler-free AOT packaging (221 KB gz Web / 531 KB Android APK / zero-Xcode iOS <code>.app</code>), <code>tj bridge openapi</code>, and the live <a href="https://mindmakr.github.io/tj-plugins/"><code>mindmakr/tj-plugins</code></a> registry.</p>
             <div class="tl-pills">
               <span class="mini-tag">Shadow Live Reload</span>
-              <span class="mini-tag">215 KB Web / 531 KB APK</span>
+              <span class="mini-tag">221 KB gz Web / 531 KB APK</span>
               <span class="mini-tag">i18n + Golden Diffs</span>
               <span class="mini-tag">OpenAPI Bridge</span>
               <span class="mini-tag">Live Registry</span>
@@ -1892,7 +1886,7 @@
                 <span class="badge done">Done</span>
               </div>
             </div>
-            <p>Shipped the unified opt-in <code>registerPlugin</code> / <code>DevicePlugin</code> protocol and 11 canonical permissions with automatic <code>AndroidManifest.xml</code> &amp; <code>Info.plist</code> injection; core opt-in plugins for <code>files</code>, <code>notifications</code>, <code>location</code>, and <code>camera</code> across Web, Android, and iOS; opt-in WebRTC voice/video calls (<code>&lt;Native name="VideoCall" /&gt;</code> + <code>@server</code> signaling, 11 Official packages live on <code>mindmakr/tj-plugins</code>); plus full native desktop hosts for <strong>macOS AppKit</strong> (CI-verified) and <strong>Linux GTK 3</strong> (3.1 MB, zero dev headers) — all at <strong>0 bytes</strong> core overhead.</p>
+            <p>Shipped the unified opt-in <code>registerPlugin</code> / <code>DevicePlugin</code> protocol and 11 canonical permissions with automatic <code>AndroidManifest.xml</code> &amp; <code>Info.plist</code> injection; core opt-in plugins for <code>files</code>, <code>notifications</code>, <code>location</code>, and <code>camera</code> across Web, Android, and iOS; opt-in WebRTC voice/video calls (<code>&lt;Native name="VideoCall" /&gt;</code> + <code>@server</code> signaling, 11 Official packages live on <code>mindmakr/tj-plugins</code>); plus native desktop hosts for <strong>macOS AppKit</strong> (CI-verified) and <strong>Linux GTK 3</strong> (3.1 MB, zero dev headers) at <strong>0 bytes</strong> core overhead.</p>
             <div class="tl-pills">
               <span class="mini-tag">0 B core overhead</span>
               <span class="mini-tag">files · notifications · location · camera</span>
@@ -1911,7 +1905,7 @@
                 <span class="badge done">Shipped</span>
               </div>
             </div>
-            <p>Shipped the standalone opt-in <code>crates/tj-gfx</code> renderer on <code>wgpu</code> 25 (Vulkan, Metal, D3D12, GLES 3, WebGPU) with declarative <code>&lt;Scene&gt;</code>, <code>&lt;Mesh&gt;</code>, <code>&lt;Camera&gt;</code>, <code>&lt;Light&gt;</code>, synchronous <code>@frame(dt)</code> animation hooks, occlusion-aware ray picking, headless RGBA/PNG readback, and a plain-ES2017 WebGL2/Canvas2D plugin (<code>hosts/web/plugins/gfx.js</code>) — keeping <strong>0 KB of <code>wgpu</code></strong> in device builds and <strong>0 KB of 3D JS</strong> in 2D apps. Also shipped multi-provider &amp; local LLM support in <code>tj plugin ai</code> (Anthropic, OpenAI-compatible, Ollama, Gemini).</p>
+            <p>Shipped the standalone opt-in <code>crates/tj-gfx</code> renderer on <code>wgpu</code> 25 (Vulkan, Metal, D3D12, GLES 3, WebGPU) with declarative <code>&lt;Scene&gt;</code>, <code>&lt;Mesh&gt;</code>, <code>&lt;Camera&gt;</code>, <code>&lt;Light&gt;</code>, synchronous <code>@frame(dt)</code> animation hooks, occlusion-aware ray picking, headless RGBA/PNG readback, and a plain-ES2017 WebGL2/Canvas2D plugin (<code>hosts/web/plugins/gfx.js</code>). Device builds keep <strong>0 KB of <code>wgpu</code></strong> and 2D apps load <strong>0 KB of 3D JS</strong>. Also added multi-provider and local LLM support in <code>tj plugin ai</code> (Anthropic, OpenAI-compatible, Ollama, Gemini).</p>
             <div class="tl-pills">
               <span class="mini-tag">tj-gfx on wgpu 25</span>
               <span class="mini-tag">&lt;Scene&gt; &lt;Mesh&gt; &lt;Camera&gt; &lt;Light&gt;</span>
@@ -1929,7 +1923,7 @@
                 <span class="badge done">Shipped</span>
               </div>
             </div>
-            <p>Shipped on-demand prefix topic streams (<code>Class.all(prefix?)</code> &rarr; <code>Class/prefix*</code> across all 5 hosts, SSE, webhooks, and remote sync), durable atomic cross-object server messaging (<code>this.deliver(target, "method", ...args)</code> with privacy-flow checks and GDPR erasure pruning), WebRTC screen sharing, the opt-in ES2017 Whiteboard plugin + <code>tj:whiteboard</code> library (12 Official packages in <code>mindmakr/tj-plugins</code>), and the <code>examples/collab-studio</code> showcase.</p>
+            <p>Shipped on-demand prefix topic streams (<code>Class.all(prefix?)</code> &rarr; <code>Class/prefix*</code> across all 5 hosts, SSE, webhooks, and remote sync), durable atomic cross-object server messaging (<code>this.deliver(target, "method", ...args)</code> with privacy-flow checks and GDPR erasure pruning), WebRTC screen sharing, the opt-in ES2017 Whiteboard plugin + <code>tj:whiteboard</code> library in <code>mindmakr/tj-plugins</code>, and the <code>examples/collab-studio</code> showcase.</p>
             <div class="tl-pills">
               <span class="mini-tag">Class/prefix* topics</span>
               <span class="mini-tag">this.deliver(...)</span>
@@ -1972,6 +1966,24 @@
             </div>
           </article>
 
+          <article class="tl-item done">
+            <div class="tl-head">
+              <h3>Phase 10 · Response Contracts, <code>tj:device</code>, <code>tj:geo</code> &amp; DuckDB (v0.2.1–v0.2.3)</h3>
+              <div class="tl-badges">
+                <span class="badge date">Dec 15–20, 2026</span>
+                <span class="badge done">Shipped</span>
+              </div>
+            </div>
+            <p>Added typed <code>AskExpect</code> response contracts, <code>TellSchema</code>, opt-in <code>report</code> escalation, and <code>tj:ask-ui</code> (<code>&lt;AskPresenter&gt;</code> / <code>&lt;TellComposer&gt;</code>); opt-in <code>tj:device</code> providers for <code>from: "location"</code> and <code>from: "qr"</code> with pre-capture disclosure and native <code>camera.scanQr</code> across Web, Android, and iOS; tuple type parsing (<code>[number, number][]</code>); the zero-dependency <code>tj:geo</code> registry library (<code>distanceMeters</code>, <code>pointInPolygon</code>); and the <code>tj:duckdb</code> analytics plugin (14 Official packages in <code>mindmakr/tj-plugins</code>).</p>
+            <div class="tl-pills">
+              <span class="mini-tag">tj:ask-ui</span>
+              <span class="mini-tag">tj:device (location, qr)</span>
+              <span class="mini-tag">tj:geo</span>
+              <span class="mini-tag">tj:duckdb</span>
+              <span class="mini-tag">14 Official packages</span>
+            </div>
+          </article>
+
           <article class="tl-item active" id="coming" style="scroll-margin-top:84px;">
             <div class="tl-head">
               <h3>Next · UI Craft &amp; Ecosystem Polish</h3>
@@ -2007,59 +2019,15 @@
       </div>
     </section>
 
-    <!-- 06: WHAT IT COULD BE -->
-    <section id="what-it-could-be" class="sec tinted">
+    <!-- GET STARTED -->
+    <section id="get-started" class="sec tinted">
       <div class="wrap">
-        <div class="sec-head">
-          <div class="kicker"><span class="num-pill">06</span> What it could be</div>
-          <h2>Dependable digital infrastructure for a better world and economy.</h2>
-          <p class="sec-sub">We are only at the beginning. Imagine a world where anyone — a neighborhood clinic, an independent founder, a cooperative, a city, or a global team — can co-create secure, sovereign, fast native software with AI agents they can inspect and trust.</p>
-        </div>
-
-        <div class="grid-4">
-          <div class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-            </div>
-            <h3>Optional GPU &amp; 3D (<code>tj-gfx</code>)</h3>
-            <p>One Rust renderer on <code>wgpu</code> (Vulkan, Metal, D3D12, GLES 3, WebGPU) plus an opt-in ES2017 WebGL2 plugin with declarative <code>&lt;Scene&gt;</code>, <code>&lt;Mesh&gt;</code>, <code>&lt;Camera&gt;</code>, <code>&lt;Light&gt;</code>, and <code>@frame(dt)</code> — 0 KB of <code>wgpu</code> in 2D builds.</p>
-            <div class="card-meta">Shipped · crates/tj-gfx</div>
-          </div>
-
-          <div class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 10l5-3v10l-5-3z"/><rect x="3" y="6" width="12" height="12" rx="2"/></svg>
-            </div>
-            <h3>Realtime Media &amp; Canvas Demo</h3>
-            <p>A compact showcase uniting live chat, WebRTC audio/video calls, screen sharing, and an opt-in collaborative drawing board on one durable runtime.</p>
-            <div class="card-meta">Shipped · examples/collab-studio</div>
-          </div>
-
-          <div class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M10.5 7.5L6.5 16.5M13.5 7.5l4 9"/></svg>
-            </div>
-            <h3>Topics &amp; Cross-Object Messaging</h3>
-            <p>Prefix topic groups across objects (<code>Class.all(prefix?)</code> / <code>Class/prefix*</code>) and durable atomic server object-to-object messaging via <code>this.deliver(...)</code>.</p>
-            <div class="card-meta">Shipped · Class/prefix* + deliver()</div>
-          </div>
-
-          <div class="card">
-            <div class="card-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
-            </div>
-            <h3>Verified Agentic Ecosystem</h3>
-            <p>12 Official packages live today in <code>mindmakr/tj-plugins</code>, alongside sealed <code>--oci</code> deployment units and <code>tj migrate</code> — growing toward Sigstore/SLSA publisher provenance.</p>
-            <div class="card-meta">Growing · mindmakr/tj-plugins</div>
-          </div>
-        </div>
-
-        <div class="vision-banner">
+        <div class="vision-banner" style="margin-top:0;">
           <div>
             <div class="kicker" style="color:#ff9a6c;margin-bottom:10px;">Build With Your Own Agent</div>
-            <h3>Install the tinyjump skill and ship your first 6-platform app today.</h3>
-            <p>Whether you use <strong>Claude Code</strong>, <strong>Antigravity / Gemini CLI</strong>, <strong>OpenAI Codex</strong>, or <strong>Cursor</strong>, install our open <code>SKILL.md</code> package in one command — your agent will load <code>tj docs</code>, verify access &amp; privacy rules, run deterministic tests, and package Web, Android, iOS, macOS, and Linux builds.</p>
-            <p style="margin-bottom:0;">Try an example, publish a pure-<code>.tj</code> library or compliance pack to the registry, run an empty-mind critique in <code>feedback/</code>, or build your next app on a runtime you can understand from top to bottom.</p>
+            <h3>Install the tinyjump skill and ship your first 6-platform app.</h3>
+            <p>For <strong>Claude Code</strong>, <strong>Antigravity / Gemini CLI</strong>, <strong>OpenAI Codex</strong>, or <strong>Cursor</strong>, install the open <code>SKILL.md</code> package in one command. Your agent loads <code>tj docs</code>, checks access and privacy rules, runs deterministic tests, and packages Web, Android, iOS, macOS, and Linux builds.</p>
+            <p style="margin-bottom:0;">Try an example, publish a pure <code>.tj</code> library or compliance pack to the registry, or post a critique in <code>feedback/</code>.</p>
             <div class="cta-row">
               <a class="btn light" href="guide/">Open Agent Skills &amp; Multi-Platform Guide</a>
               <a class="btn ghost" href="https://github.com/mindmakr/tinyjump">Star on GitHub</a>
