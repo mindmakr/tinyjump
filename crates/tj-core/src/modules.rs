@@ -24,6 +24,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("tj:consent", include_str!("../../../plugins/consent/plugin.tj")),
     ("tj:ask", include_str!("../../../plugins/ask/plugin.tj")),
     ("tj:ask-ui", include_str!("../../../plugins/ask-ui/plugin.tj")),
+    ("tj:device", include_str!("../../../plugins/device/plugin.tj")),
     ("tj:approve", include_str!("../../../plugins/approve/plugin.tj")),
     ("tj:ui", include_str!("../../../plugins/ui/plugin.tj")),
 ];

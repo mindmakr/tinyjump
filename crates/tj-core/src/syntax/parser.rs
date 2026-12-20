@@ -450,6 +450,23 @@ impl<'a> Parser<'a> {
                 Ok(TypeExpr::NumLit(n))
             }
             Tok::LBrace => self.record_type(),
+            Tok::LBracket => {
+                self.bump()?;
+                let mut items = Vec::new();
+                while !self.at(&Tok::RBracket) {
+                    items.push(self.ty()?);
+                    if !self.eat(&Tok::Comma)? {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RBracket, "']'")?;
+                let elem = match items.len() {
+                    0 => TypeExpr::Named("any".into(), Vec::new()),
+                    1 => items.remove(0),
+                    _ => TypeExpr::Union(items),
+                };
+                Ok(TypeExpr::Array(Box::new(elem)))
+            }
             Tok::LParen => {
                 if self.scan_parens() == Some(Tok::Arrow) {
                     let params = self.params()?;

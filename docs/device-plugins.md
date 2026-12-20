@@ -137,6 +137,9 @@ device plugins are declared, and reloads live if `permissions.json` or `tj.lock`
 | `notifications` | `notifications` | `notify({ id?, title, body? })` | `{ delivered, id }` |
 | `location` | `location` / `location-background` | `currentPosition({ highAccuracy?, timeoutMs? })` | `{ lat, lng, accuracy, altitude, timestamp }` |
 | `camera` | `camera` | `capture({ facing?: "back" \| "front", maxDimension?, quality? })` | `{ cancelled, mime, width, height, base64 }` *(Note: Android uses zero-dependency `ACTION_IMAGE_CAPTURE` without `FileProvider`, returning a compact camera thumbnail; apps needing full-sensor capture can register a custom `camera` plugin.)* |
+| `camera` | `camera` | `scanQr({ facing?: "back" \| "front", formats?, timeoutMs? })` | `{ cancelled, text: string \| null, format }` *(Web uses `BarcodeDetector` + `getUserMedia` overlay; iOS uses native `AVCaptureMetadataOutput`; Android dispatches zero-dependency `com.google.zxing.client.android.SCAN` intent and reports a clear error if no scanner app is installed — apps needing an embedded Android viewfinder can register a custom `camera` plugin.)* |
+
+For `tj:ask` / `tj:ask-ui` `from` attributes (`from: "location"` and `from: "qr"`), import the opt-in `tj:device` module (`deviceProviders`, `captureLocation`, `scanQr`). See [docs/ask-tell.md](ask-tell.md).
 
 Install the typed `.tj` wrapper modules from the official registry via:
 

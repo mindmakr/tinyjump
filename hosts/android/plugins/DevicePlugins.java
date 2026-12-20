@@ -55,9 +55,11 @@ public final class DevicePlugins {
     private static final int REQ_FILE_PICK = 0x7101;
     private static final int REQ_FILE_SAVE = 0x7102;
     private static final int REQ_CAMERA = 0x7103;
+    private static final int REQ_CAMERA_QR = 0x7104;
     private static final int REQ_PERM_NOTIF = 0x7201;
     private static final int REQ_PERM_LOCATION = 0x7202;
     private static final int REQ_PERM_CAMERA = 0x7203;
+    private static final int REQ_PERM_CAMERA_QR = 0x7204;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newCachedThreadPool();
@@ -70,6 +72,7 @@ public final class DevicePlugins {
     private static PendingPick pendingPick;
     private static PendingSave pendingSave;
     private static PendingCamera pendingCamera;
+    private static PendingQrScan pendingQrScan;
     private static TinyJump.Reply pendingNotifPerm;
     private static PendingLocation pendingLocation;
     private static boolean locationInFlight;
@@ -110,6 +113,18 @@ public final class DevicePlugins {
             this.facing = facing;
             this.maxDimension = maxDimension;
             this.quality = quality;
+        }
+    }
+
+    private static final class PendingQrScan {
+        final TinyJump.Reply reply;
+        final String facing;
+        final String formats;
+
+        PendingQrScan(TinyJump.Reply reply, String facing, String formats) {
+            this.reply = reply;
+            this.facing = facing;
+            this.formats = formats;
         }
     }
 
@@ -194,6 +209,7 @@ public final class DevicePlugins {
         PendingPick pick;
         PendingSave save;
         PendingCamera cam;
+        PendingQrScan qr;
         TinyJump.Reply notif;
         PendingLocation loc;
         Runnable cancelLoc;
@@ -201,6 +217,7 @@ public final class DevicePlugins {
             pick = pendingPick; pendingPick = null;
             save = pendingSave; pendingSave = null;
             cam = pendingCamera; pendingCamera = null;
+            qr = pendingQrScan; pendingQrScan = null;
             notif = pendingNotifPerm; pendingNotifPerm = null;
             loc = pendingLocation; pendingLocation = null;
             locationInFlight = false;
@@ -210,6 +227,7 @@ public final class DevicePlugins {
         if (pick != null) pick.reply.done(null, reason);
         if (save != null) save.reply.done(null, reason);
         if (cam != null) cam.reply.done(null, reason);
+        if (qr != null) qr.reply.done(null, reason);
         if (notif != null) notif.done(null, reason);
         if (loc != null) loc.reply.done(null, reason);
     }
@@ -842,6 +860,10 @@ public final class DevicePlugins {
     // ---- camera ----
 
     private static void handleCamera(String method, JSONObject args, final TinyJump.Reply reply) {
+        if ("scanQr".equals(method)) {
+            handleCameraScanQr(args, reply);
+            return;
+        }
         if (!"capture".equals(method)) {
             reply.done(null, "unknown camera method: " + method);
             return;
@@ -861,8 +883,8 @@ public final class DevicePlugins {
         final Activity act = requireActivity();
         final PendingCamera mine = new PendingCamera(reply, facing, maxDim, quality);
         synchronized (LOCK) {
-            if (pendingCamera != null) {
-                reply.done(null, "camera capture is already in progress");
+            if (pendingCamera != null || pendingQrScan != null) {
+                reply.done(null, "camera is already in use");
                 return;
             }
             pendingCamera = mine;
@@ -893,6 +915,125 @@ public final class DevicePlugins {
             return;
         }
         launchCamera(act, mine);
+    }
+
+    private static String mapZxingFormat(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim().toLowerCase();
+        switch (s) {
+            case "qr_code": case "qr": return "QR_CODE";
+            case "ean_13": return "EAN_13";
+            case "ean_8": return "EAN_8";
+            case "code_128": return "CODE_128";
+            case "code_39": return "CODE_39";
+            case "upc_a": return "UPC_A";
+            case "upc_e": return "UPC_E";
+            case "pdf417": case "pdf_417": return "PDF_417";
+            case "aztec": return "AZTEC";
+            case "data_matrix": return "DATA_MATRIX";
+            default: return null;
+        }
+    }
+
+    private static String buildZxingFormats(JSONObject args) {
+        if (args == null || args.isNull("formats")) return "";
+        JSONArray arr = args.optJSONArray("formats");
+        if (arr == null || arr.length() == 0) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < arr.length(); i++) {
+            String mapped = mapZxingFormat(arr.optString(i, null));
+            if (mapped != null) {
+                if (sb.length() > 0) sb.append(',');
+                sb.append(mapped);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void handleCameraScanQr(JSONObject args, final TinyJump.Reply reply) {
+        String rawFacing = optStringExact(args, "facing");
+        if (args != null && !args.isNull("facing") && rawFacing == null) {
+            reply.done(null, "camera.scanQr \"facing\" must be \"back\" or \"front\"");
+            return;
+        }
+        final String facing = rawFacing == null ? "back" : rawFacing;
+        if (!"back".equals(facing) && !"front".equals(facing)) {
+            reply.done(null, "camera.scanQr \"facing\" must be \"back\" or \"front\"");
+            return;
+        }
+        final String formats = buildZxingFormats(args);
+        final Activity act = requireActivity();
+        final PendingQrScan mine = new PendingQrScan(reply, facing, formats);
+        synchronized (LOCK) {
+            if (pendingCamera != null || pendingQrScan != null) {
+                reply.done(null, "camera is already in use");
+                return;
+            }
+            pendingQrScan = mine;
+        }
+        if (Build.VERSION.SDK_INT >= 23 && act.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            MAIN.post(new Runnable() {
+                @Override
+                public void run() {
+                    synchronized (LOCK) {
+                        if (pendingQrScan != mine || !isStillActive(act)) {
+                            if (pendingQrScan == mine) pendingQrScan = null;
+                            reply.done(null, "activity destroyed");
+                            return;
+                        }
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            act.requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_PERM_CAMERA_QR);
+                        }
+                    } catch (Throwable t) {
+                        synchronized (LOCK) {
+                            if (pendingQrScan == mine) pendingQrScan = null;
+                        }
+                        reply.done(null, t.getMessage() != null ? t.getMessage() : "camera permission request failed");
+                    }
+                }
+            });
+            return;
+        }
+        launchQrScanner(act, mine);
+    }
+
+    private static void launchQrScanner(final Activity act, final PendingQrScan mine) {
+        MAIN.post(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (LOCK) {
+                    if (pendingQrScan != mine || !isStillActive(act)) {
+                        if (pendingQrScan == mine) pendingQrScan = null;
+                        mine.reply.done(null, "activity destroyed");
+                        return;
+                    }
+                }
+                try {
+                    Intent intent = new Intent("com.google.zxing.client.android.SCAN");
+                    if (mine.formats != null && !mine.formats.isEmpty()) {
+                        intent.putExtra("SCAN_FORMATS", mine.formats);
+                    }
+                    if ("front".equals(mine.facing)) {
+                        intent.putExtra("SCAN_CAMERA_ID", 1);
+                    }
+                    if (intent.resolveActivity(act.getPackageManager()) == null) {
+                        synchronized (LOCK) {
+                            if (pendingQrScan == mine) pendingQrScan = null;
+                        }
+                        mine.reply.done(null, "no QR/barcode scanner activity installed; install a scanner app or register a custom camera plugin");
+                        return;
+                    }
+                    act.startActivityForResult(intent, REQ_CAMERA_QR);
+                } catch (Throwable t) {
+                    synchronized (LOCK) {
+                        if (pendingQrScan == mine) pendingQrScan = null;
+                    }
+                    mine.reply.done(null, t.getMessage() != null ? t.getMessage() : "QR scanner unavailable");
+                }
+            }
+        });
     }
 
     private static void launchCamera(final Activity act, final PendingCamera mine) {
@@ -1091,6 +1232,33 @@ public final class DevicePlugins {
             return true;
         }
 
+        if (requestCode == REQ_CAMERA_QR) {
+            final PendingQrScan qr;
+            synchronized (LOCK) {
+                qr = pendingQrScan;
+                pendingQrScan = null;
+            }
+            if (qr == null) return false;
+            try {
+                JSONObject res = new JSONObject();
+                String text = (resultCode == Activity.RESULT_OK && data != null) ? data.getStringExtra("SCAN_RESULT") : null;
+                if (text != null && !text.isEmpty()) {
+                    String fmt = data.getStringExtra("SCAN_RESULT_FORMAT");
+                    res.put("cancelled", false);
+                    res.put("text", text);
+                    res.put("format", fmt != null ? fmt.toLowerCase() : "");
+                } else {
+                    res.put("cancelled", true);
+                    res.put("text", JSONObject.NULL);
+                    res.put("format", "");
+                }
+                qr.reply.done(res, null);
+            } catch (Throwable t) {
+                qr.reply.done(null, t.getMessage());
+            }
+            return true;
+        }
+
         return false;
     }
 
@@ -1155,6 +1323,24 @@ public final class DevicePlugins {
                 return true;
             }
             launchCamera(activity, cam);
+            return true;
+        }
+
+        if (requestCode == REQ_PERM_CAMERA_QR) {
+            PendingQrScan qr;
+            synchronized (LOCK) {
+                qr = pendingQrScan;
+            }
+            if (qr == null) return false;
+            boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (!granted) {
+                synchronized (LOCK) {
+                    if (pendingQrScan == qr) pendingQrScan = null;
+                }
+                qr.reply.done(null, "camera permission denied");
+                return true;
+            }
+            launchQrScanner(activity, qr);
             return true;
         }
 

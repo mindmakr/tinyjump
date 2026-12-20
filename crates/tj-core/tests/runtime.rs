@@ -5885,6 +5885,220 @@ function App() {
     assert!(!format!("{done:?}").contains("March reading"), "draft cleared: {done:?}");
 }
 
+#[test]
+fn tuple_type_annotations_compile_and_validate_args() {
+    let src = r#"
+function firstX(ring: [number, number][]): number {
+  return ring[0][0]
+}
+@server @read("anyone") object Zone {
+  count: number = 0
+  @allow("signedIn") setRing(ring: [number, number][]): number {
+    this.count = ring.length
+    return firstX(ring)
+  }
+}
+"#;
+    let sam = who("user:sam", &[]);
+    let mut rt = Runtime::boot(compile(src).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+    let ok = call_as(&mut rt, 1.0, "Zone/z1", "setRing", json!([[[51.5, -0.1], [51.6, -0.2]]]), sam.clone()).unwrap();
+    assert_eq!(ok, json!(51.5));
+    assert_eq!(state(&mut rt, 1.0, "Zone/z1")["count"], json!(2));
+    let bad = call_as(&mut rt, 2.0, "Zone/z1", "setRing", json!([[["bad", 0]]]), sam);
+    assert_eq!(bad.unwrap_err().0, Some(400));
+}
+
+#[test]
+fn device_providers_location_and_qr_with_ask_presenter_and_tell_composer() {
+    // Server-only app importing tj:ask must not pull tj:device.
+    let server_only = "import { ask } from \"tj:ask\"\n@server @read(\"anyone\") object S { @allow(\"signedIn\") go(to: string) { ask(to, \"Ok?\", null, 60000) } }\n";
+    let expanded = tj_core::modules::with_built_ins(server_only);
+    assert!(!expanded.contains("tj:device") && !expanded.contains("scanQr"), "tj:device must stay opt-in");
+
+    // @pii cannot flow into tj:device without reveal().
+    let pii_err = errors("import { scanQr } from \"tj:device\"\nconst lawfulBasis = { account: \"contract\" }\n@server @read(\"owner\") object A {\n  @pii(\"contact\", \"account\") email: string = \"\"\n  @allow(\"owner\") async f() { await scanQr({ facing: this.email }) }\n}\n");
+    assert!(pii_err.contains("personal data") || pii_err.contains("reveal"), "{pii_err}");
+
+    let src = r#"import { AskInbox, TellSchema } from "tj:ask"
+import { AskPresenter, TellComposer } from "tj:ask-ui"
+import { deviceProviders, captureLocation, scanQr } from "tj:device"
+
+const CheckInSchema: TellSchema = {
+  kind: "field.checkin",
+  fields: {
+    pos: { from: "location", label: "Location" },
+    code: { from: "qr", label: "Badge QR", required: false },
+    at: { from: "time", label: "Time" },
+  },
+}
+
+object LocalProbe {
+  lastLoc: any = null
+  lastQr: any = null
+  lastCustom: any = null
+  async readLoc(opts: any = null) { this.lastLoc = await captureLocation(opts) }
+  async readQr(opts: any = null) { this.lastQr = await scanQr(opts) }
+  async readCustom() {
+    const p = deviceProviders({ location: false, qr: { facing: "front" }, extra: { badge: () => "b1" } })
+    this.lastCustom = { hasLocation: p["location"] !== null, badge: await p["badge"](), qr: await p["qr"]() }
+  }
+}
+
+@server @read("anyone") object Sink {
+  @allow("signedIn") submit(summary: string, data: any) {}
+}
+
+function App() {
+  if (caller.id === "") { return <Column><Text>Sign in</Text></Column> }
+  const providers = deviceProviders()
+  return <Scroll padding={16} gap={12}>
+    {AskInbox.get(caller.id).list.map(a => <AskPresenter key={a.id} item={a} providers={providers} />)}
+    <TellComposer id="checkin" title="Check in" schema={CheckInSchema} providers={providers}
+      onSend={(payload, summary) => Sink.get("s1").submit(summary, payload)} />
+  </Scroll>
+}
+"#;
+    let ui = |id: &str, event: &str, value: Json| Input::Ui { target: Target::Id { id: id.into() }, event: event.into(), value, reply: None };
+    let plugin_effects = |out: &[Output]| -> Vec<(u32, String, String, Json)> {
+        out.iter().filter_map(|o| {
+            if let Output::Effect { id, effect: Effect::Plugin { plugin, method, args } } = o {
+                Some((*id, plugin.clone(), method.clone(), args.clone()))
+            } else {
+                None
+            }
+        }).collect()
+    };
+    let server_calls = |out: &[Output]| -> Vec<(u32, String, String, Vec<Json>)> {
+        out.iter().filter_map(|o| {
+            if let Output::Effect { id, effect: Effect::Call { object, method, args, .. } } = o {
+                Some((*id, object.clone(), method.clone(), args.clone()))
+            } else {
+                None
+            }
+        }).collect()
+    };
+    let (mut dev, _) = boot_as(src, Shared::default(), 5000.0, false);
+    dev.handle(5000.0, Input::Identity { user: Some("user:bo".into()), roles: vec![] });
+
+    // Direct captureLocation: maps accuracy->accuracyM & timestamp->capturedAt; error->null.
+    let eff = plugin_effects(&dev.handle(5001.0, Input::Call { object: "LocalProbe/p1".into(), method: "readLoc".into(), args: vec![json!({ "highAccuracy": true })], reply: None, call: None, caller: None }));
+    assert_eq!((eff[0].1.as_str(), eff[0].2.as_str(), &eff[0].3), ("location", "currentPosition", &json!({ "highAccuracy": true })));
+    dev.handle(5001.1, Input::EffectDone { id: eff[0].0, ok: Some(json!({ "lat": 51.5, "lng": -0.1, "accuracy": 12.5, "altitude": 20, "timestamp": 1700000000000.0 })), error: None, field: None, unreachable: false });
+    assert_eq!(state(&mut dev, 5001.2, "LocalProbe/p1")["lastLoc"], json!({ "lat": 51.5, "lng": -0.1, "accuracyM": 12.5, "capturedAt": 1700000000000i64 }));
+
+    let eff_err = plugin_effects(&dev.handle(5002.0, Input::Call { object: "LocalProbe/p1".into(), method: "readLoc".into(), args: vec![Json::Null], reply: None, call: None, caller: None }));
+    dev.handle(5002.1, Input::EffectDone { id: eff_err[0].0, ok: None, error: Some("location permission denied".into()), field: None, unreachable: false });
+    assert_eq!(state(&mut dev, 5002.2, "LocalProbe/p1")["lastLoc"], Json::Null);
+
+    // Direct scanQr: decoded text -> string; cancelled -> null.
+    let q1 = plugin_effects(&dev.handle(5003.0, Input::Call { object: "LocalProbe/p1".into(), method: "readQr".into(), args: vec![Json::Null], reply: None, call: None, caller: None }));
+    assert_eq!((q1[0].1.as_str(), q1[0].2.as_str()), ("camera", "scanQr"));
+    dev.handle(5003.1, Input::EffectDone { id: q1[0].0, ok: Some(json!({ "cancelled": false, "text": "PKG-42", "format": "qr_code" })), error: None, field: None, unreachable: false });
+    assert_eq!(state(&mut dev, 5003.2, "LocalProbe/p1")["lastQr"], json!("PKG-42"));
+
+    let q2 = plugin_effects(&dev.handle(5004.0, Input::Call { object: "LocalProbe/p1".into(), method: "readQr".into(), args: vec![Json::Null], reply: None, call: None, caller: None }));
+    dev.handle(5004.1, Input::EffectDone { id: q2[0].0, ok: Some(json!({ "cancelled": true, "text": null, "format": "" })), error: None, field: None, unreachable: false });
+    assert_eq!(state(&mut dev, 5004.2, "LocalProbe/p1")["lastQr"], Json::Null);
+
+    // deviceProviders({ location: false, qr: { facing: "front" }, extra }) honors opt-out, options, and extra.
+    let cust = plugin_effects(&dev.handle(5005.0, Input::Call { object: "LocalProbe/p1".into(), method: "readCustom".into(), args: vec![], reply: None, call: None, caller: None }));
+    assert_eq!((cust[0].1.as_str(), cust[0].2.as_str(), &cust[0].3), ("camera", "scanQr", &json!({ "facing": "front" })));
+    dev.handle(5005.1, Input::EffectDone { id: cust[0].0, ok: Some(json!({ "cancelled": false, "text": "BADGE-9", "format": "qr_code" })), error: None, field: None, unreachable: false });
+    assert_eq!(state(&mut dev, 5005.2, "LocalProbe/p1")["lastCustom"], json!({ "hasLocation": false, "badge": "b1", "qr": "BADGE-9" }));
+
+    // AskPresenter with ONLY `from: "location"` opens disclosure panel BEFORE firing Effect::Plugin.
+    let loc_ask = json!({
+        "id": "a1", "from": "user:sam", "summary": "Confirm arrival?", "data": null, "at": 1000, "until": 999999,
+        "expect": { "yes": { "pos": { "from": "location", "label": "Location" } } }
+    });
+    dev.handle(5006.0, Input::Sync { object: "AskInbox/user:bo".into(), state: json!({ "list": [loc_ask] }), seq: Some(1) });
+    let open = dev.handle(5007.0, ui("ask-a1-yes", "onPress", Json::Null));
+    assert!(plugin_effects(&open).is_empty(), "must disclose before prompting OS location");
+    assert!(format!("{open:?}").contains("Includes automatically: Location") && format!("{open:?}").contains("ask-a1-submit"), "{open:?}");
+
+    let fire_loc = plugin_effects(&dev.handle(5008.0, ui("ask-a1-submit", "onPress", Json::Null)));
+    assert_eq!((fire_loc[0].1.as_str(), fire_loc[0].2.as_str()), ("location", "currentPosition"));
+    let submitted = server_calls(&dev.handle(5008.1, Input::EffectDone {
+        id: fire_loc[0].0,
+        ok: Some(json!({ "lat": 24.7136, "lng": 46.6753, "accuracy": 8, "altitude": null, "timestamp": 5008 })),
+        error: None, field: None, unreachable: false,
+    }));
+    assert_eq!(submitted[0].3, vec![json!("a1"), json!("yes"), json!(""), json!({ "pos": { "lat": 24.7136, "lng": 46.6753, "accuracyM": 8, "capturedAt": 5008 } })]);
+    dev.handle(5008.2, Input::EffectDone { id: submitted[0].0, ok: Some(Json::Null), error: None, field: None, unreachable: false });
+
+    // TellComposer discloses and resolves location + qr (optional qr cancelled -> omitted).
+    dev.handle(5009.0, ui("tell-checkin-summary", "onChange", json!("Arrived")));
+    let t_loc = plugin_effects(&dev.handle(5009.1, ui("tell-checkin-submit", "onPress", Json::Null)));
+    assert_eq!((t_loc[0].1.as_str(), t_loc[0].2.as_str()), ("location", "currentPosition"));
+    let t_qr = plugin_effects(&dev.handle(5009.2, Input::EffectDone {
+        id: t_loc[0].0,
+        ok: Some(json!({ "lat": 24.7, "lng": 46.6, "accuracy": 5, "altitude": null, "timestamp": 5009 })),
+        error: None, field: None, unreachable: false,
+    }));
+    assert_eq!((t_qr[0].1.as_str(), t_qr[0].2.as_str()), ("camera", "scanQr"));
+    let t_call = server_calls(&dev.handle(5009.3, Input::EffectDone {
+        id: t_qr[0].0,
+        ok: Some(json!({ "cancelled": true, "text": null, "format": "" })),
+        error: None, field: None, unreachable: false,
+    }));
+    assert_eq!(t_call[0].3, vec![
+        json!("Arrived"),
+        json!({ "pos": { "lat": 24.7, "lng": 46.6, "accuracyM": 5, "capturedAt": 5009 }, "at": 5009.3 })
+    ]);
+}
+
+#[test]
+fn geo_math_distance_and_point_in_polygon() {
+    let geo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tj-plugins/packages/geo/plugin.tj");
+    let geo_src = std::fs::read_to_string(&geo_path).unwrap_or_else(|_| {
+        panic!("expected companion tj-plugins checkout at {}", geo_path.display())
+    });
+    let app_src = r#"import { distanceMeters, pointInPolygon } from "tj:geo"
+@server @read("anyone") object GeoTest {
+  @allow("signedIn") dist(lat1: number, lng1: number, lat2: number, lng2: number): number {
+    return distanceMeters(lat1, lng1, lat2, lng2)
+  }
+  @allow("signedIn") inside(lat: number, lng: number, ring: [number, number][]): boolean {
+    return pointInPolygon(lat, lng, ring)
+  }
+}
+"#;
+    let bundle = tj_core::modules::bundle(&[
+        ("app.tj".into(), app_src.into()),
+        ("tj:geo".into(), geo_src),
+    ]);
+    let sam = who("user:sam", &[]);
+    let mut rt = Runtime::boot(compile(&bundle).unwrap(), Box::new(Shared::default()), Options { server: true, render: false, ..Options::new(0.0, 7) }).unwrap().0;
+
+    // Distance cases: same point, 1 deg latitude, London-Paris, antimeridian, antipodal (no NaN).
+    let d0 = call_as(&mut rt, 1.0, "GeoTest/g", "dist", json!([51.5, -0.1, 51.5, -0.1]), sam.clone()).unwrap().as_f64().unwrap();
+    assert!(d0.abs() < 1e-6, "same point: {d0}");
+    let d_lat = call_as(&mut rt, 1.0, "GeoTest/g", "dist", json!([0, 0, 1, 0]), sam.clone()).unwrap().as_f64().unwrap();
+    assert!((d_lat - 111_195.08).abs() < 5.0, "1 deg lat: {d_lat}");
+    let d_lp = call_as(&mut rt, 1.0, "GeoTest/g", "dist", json!([51.5074, -0.1278, 48.8566, 2.3522]), sam.clone()).unwrap().as_f64().unwrap();
+    assert!((d_lp - 343_556.0).abs() < 1500.0, "London-Paris: {d_lp}");
+    let d_am = call_as(&mut rt, 1.0, "GeoTest/g", "dist", json!([0, 179.9, 0, -179.9]), sam.clone()).unwrap().as_f64().unwrap();
+    assert!((d_am - 22_239.0).abs() < 100.0, "antimeridian: {d_am}");
+    let d_anti = call_as(&mut rt, 1.0, "GeoTest/g", "dist", json!([0, 0, 0, 180]), sam.clone()).unwrap().as_f64().unwrap();
+    assert!(d_anti.is_finite() && (d_anti - std::f64::consts::PI * 6_371_008.8).abs() < 1.0, "antipodal: {d_anti}");
+    // Out-of-range coordinate rejected.
+    assert!(call_as(&mut rt, 1.0, "GeoTest/g", "dist", json!([91, 0, 0, 0]), sam.clone()).is_err());
+
+    // Polygon cases: convex square, open/closed rings, edges/vertices, concave L-shape, degenerate.
+    let sq = json!([[0, 0], [0, 10], [10, 10], [10, 0]]);
+    let sq_closed = json!([[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]);
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([5, 5, sq]), sam.clone()).unwrap(), json!(true));
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([5, 5, sq_closed]), sam.clone()).unwrap(), json!(true));
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([15, 5, sq]), sam.clone()).unwrap(), json!(false));
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([0, 5, sq]), sam.clone()).unwrap(), json!(true), "edge is inclusive");
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([0, 0, sq]), sam.clone()).unwrap(), json!(true), "vertex is inclusive");
+    let l_shape = json!([[0, 0], [0, 10], [5, 10], [5, 5], [10, 5], [10, 0]]);
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([2, 8, l_shape]), sam.clone()).unwrap(), json!(true));
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([8, 8, l_shape]), sam.clone()).unwrap(), json!(false));
+    let degen = json!([[0, 0], [1, 1], [0, 0]]);
+    assert_eq!(call_as(&mut rt, 1.0, "GeoTest/g", "inside", json!([0.5, 0.5, degen]), sam).unwrap(), json!(false));
+}
+
 /// A till whose agent needs a yes before it refunds (tj:approve).
 const APPROVING: &str = r#"import { act } from "tj:agent"
 import { withApproval } from "tj:approve"

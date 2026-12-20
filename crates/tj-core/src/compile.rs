@@ -499,7 +499,16 @@ impl Compiler {
                 },
             },
             TypeExpr::Array(t) => ArgTy::Arr(Box::new(self.arg_ty(t, depth + 1))),
-            TypeExpr::Union(ts) => ArgTy::Union(ts.iter().map(|t| self.arg_ty(t, depth + 1)).collect()),
+            TypeExpr::Union(ts) => {
+                let mut parts: Vec<ArgTy> = Vec::new();
+                for t in ts {
+                    let a = self.arg_ty(t, depth + 1);
+                    if !parts.contains(&a) {
+                        parts.push(a);
+                    }
+                }
+                if parts.len() == 1 { parts.remove(0) } else { ArgTy::Union(parts) }
+            }
             TypeExpr::Record(fields) => ArgTy::Rec(fields.iter().map(|(k, opt, t)| (Rc::from(k.as_str()), *opt, self.arg_ty(t, depth + 1))).collect()),
             TypeExpr::Func(..) => ArgTy::Any,
             TypeExpr::StrLit(s) => ArgTy::StrLit(Rc::from(s.as_str())),

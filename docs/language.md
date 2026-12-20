@@ -328,7 +328,7 @@ answered(a: Answer) { if (a.decision === "yes") { ... } }  // "yes", "no", "abst
 askState(id)                                               // also "pending"; null: no such ask
 tell(["user:ana", "key:agent"], "Order ready", { link: "https://..." })   // optional 4th arg `TellSchema`
 post("news", "Closed on Friday")                           // anyone signed in reads it; optional `TellSchema`
-// On the recipient's screen, once caller.id is not "": list, then answer (or use <AskPresenter> / <TellComposer> from "tj:ask-ui").
+// On the recipient's screen, once caller.id is not "": list, then answer (or use <AskPresenter> / <TellComposer> from "tj:ask-ui" with optional deviceProviders() from "tj:device" for from: "location" / "qr").
 AskInbox.get(caller.id).list                               // { id, from, summary, data, at, until, expect? }
 AskInbox.get(caller.id).respond(item.id, "yes", "from noon", { price: 900 })
 ```

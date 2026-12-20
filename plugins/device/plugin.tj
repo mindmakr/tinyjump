@@ -1,0 +1,76 @@
+// tj:device: opt-in host attribute providers (`location` and `qr`) for tj:ask / tj:ask-ui
+// (docs/ask-tell.md, docs/device-plugins.md). Server-only apps that do not import `tj:device`
+// carry zero device code.
+
+import { AskProviders } from "tj:ask"
+
+/// Normalized location capture shape for `AskField.from: "location"`.
+export type DeviceLocation = { lat: number, lng: number, accuracyM: number, capturedAt: number }
+
+/// Options forwarded to the host `location.currentPosition` plugin.
+export type LocationProviderOptions = { highAccuracy?: boolean, timeoutMs?: number }
+
+/// Options forwarded to the host `camera.scanQr` plugin.
+export type QrScanOptions = { facing?: "back" | "front", formats?: string[], timeoutMs?: number }
+
+/// Options for `deviceProviders()`. Set `location: false` or `qr: false` to omit a provider.
+export type DeviceProviderOptions = { location?: boolean | LocationProviderOptions, qr?: boolean | QrScanOptions, extra?: AskProviders | null }
+
+function devIsRec(v: any): boolean {
+  try { Object.keys(v); return true } catch (e) { return false }
+}
+
+function devIsStr(v: any): boolean { return String(v) === v }
+
+function devIsNum(v: any): boolean { return Number(v) === v && v - v === 0 }
+
+/// Requests OS location permission if needed and resolves `{ lat, lng, accuracyM, capturedAt }`,
+/// or `null` when unavailable, denied, or unsupported.
+export async function captureLocation(options: LocationProviderOptions | null = null): Promise<DeviceLocation | null> {
+  try {
+    const res: any = await plugin("location", "currentPosition", options === null ? {} : options)
+    if (res === null || !devIsRec(res)) { return null }
+    if (!devIsNum(res.lat) || !devIsNum(res.lng)) { return null }
+    const accuracyM = devIsNum(res.accuracy) && res.accuracy >= 0 ? res.accuracy : 0
+    const capturedAt = devIsNum(res.timestamp) ? res.timestamp : Date.now()
+    return { lat: res.lat, lng: res.lng, accuracyM, capturedAt }
+  } catch (e) {
+    return null
+  }
+}
+
+/// Requests OS camera permission if needed, scans a QR/barcode, and returns the decoded string,
+/// or `null` when cancelled, unavailable, denied, or empty.
+export async function scanQr(options: QrScanOptions | null = null): Promise<string | null> {
+  try {
+    const res: any = await plugin("camera", "scanQr", options === null ? {} : options)
+    if (res === null || !devIsRec(res) || res.cancelled === true) { return null }
+    if (res.text === null || !devIsStr(res.text) || res.text === "") { return null }
+    return res.text
+  } catch (e) {
+    return null
+  }
+}
+
+/// Builds an `AskProviders` map with `location` and `qr` device providers enabled by default.
+/// Pass `extra` to add custom providers or override built-in entries.
+export function deviceProviders(options: DeviceProviderOptions | null = null): AskProviders {
+  const out: AskProviders = {}
+  const locCfg: any = options === null ? null : options.location
+  if (locCfg !== false) {
+    const locOpts: LocationProviderOptions | null = locCfg !== null && locCfg !== true && devIsRec(locCfg) ? locCfg : null
+    out["location"] = async () => await captureLocation(locOpts)
+  }
+  const qrCfg: any = options === null ? null : options.qr
+  if (qrCfg !== false) {
+    const qrOpts: QrScanOptions | null = qrCfg !== null && qrCfg !== true && devIsRec(qrCfg) ? qrCfg : null
+    out["qr"] = async () => await scanQr(qrOpts)
+  }
+  if (options !== null && options.extra !== null && devIsRec(options.extra)) {
+    const extra: any = options.extra
+    for (const k of Object.keys(extra)) {
+      out[k] = extra[k]
+    }
+  }
+  return out
+}

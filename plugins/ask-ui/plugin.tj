@@ -18,6 +18,10 @@ function askAutoLabels(fields: Record<string, AskField> | null): string[] {
   return Object.keys(fields).filter(k => fields[k].from !== null).map(k => askLabel(k, fields[k]))
 }
 
+function askNeedsDisclosure(fields: Record<string, AskField> | null): boolean {
+  return fields !== null && Object.keys(fields).some(k => fields[k].from !== null && fields[k].from !== "time")
+}
+
 function askCoerce(fields: Record<string, AskField> | null, values: Record<string, any>): any {
   if (fields === null) { return null }
   const out: any = {}
@@ -176,7 +180,7 @@ export function AskPresenter(props: {
 
   const choose = (d: string) => {
     const branch = askFields(item.expect, d)
-    if (askEditable(branch).length === 0 && props.showMessage !== true) {
+    if (askEditable(branch).length === 0 && !askNeedsDisclosure(branch) && props.showMessage !== true) {
       draft.sendAsk(item, d, providers, onDone)
     } else {
       draft.pick(d)

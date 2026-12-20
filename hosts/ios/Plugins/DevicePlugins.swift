@@ -22,6 +22,7 @@ public enum DevicePlugins {
     private static var activePickDelegate: FilePickDelegate?
     private static var activeSaveDelegate: FileSaveDelegate?
     private static var activeCameraDelegate: CameraDelegate?
+    private static var activeQrController: QrScannerViewController?
     private static var requestingCameraAuth = false
     private static var activeLocationDelegate: LocationDelegate?
 
@@ -65,6 +66,8 @@ public enum DevicePlugins {
         activeSaveDelegate = nil
         activeCameraDelegate?.cancel(error: "plugin unregistered")
         activeCameraDelegate = nil
+        activeQrController?.cancel(error: "plugin unregistered")
+        activeQrController = nil
         requestingCameraAuth = false
         activeLocationDelegate?.cancel(error: "plugin unregistered")
         activeLocationDelegate = nil
@@ -72,7 +75,7 @@ public enum DevicePlugins {
     }
 
     private static func isModalActive() -> Bool {
-        return activePickDelegate != nil || activeSaveDelegate != nil || activeCameraDelegate != nil || requestingCameraAuth
+        return activePickDelegate != nil || activeSaveDelegate != nil || activeCameraDelegate != nil || activeQrController != nil || requestingCameraAuth
     }
 
     private static func clampInt(_ value: Any?, fallback: Int, min lo: Int, max hi: Int) -> Int {
@@ -649,6 +652,10 @@ public enum DevicePlugins {
     // MARK: - camera
 
     private static func handleCamera(method: String, args: [String: Any], done: @escaping TinyJump.Reply) {
+        if method == "scanQr" {
+            handleCameraScanQr(args: args, done: done)
+            return
+        }
         guard method == "capture" else {
             done(nil, "unknown camera method: \(method)")
             return
@@ -710,6 +717,247 @@ public enum DevicePlugins {
             }
         default:
             done(nil, "camera permission denied")
+        }
+    }
+
+    private static func metadataObjectType(for name: String) -> AVMetadataObject.ObjectType? {
+        switch name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "qr_code", "qr": return .qr
+        case "ean_13": return .ean13
+        case "ean_8": return .ean8
+        case "code_128": return .code128
+        case "code_39": return .code39
+        case "upc_e": return .upce
+        case "pdf417", "pdf_417": return .pdf417
+        case "aztec": return .aztec
+        case "data_matrix": return .dataMatrix
+        default: return nil
+        }
+    }
+
+    private static func normalizedBarcodeFormat(_ type: AVMetadataObject.ObjectType) -> String {
+        switch type {
+        case .qr: return "qr_code"
+        case .ean13: return "ean_13"
+        case .ean8: return "ean_8"
+        case .code128: return "code_128"
+        case .code39: return "code_39"
+        case .upce: return "upc_e"
+        case .pdf417: return "pdf417"
+        case .aztec: return "aztec"
+        case .dataMatrix: return "data_matrix"
+        default: return type.rawValue
+        }
+    }
+
+    private static func handleCameraScanQr(args: [String: Any], done: @escaping TinyJump.Reply) {
+        guard !isModalActive() else {
+            done(nil, "a file or camera picker is already open")
+            return
+        }
+        if let rawFacing = args["facing"], !(rawFacing is String || rawFacing is NSNull) {
+            done(nil, "camera.scanQr \"facing\" must be \"back\" or \"front\"")
+            return
+        }
+        let facing = (args["facing"] as? String) ?? "back"
+        guard facing == "back" || facing == "front" else {
+            done(nil, "camera.scanQr \"facing\" must be \"back\" or \"front\"")
+            return
+        }
+        let rawTimeout = clampInt(args["timeoutMs"], fallback: 0, min: 0, max: 300000)
+        let timeoutMs = rawTimeout > 0 ? max(1000, rawTimeout) : 0
+        let requestedTypes: [AVMetadataObject.ObjectType]
+        if let arr = args["formats"] as? [String], !arr.isEmpty {
+            let mapped = arr.compactMap { metadataObjectType(for: $0) }
+            requestedTypes = mapped.isEmpty ? [.qr] : mapped
+        } else {
+            requestedTypes = [.qr, .ean13, .ean8, .code128, .code39, .upce, .pdf417, .aztec, .dataMatrix]
+        }
+
+        let position: AVCaptureDevice.Position = (facing == "front") ? .front : .back
+        let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
+            ?? AVCaptureDevice.default(for: .video)
+        guard let captureDevice = device else {
+            done(nil, "camera is not available on this device")
+            return
+        }
+
+        let present = {
+            guard let vc = topPresenter() else {
+                done(nil, "no active view controller")
+                return
+            }
+            let scanner = QrScannerViewController(device: captureDevice, metadataTypes: requestedTypes, timeoutMs: timeoutMs) { ok, err in
+                activeQrController = nil
+                done(ok, err)
+            }
+            scanner.modalPresentationStyle = .fullScreen
+            scanner.presentationController?.delegate = scanner
+            activeQrController = scanner
+            vc.present(scanner, animated: true)
+        }
+
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            present()
+        case .notDetermined:
+            requestingCameraAuth = true
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    requestingCameraAuth = false
+                    guard presenter != nil else {
+                        done(nil, "plugin unregistered")
+                        return
+                    }
+                    if granted { present() } else { done(nil, "camera permission denied") }
+                }
+            }
+        default:
+            done(nil, "camera permission denied")
+        }
+    }
+
+    private final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate, UIAdaptivePresentationControllerDelegate {
+        private let device: AVCaptureDevice
+        private let requestedTypes: [AVMetadataObject.ObjectType]
+        private let timeoutMs: Int
+        private let session = AVCaptureSession()
+        private let sessionQueue = DispatchQueue(label: "com.mindmakr.tinyjump.qr-session")
+        private var previewLayer: AVCaptureVideoPreviewLayer?
+        private var timeoutTimer: Timer?
+        private var finish: TinyJump.Reply?
+
+        init(device: AVCaptureDevice, metadataTypes: [AVMetadataObject.ObjectType], timeoutMs: Int, finish: @escaping TinyJump.Reply) {
+            self.device = device
+            self.requestedTypes = metadataTypes
+            self.timeoutMs = timeoutMs
+            self.finish = finish
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) {
+            return nil
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .black
+
+            do {
+                let input = try AVCaptureDeviceInput(device: device)
+                guard session.canAddInput(input) else {
+                    settle(dismiss: true, ok: nil, error: "failed to attach camera input")
+                    return
+                }
+                session.addInput(input)
+
+                let output = AVCaptureMetadataOutput()
+                guard session.canAddOutput(output) else {
+                    settle(dismiss: true, ok: nil, error: "failed to attach barcode output")
+                    return
+                }
+                session.addOutput(output)
+                output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                let available = Set(output.availableMetadataObjectTypes)
+                let filtered = requestedTypes.filter { available.contains($0) }
+                if !filtered.isEmpty {
+                    output.metadataObjectTypes = filtered
+                } else if available.contains(.qr) {
+                    output.metadataObjectTypes = [.qr]
+                } else {
+                    settle(dismiss: true, ok: nil, error: "no supported barcode formats on this device")
+                    return
+                }
+            } catch {
+                settle(dismiss: true, ok: nil, error: error.localizedDescription)
+                return
+            }
+
+            let preview = AVCaptureVideoPreviewLayer(session: session)
+            preview.videoGravity = .resizeAspectFill
+            preview.frame = view.bounds
+            view.layer.addSublayer(preview)
+            self.previewLayer = preview
+
+            let cancelButton = UIButton(type: .system)
+            cancelButton.setTitle("Cancel", for: .normal)
+            cancelButton.setTitleColor(.white, for: .normal)
+            cancelButton.titleLabel?.font = UIFont.systemFont(ofSize: 16, weight: .semibold)
+            cancelButton.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+            cancelButton.layer.cornerRadius = 18
+            cancelButton.contentEdgeInsets = UIEdgeInsets(top: 10, left: 18, bottom: 10, right: 18)
+            cancelButton.translatesAutoresizingMaskIntoConstraints = false
+            cancelButton.addTarget(self, action: #selector(didTapCancel), for: .touchUpInside)
+            view.addSubview(cancelButton)
+            NSLayoutConstraint.activate([
+                cancelButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+                cancelButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+                cancelButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            ])
+
+            if timeoutMs > 0 {
+                timeoutTimer = Timer.scheduledTimer(withTimeInterval: Double(timeoutMs) / 1000.0, repeats: false) { [weak self] _ in
+                    self?.settle(dismiss: true, ok: nil, error: "QR scan timed out")
+                }
+            }
+
+            sessionQueue.async { [weak self] in
+                guard let self = self, self.finish != nil else { return }
+                self.session.startRunning()
+            }
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            previewLayer?.frame = view.bounds
+        }
+
+        deinit {
+            timeoutTimer?.invalidate()
+            if session.isRunning {
+                session.stopRunning()
+            }
+        }
+
+        @objc private func didTapCancel() {
+            settle(dismiss: true, ok: ["cancelled": true, "text": NSNull(), "format": ""], error: nil)
+        }
+
+        func cancel(error: String) {
+            settle(dismiss: true, ok: nil, error: error)
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            settle(dismiss: false, ok: ["cancelled": true, "text": NSNull(), "format": ""], error: nil)
+        }
+
+        func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+            guard finish != nil else { return }
+            for obj in metadataObjects {
+                if let code = obj as? AVMetadataMachineReadableCodeObject, let text = code.stringValue, !text.isEmpty {
+                    let fmt = DevicePlugins.normalizedBarcodeFormat(code.type)
+                    settle(dismiss: true, ok: ["cancelled": false, "text": text, "format": fmt], error: nil)
+                    return
+                }
+            }
+        }
+
+        private func settle(dismiss shouldDismiss: Bool, ok: Any?, error: String?) {
+            timeoutTimer?.invalidate()
+            timeoutTimer = nil
+            let s = self.session
+            sessionQueue.async {
+                if s.isRunning { s.stopRunning() }
+            }
+            guard let f = finish else { return }
+            finish = nil
+            if shouldDismiss, presentingViewController != nil {
+                dismiss(animated: true) {
+                    f(ok, error)
+                }
+            } else {
+                f(ok, error)
+            }
         }
     }
 

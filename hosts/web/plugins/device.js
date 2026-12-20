@@ -6,8 +6,21 @@ const DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 const HARD_MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_RAW_CAMERA_BYTES = 50 * 1024 * 1024;
 const MAX_BASE64_CHARS = Math.ceil(HARD_MAX_FILE_BYTES / 3) * 4 + 4;
+const DEFAULT_QR_FORMATS = [
+  'qr_code',
+  'ean_13',
+  'ean_8',
+  'code_128',
+  'code_39',
+  'upc_a',
+  'upc_e',
+  'pdf417',
+  'aztec',
+  'data_matrix',
+];
 let nextNotifId = 1;
 let activeFileInput = false;
+let activeQrOverlay = false;
 
 function bytesToBase64(bytes) {
   let binary = '';
@@ -156,7 +169,7 @@ function openFileInput(attrs) {
 async function handleFiles(method, args) {
   const a = args || {};
   if (method === 'pick') {
-    if (activeFileInput) throw new Error('a file or camera picker is already open');
+    if (activeFileInput || activeQrOverlay) throw new Error('a file or camera picker is already open');
     const readAs = a.readAs === undefined || a.readAs === null ? 'text' : String(a.readAs);
     if (readAs !== 'text' && readAs !== 'base64') {
       throw new Error('files.pick "readAs" must be "text" or "base64"');
@@ -374,12 +387,261 @@ function encodeImageBlob(file, maxDimension, quality) {
   });
 }
 
+async function resolveQrFormats(requested) {
+  let supported = null;
+  if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+    try {
+      const list = await window.BarcodeDetector.getSupportedFormats();
+      if (Array.isArray(list) && list.length) supported = list;
+    } catch (e) {
+      supported = null;
+    }
+  }
+  const wanted = [];
+  if (Array.isArray(requested)) {
+    for (let i = 0; i < requested.length; i++) {
+      if (typeof requested[i] === 'string' && requested[i].trim()) {
+        wanted.push(requested[i].trim().toLowerCase());
+      }
+    }
+  }
+  const candidates = wanted.length ? wanted : DEFAULT_QR_FORMATS;
+  if (!supported) return wanted.length ? wanted : ['qr_code'];
+  const out = [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (supported.indexOf(candidates[i]) >= 0 && out.indexOf(candidates[i]) < 0) {
+      out.push(candidates[i]);
+    }
+  }
+  if (out.length) return out;
+  if (supported.indexOf('qr_code') >= 0) return ['qr_code'];
+  return supported.slice();
+}
+
+async function handleScanQr(args) {
+  const a = args || {};
+  if (activeFileInput || activeQrOverlay) {
+    throw new Error('a file or camera picker is already open');
+  }
+  const facing = a.facing === undefined || a.facing === null ? 'back' : String(a.facing);
+  if (facing !== 'back' && facing !== 'front') {
+    throw new Error('camera.scanQr "facing" must be "back" or "front"');
+  }
+  const rawTimeout = clampInt(a.timeoutMs, 0, 0, 300000);
+  const timeoutMs = rawTimeout > 0 ? Math.max(1000, rawTimeout) : 0;
+  if (typeof window === 'undefined' || typeof window.BarcodeDetector !== 'function') {
+    throw new Error('QR/barcode scanning is not supported in this browser (BarcodeDetector unavailable)');
+  }
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    throw new Error('camera access is not supported in this browser');
+  }
+  if (typeof document === 'undefined' || !document.body) {
+    throw new Error('QR/barcode scanning requires a browser document');
+  }
+
+  activeQrOverlay = true;
+  let stream = null;
+  let overlay = null;
+  let rafId = null;
+  let timeoutId = null;
+  let detecting = false;
+  let lastScan = 0;
+  let settled = false;
+
+  try {
+    const formats = await resolveQrFormats(a.formats);
+    const detector = new window.BarcodeDetector({ formats: formats });
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing === 'front' ? 'user' : 'environment' },
+      audio: false,
+    });
+
+    return await new Promise(function (resolve, reject) {
+      overlay = document.createElement('div');
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.setAttribute('aria-label', 'QR code scanner');
+      overlay.style.position = 'fixed';
+      overlay.style.top = '0';
+      overlay.style.left = '0';
+      overlay.style.right = '0';
+      overlay.style.bottom = '0';
+      overlay.style.zIndex = '2147483647';
+      overlay.style.background = '#000';
+      overlay.style.display = 'flex';
+      overlay.style.flexDirection = 'column';
+      overlay.style.alignItems = 'center';
+      overlay.style.justifyContent = 'center';
+
+      const video = document.createElement('video');
+      video.setAttribute('autoplay', '');
+      video.setAttribute('playsinline', '');
+      video.muted = true;
+      video.srcObject = stream;
+      video.style.position = 'absolute';
+      video.style.top = '0';
+      video.style.left = '0';
+      video.style.width = '100%';
+      video.style.height = '100%';
+      video.style.objectFit = 'cover';
+
+      const guide = document.createElement('div');
+      guide.style.position = 'relative';
+      guide.style.width = '68vmin';
+      guide.style.maxWidth = '320px';
+      guide.style.height = '68vmin';
+      guide.style.maxHeight = '320px';
+      guide.style.border = '2px solid rgba(255,255,255,0.9)';
+      guide.style.borderRadius = '16px';
+      guide.style.boxShadow = '0 0 0 9999px rgba(0,0,0,0.45)';
+      guide.style.pointerEvents = 'none';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.setAttribute('aria-label', 'Cancel scan');
+      cancelBtn.style.position = 'absolute';
+      cancelBtn.style.bottom = '32px';
+      cancelBtn.style.minHeight = '44px';
+      cancelBtn.style.padding = '0 24px';
+      cancelBtn.style.border = '1px solid rgba(255,255,255,0.5)';
+      cancelBtn.style.borderRadius = '999px';
+      cancelBtn.style.background = 'rgba(0,0,0,0.65)';
+      cancelBtn.style.color = '#fff';
+      cancelBtn.style.fontSize = '16px';
+      cancelBtn.style.cursor = 'pointer';
+
+      function cleanup() {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        window.removeEventListener('keydown', onKeyDown, true);
+        if (stream) {
+          const tracks = stream.getTracks();
+          for (let i = 0; i < tracks.length; i++) {
+            try { tracks[i].stop(); } catch (e) { /* ignore */ }
+          }
+          stream = null;
+        }
+        if (overlay && overlay.parentNode) {
+          overlay.parentNode.removeChild(overlay);
+        }
+        overlay = null;
+        activeQrOverlay = false;
+      }
+
+      function finishResolve(val) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      }
+
+      function finishReject(err) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+
+      function onKeyDown(ev) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          finishResolve({ cancelled: true, text: null, format: '' });
+        }
+      }
+
+      cancelBtn.addEventListener('click', function () {
+        finishResolve({ cancelled: true, text: null, format: '' });
+      });
+      window.addEventListener('keydown', onKeyDown, true);
+
+      overlay.appendChild(video);
+      overlay.appendChild(guide);
+      overlay.appendChild(cancelBtn);
+      document.body.appendChild(overlay);
+
+      if (timeoutMs > 0) {
+        timeoutId = setTimeout(function () {
+          finishReject(new Error('QR scan timed out'));
+        }, timeoutMs);
+      }
+
+      function tick(now) {
+        if (settled) return;
+        if (!detecting && video.readyState >= 2 && now - lastScan >= 150) {
+          detecting = true;
+          lastScan = now;
+          detector.detect(video).then(
+            function (codes) {
+              detecting = false;
+              if (settled) return;
+              if (Array.isArray(codes)) {
+                for (let i = 0; i < codes.length; i++) {
+                  const c = codes[i];
+                  if (c && c.rawValue !== undefined && c.rawValue !== null && String(c.rawValue) !== '') {
+                    finishResolve({
+                      cancelled: false,
+                      text: String(c.rawValue),
+                      format: c.format ? String(c.format) : '',
+                    });
+                    return;
+                  }
+                }
+              }
+              rafId = requestAnimationFrame(tick);
+            },
+            function () {
+              detecting = false;
+              if (!settled) rafId = requestAnimationFrame(tick);
+            }
+          );
+          return;
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise.then(
+          function () { if (!settled) rafId = requestAnimationFrame(tick); },
+          function (err) { finishReject(err || new Error('failed to start camera preview')); }
+        );
+      } else {
+        rafId = requestAnimationFrame(tick);
+      }
+    });
+  } catch (err) {
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (stream) {
+      const tracks = stream.getTracks();
+      for (let i = 0; i < tracks.length; i++) {
+        try { tracks[i].stop(); } catch (e) { /* ignore */ }
+      }
+    }
+    if (overlay && overlay.parentNode) {
+      overlay.parentNode.removeChild(overlay);
+    }
+    activeQrOverlay = false;
+    throw err;
+  }
+}
+
 async function handleCamera(method, args) {
   const a = args || {};
+  if (method === 'scanQr') {
+    return handleScanQr(a);
+  }
   if (method !== 'capture') {
     throw new Error('unknown camera method: ' + method);
   }
-  if (activeFileInput) throw new Error('a file or camera picker is already open');
+  if (activeFileInput || activeQrOverlay) throw new Error('a file or camera picker is already open');
   const facing = a.facing === undefined || a.facing === null ? 'back' : String(a.facing);
   if (facing !== 'back' && facing !== 'front') {
     throw new Error('camera.capture "facing" must be "back" or "front"');
