@@ -136,3 +136,29 @@ pub unsafe extern "C" fn tj_handle(now: f64, input: *const u8, len: usize) -> i3
         None => not_utf8(),
     }
 }
+
+/// Compiles (or decodes precompiled `//# tjb:1:...` bytecode) and boots `src` in stateless
+/// mode without touching any host storage imports. Status codes are those of [`tj_core::host`].
+///
+/// # Safety
+/// `src` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn tj_eval_boot(src: *const u8, len: usize, now: f64, seed: f64) -> i32 {
+    match read_str(src, len) {
+        Some(src) => finish(HOST.with(|h| h.borrow_mut().boot_stateless(src, now, seed as u64))),
+        None => not_utf8(),
+    }
+}
+
+/// Calls a top-level user function synchronously with a JSON array of arguments.
+/// Status codes are those of [`tj_core::host`].
+///
+/// # Safety
+/// `name` must point to `name_len` readable bytes and `args` to `args_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn tj_call_fn(now: f64, name: *const u8, name_len: usize, args: *const u8, args_len: usize) -> i32 {
+    match (read_str(name, name_len), read_str(args, args_len)) {
+        (Some(name), Some(args)) => finish(HOST.with(|h| h.borrow_mut().call_fn(now, name, args))),
+        _ => not_utf8(),
+    }
+}

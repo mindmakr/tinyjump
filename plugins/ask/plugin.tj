@@ -235,6 +235,18 @@ function askProject(fields: Record<string, AskField>, raw: any): any {
     this.targetId = ""
   }
 
+  cancel(): boolean {
+    if (this.status !== "pending" || this.until <= Date.now()) { return false }
+    this.status = "cancelled"
+    this.unschedule("expire")
+    if (this.to !== "") { AskInbox.get(this.to).take(this.id) }
+    if (this.from !== "") { AnswerInbox.get(this.from).drop(this.id) }
+    this.from = ""
+    this.to = ""
+    this.targetId = ""
+    return true
+  }
+
   private expire() {
     if (this.status === "pending") { this.finish("expired", "", null) }
   }
@@ -372,8 +384,16 @@ function askTellPayload(data: any, schema: TellSchema | null): { data: any, kind
   return { data: askData(askProject(clean.fields, raw)), kind }
 }
 
-/// "pending", "yes", "no", "abstain", "report" or "expired"; null for an ask that does not exist,
-/// or was finished more than 90 days ago.
+/// Cancels a pending ask, removing it from the recipient's AskInbox and the sender's
+/// AnswerInbox.waiting and unscheduling its expiry timer. Returns true if cancelled,
+/// or false if it does not exist, already finished, or already expired.
+export function cancelAsk(id: string): boolean {
+  if (id === null || id.trim() === "") { return false }
+  return AskRecord.get(id).cancel()
+}
+
+/// "pending", "yes", "no", "abstain", "report", "cancelled" or "expired"; null for an ask that
+/// does not exist, or was finished more than 90 days ago.
 export function askState(id: string): string | null {
   const record = AskRecord.get(id)
   if (record.status === "") { return null }

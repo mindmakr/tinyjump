@@ -284,8 +284,9 @@ method and a hash of the arguments.
 
 ## Limits that keep one caller from hurting others
 
-- **Streams:** at most 8 open per caller (per IP address when anonymous; behind a proxy
-  set `TJ_TRUST_PROXY=1` to use `X-Forwarded-For`).
+- **Streams:** at most `TJ_STREAM_LIMIT` open per caller (default `8`; `0` disables the
+  cap). Authenticated streams are keyed per verified caller id; anonymous streams are keyed
+  per IP address (behind a proxy set `TJ_TRUST_PROXY=1` to use `X-Forwarded-For`).
 - **Stream tickets:** at most 1000 pending.
 - **Objects:** at most `TJ_MAX_OBJECTS` loaded at once (default 100,000). A remote request
   beyond that first unloads the idle ones, which load again when next used. It gets `503`

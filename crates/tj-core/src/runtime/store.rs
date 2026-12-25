@@ -74,3 +74,24 @@ impl Store for MemStore {
         Ok(())
     }
 }
+
+/// Zero-sized no-op store for stateless function evaluation (`Runtime::stateless`, `JsonHost::boot_stateless`).
+pub(crate) struct NullStore;
+
+impl Store for NullStore {
+    fn load(&mut self, _key: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn save(&mut self, _key: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn keys(&mut self, _prefix: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn remove(&mut self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+}

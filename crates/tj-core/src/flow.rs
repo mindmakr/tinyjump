@@ -117,7 +117,7 @@ struct Frame {
     /// Running inside an `@server` method (where plain objects live on the server, shared).
     on_server: bool,
     endpoint: Endpoint,
-    ret: Taint,
+    ret: Option<Val>,
 }
 
 struct Checker {
@@ -129,7 +129,7 @@ struct Checker {
     global_vals: HashMap<String, Val>,
     errors: Vec<Diagnostic>,
     seen: HashSet<(u32, u32, String)>,
-    memo: HashMap<String, Taint>,
+    memo: HashMap<String, Val>,
     active: HashSet<String>,
     /// Every place personal data is let out on purpose, for the record of processing.
     reveals: Vec<Reveal>,
@@ -358,7 +358,7 @@ fn analyze(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destinatio
     }
     // Module-level values first, then every method as an entry point, then every function
     // (components included, whose event handlers run when people use the app).
-    let mut top = Frame { vars: HashMap::new(), this: None, owner_only: false, on_server: false, endpoint: Endpoint::Internal, ret: Taint::default() };
+    let mut top = Frame { vars: HashMap::new(), this: None, owner_only: false, on_server: false, endpoint: Endpoint::Internal, ret: None };
     for p in &user {
         for item in &p.items {
             if let Item::Let(d) = item {
@@ -486,28 +486,50 @@ impl Checker {
         }
     }
 
-    /// Runs a function with these argument values; its return taint. A function written
+    fn val_sig(&self, v: &Val) -> String {
+        match v {
+            Val::Data(t) => format!("d:{}", t.sig()),
+            Val::Handle { class, other } => format!("h:{class}{}", if *other { "!" } else { "" }),
+            Val::Handles { class } => format!("hs:{class}"),
+            Val::Cell(c) => format!("c:{}", c.borrow().sig()),
+            Val::Props(props) => format!(
+                "p:{{{}}}",
+                props.iter().map(|(k, v)| format!("{k}:{}", self.val_sig(v))).collect::<Vec<_>>().join(",")
+            ),
+            Val::Func(f) => format!("f:{:p}", Rc::as_ptr(f)),
+        }
+    }
+
+    fn clone_fresh(v: &Val) -> Val {
+        match v {
+            Val::Cell(c) => Val::Cell(Rc::new(RefCell::new(c.borrow().clone()))),
+            Val::Props(props) => Val::Props(Rc::new(props.iter().map(|(k, v)| (k.clone(), Self::clone_fresh(v))).collect())),
+            other => other.clone(),
+        }
+    }
+
+    /// Runs a function with these argument values; its return value. A function written
     /// inside another (`captured`) sees that one's variables, and what it puts into them is
     /// written back.
     /// Follows a call. `owner_only`: the caller owns what `X.get(caller.id)` gives, as in a
     /// method only the owner may call, a screen, and what those call on the caller's objects.
     #[allow(clippy::too_many_arguments)]
-    fn call(&mut self, f: &Rc<FnDecl>, args: Vec<Val>, this: Option<(Rc<str>, bool)>, endpoint: Endpoint, owner_only: bool, on_server: bool, captured: Option<&mut HashMap<String, Val>>) -> Taint {
-        let arg_sig: Vec<String> = args.iter().map(|a| self.flatten(a).sig()).collect();
+    fn call(&mut self, f: &Rc<FnDecl>, args: Vec<Val>, this: Option<(Rc<str>, bool)>, endpoint: Endpoint, owner_only: bool, on_server: bool, captured: Option<&mut HashMap<String, Val>>) -> Val {
+        let arg_sig: Vec<String> = args.iter().map(|a| self.val_sig(a)).collect();
         let key = format!("{:p}|{}|{:?}|{}|{owner_only}|{on_server}", Rc::as_ptr(f), arg_sig.join(";"), this.as_ref().map(|(c, o)| format!("{c}{o}")), endpoint as u8);
         // A container passed in may be written into: run again for each call, so every
         // container that is given personal data gets it.
         let pure = captured.is_none() && !args.iter().any(|a| matches!(a, Val::Cell(_) | Val::Props(_)));
         if pure {
-            if let Some(t) = self.memo.get(&key) {
-                return t.clone();
+            if let Some(v) = self.memo.get(&key) {
+                return Self::clone_fresh(v);
             }
         }
         if !self.active.insert(key.clone()) {
             // Recursion: assume everything given comes back.
             let mut t = Taint::default();
             args.iter().for_each(|a| t.join(&self.flatten(a)));
-            return t;
+            return Val::Data(t);
         }
         // A closure checks what the code around it checked; a method, its own @needs.
         let needs = match &captured {
@@ -515,7 +537,7 @@ impl Checker {
             None => self.needs_of.get(&Rc::as_ptr(f)).cloned().unwrap_or_default(),
         };
         self.needs.push(needs);
-        let mut fr = Frame { vars: captured.as_deref().cloned().unwrap_or_default(), this, owner_only, on_server, endpoint, ret: Taint::default() };
+        let mut fr = Frame { vars: captured.as_deref().cloned().unwrap_or_default(), this, owner_only, on_server, endpoint, ret: None };
         for (i, p) in f.params.iter().enumerate() {
             let mut v = args.get(i).cloned().unwrap_or_else(clean);
             if let Some(d) = &p.default {
@@ -530,8 +552,9 @@ impl Checker {
         }
         self.needs.pop();
         self.active.remove(&key);
+        let ret = fr.ret.unwrap_or_else(clean);
         if pure {
-            self.memo.insert(key, fr.ret.clone());
+            self.memo.insert(key, Self::clone_fresh(&ret));
         }
         if let Some(outer) = captured {
             for (name, v) in outer.iter_mut() {
@@ -540,7 +563,7 @@ impl Checker {
                 }
             }
         }
-        fr.ret
+        ret
     }
 
     fn bind(&mut self, p: &Pattern, v: Val, fr: &mut Frame) {
@@ -576,6 +599,14 @@ impl Checker {
     fn merge(&self, old: Option<&Val>, new: Val) -> Val {
         match old {
             None => new,
+            Some(Val::Handle { class: c1, other: o1 }) if matches!(&new, Val::Handle { class: c2, .. } if c1 == c2) => {
+                let Val::Handle { other: o2, .. } = new else { unreachable!() };
+                Val::Handle { class: c1.clone(), other: *o1 || o2 }
+            }
+            Some(Val::Handles { class: c1 }) if matches!(&new, Val::Handles { class: c2 } if c1 == c2) => {
+                Val::Handles { class: c1.clone() }
+            }
+            Some(Val::Func(f1)) if matches!(&new, Val::Func(f2) if Rc::ptr_eq(f1, f2)) => new,
             Some(Val::Cell(c)) => {
                 // Read first: `new` may be this same container.
                 let t = self.flatten(&new);
@@ -626,7 +657,7 @@ impl Checker {
                 let Some(e) = e else { return };
                 let v = self.expr(e, fr);
                 let t = self.flatten(&v);
-                fr.ret.join(&t);
+                fr.ret = Some(self.merge(fr.ret.as_ref(), v));
                 if t.is_clean() {
                     return;
                 }
@@ -757,13 +788,17 @@ impl Checker {
                         let fields = BTreeSet::from([(class.clone(), Rc::from(name.as_str()))]);
                         Val::Data(Taint { fields, other, from: Some(Rc::from(from)), ..Taint::default() })
                     }
+                    Val::Handles { .. } if name == "length" => clean(),
                     v => Val::Data(self.flatten(&v)),
                 }
             }
             ExprKind::Index { obj, index, .. } => {
                 let v = self.expr(obj, fr);
                 self.expr(index, fr);
-                Val::Data(self.flatten(&v))
+                match v {
+                    Val::Handles { class } => Val::Handle { class, other: true },
+                    v => Val::Data(self.flatten(&v)),
+                }
             }
             ExprKind::Call { callee, args } => self.call_expr(callee, args, e.span, fr),
             ExprKind::Unary(_, x) => {
@@ -780,10 +815,20 @@ impl Checker {
                     Val::Data(t)
                 }
             }
-            ExprKind::Logical(_, a, b) => Val::Data(self.union(&[a, b], fr)),
+            ExprKind::Logical(op, a, b) => {
+                let va = self.expr(a, fr);
+                let vb = self.expr(b, fr);
+                if matches!(op, LogicOp::And) && matches!(va, Val::Handle { .. } | Val::Handles { .. }) {
+                    vb
+                } else {
+                    self.merge(Some(&va), vb)
+                }
+            }
             ExprKind::Cond(c, a, b) => {
                 self.expr(c, fr);
-                Val::Data(self.union(&[a, b], fr))
+                let va = self.expr(a, fr);
+                let vb = self.expr(b, fr);
+                self.merge(Some(&va), vb)
             }
             ExprKind::Assign { target, value, .. } => {
                 let v = self.expr(value, fr);
@@ -1030,7 +1075,7 @@ impl Checker {
                 _ if self.functions.contains_key(name) => {
                     let f = self.functions[name].clone();
                     let vals: Vec<Val> = args.iter().map(|a| self.expr(a, fr)).collect();
-                    Val::Data(self.call(&f, vals, None, Endpoint::Internal, fr.owner_only, fr.on_server, None))
+                    self.call(&f, vals, None, Endpoint::Internal, fr.owner_only, fr.on_server, None)
                 }
                 // Error, String, Number, parseInt, parseFloat and anything else: what goes in
                 // comes out.
@@ -1044,7 +1089,7 @@ impl Checker {
                     // A function written inside this one: it sees, and changes, its variables.
                     Val::Func(f) => {
                         let this = fr.this.clone();
-                        Val::Data(self.call(&f, vals, this, Endpoint::Internal, fr.owner_only, fr.on_server, Some(&mut fr.vars)))
+                        self.call(&f, vals, this, Endpoint::Internal, fr.owner_only, fr.on_server, Some(&mut fr.vars))
                     }
                     _ => self.unknown_call(&vals, span),
                 }
@@ -1215,7 +1260,7 @@ impl Checker {
                 // The caller's own object (and pure device-local screen objects) stay theirs.
                 let owner_only = if self.is_device_local(class) { fr.owner_only } else { fr.owner_only && !*other };
                 let on_server = fr.on_server || self.classes.get(class).is_some_and(|c| c.server);
-                return Val::Data(self.call(&m, vals, Some((class.clone(), *other)), Endpoint::Internal, owner_only, on_server, None));
+                return self.call(&m, vals, Some((class.clone(), *other)), Endpoint::Internal, owner_only, on_server, None);
             }
         }
         // A list of objects keeps being one through filter, sort and slice; its elements are
@@ -1237,7 +1282,11 @@ impl Checker {
                     };
                     let ret = self.call(f, cb_args, this, Endpoint::Internal, fr.owner_only, fr.on_server, Some(&mut fr.vars));
                     return match name {
-                        "map" | "flatMap" | "reduce" => Val::Data(ret),
+                        "map" | "flatMap" => match ret {
+                            Val::Handle { class, .. } => Val::Handles { class },
+                            other => other,
+                        },
+                        "reduce" => ret,
                         "some" | "every" | "findIndex" | "forEach" => clean(),
                         "find" => elem,
                         _ => recv.clone(),
@@ -1278,16 +1327,20 @@ impl Checker {
                 };
                 let this = fr.this.clone();
                 let ret = self.call(&f, cb_args, this, Endpoint::Internal, fr.owner_only, fr.on_server, Some(&mut fr.vars));
-                return Val::Data(match name {
-                    "map" | "flatMap" | "some" | "every" | "findIndex" => ret,
+                return match name {
+                    "map" | "flatMap" => match ret {
+                        Val::Handle { class, .. } => Val::Handles { class },
+                        other => Val::Data(self.flatten(&other)),
+                    },
+                    "some" | "every" | "findIndex" => Val::Data(self.flatten(&ret)),
                     "reduce" => {
-                        let mut t = ret;
+                        let mut t = self.flatten(&ret);
                         t.join(&init);
-                        t
+                        Val::Data(t)
                     }
-                    "forEach" => Taint::default(),
-                    _ => rt,
-                });
+                    "forEach" => clean(),
+                    _ => Val::Data(rt),
+                };
             }
         }
         if let ExprKind::Ident(ns) = &obj.kind {
@@ -1366,6 +1419,7 @@ impl Checker {
         let args = vec![clean(); decl.params.len()];
         let on_server = self.classes.get(&class).is_some_and(|c| c.server);
         let ret = self.call(&decl, args, Some((class.clone(), false)), Endpoint::Internal, false, on_server, None);
+        let ret = self.flatten(&ret);
         // What the tool returns goes to the AI model.
         self.transfer(&Val::Data(ret.clone()), span, &Destination::Plugin("tj:ai".into()));
         if !ret.is_clean() {

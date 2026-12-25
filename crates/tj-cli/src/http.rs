@@ -65,8 +65,10 @@ const MAX_CONNECTIONS: usize = 512;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 /// How often an open stream re-checks its credential (expiry, revoked keys).
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
-/// Open streams per caller, or per IP address for anonymous callers.
-const STREAMS_PER_CALLER: usize = 8;
+/// Open streams per caller, or per IP address for anonymous callers (`TJ_STREAM_LIMIT`,
+/// default 8; 0 disables).
+pub const STREAM_LIMIT_ENV: &str = "TJ_STREAM_LIMIT";
+const DEFAULT_STREAM_LIMIT: usize = 8;
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_TICKETS: usize = 1000;
 /// Objects one stream may list. More of a class are one class stream (`Slot/*`).
@@ -275,6 +277,8 @@ pub struct Front {
     pub credentials_need_tls: bool,
     /// Behind a proxy: take the client address from `X-Forwarded-For` (`TJ_TRUST_PROXY=1`).
     pub trust_proxy: bool,
+    /// Open SSE streams per caller (or per IP when anonymous); `0` disables the cap.
+    pub stream_limit: usize,
     streams: Mutex<HashMap<String, usize>>,
     tickets: Mutex<HashMap<String, Ticket>>,
     rate: RateLimiter,
@@ -286,7 +290,8 @@ impl Front {
         let trust_proxy = std::env::var("TJ_TRUST_PROXY").is_ok_and(|v| v == "1");
         let default_rate = if dev.is_some() { 0 } else { DEFAULT_RATE_LIMIT };
         let limit = std::env::var(RATE_LIMIT_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(default_rate);
-        Front { engine, web, dev, automation, identity, audit, leases, app_file: None, webhooks: Arc::default(), credentials_need_tls, trust_proxy, streams: Mutex::default(), tickets: Mutex::default(), rate: RateLimiter::new(limit) }
+        let stream_limit = std::env::var(STREAM_LIMIT_ENV).ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STREAM_LIMIT);
+        Front { engine, web, dev, automation, identity, audit, leases, app_file: None, webhooks: Arc::default(), credentials_need_tls, trust_proxy, stream_limit, streams: Mutex::default(), tickets: Mutex::default(), rate: RateLimiter::new(limit) }
     }
 
     pub fn with_app_file(mut self, path: PathBuf) -> Front {
@@ -302,6 +307,12 @@ impl Front {
     #[cfg(test)]
     pub fn with_rate_limit(mut self, limit: u32) -> Front {
         self.rate = RateLimiter::new(limit);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_stream_limit(mut self, limit: usize) -> Front {
+        self.stream_limit = limit;
         self
     }
 }
@@ -1155,16 +1166,20 @@ fn stream(req: Request, front: &Front, authorization: Option<String>, mut api_ve
                 }
             }
         };
-        let slot = match &caller {
-            Some(Caller::Remote { id, .. }) if !id.is_empty() => Some(id.clone()),
-            Some(_) => Some(format!("ip:{}", client_ip(&req, front.trust_proxy))),
-            None => None,
+        let slot = if front.stream_limit == 0 {
+            None
+        } else {
+            match &caller {
+                Some(Caller::Remote { id, .. }) if !id.is_empty() => Some(id.clone()),
+                Some(_) => Some(format!("ip:{}", client_ip(&req, front.trust_proxy))),
+                None => None,
+            }
         };
         if let Some(slot) = &slot {
             let mut open = front.streams.lock().map_err(|_| (500, "streams unavailable".to_string()))?;
             let n = open.entry(slot.clone()).or_insert(0);
-            if *n >= STREAMS_PER_CALLER {
-                return Err((429, format!("at most {STREAMS_PER_CALLER} open streams per caller")));
+            if *n >= front.stream_limit {
+                return Err((429, format!("at most {} open streams per caller", front.stream_limit)));
             }
             *n += 1;
         }
@@ -2492,6 +2507,69 @@ mod tests {
         for bad in ["object=Note/a&object=Note/b&seq=1", "object=Note/a&seq=x"] {
             assert!(matches!(agent.get(&format!("{base}/api/events?{bad}")).call(), Err(ureq::Error::Status(400, _))), "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_limit_keys_by_caller_and_can_be_disabled() {
+        let dir = std::env::temp_dir().join(format!("tj-http-stream-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let keys_file = dir.join("keys.json");
+        let k_a = crate::identity::new_key("a", &[], None, &keys_file).unwrap();
+        let k_b = crate::identity::new_key("b", &[], None, &keys_file).unwrap();
+        let source = r#"@server @read("anyone") object Note { text: string = "hi" }"#.to_string();
+
+        let start = |limit: usize, sub: &str| {
+            let d = data.join(sub);
+            std::fs::create_dir_all(&d).unwrap();
+            let (audit, _) = Audit::start(&d).unwrap();
+            let engine = Engine::start(source.clone(), d.clone(), false, false, Arc::default(), audit.clone()).unwrap();
+            let identity = Identity::from_key_file(&keys_file).unwrap();
+            let front = Arc::new(Front::new(engine, None, None, Automation::Off, identity, audit, Leases::open(&d), false).with_stream_limit(limit));
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let port = server.server_addr().to_ip().unwrap().port();
+            let srv_front = front.clone();
+            thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    thread::spawn({
+                        let f = srv_front.clone();
+                        move || handle(req, &f)
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{port}")
+        };
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
+        let open = |base: &str, token: Option<&str>| {
+            let mut req = agent.get(&format!("{base}/api/events?object=Note/1&since=0"));
+            if let Some(t) = token {
+                req = req.set("Authorization", &format!("Bearer {t}"));
+            }
+            req.call()
+        };
+
+        let base = start(2, "cap");
+        let s_a1 = open(&base, Some(&k_a)).expect("a1");
+        let s_a2 = open(&base, Some(&k_a)).expect("a2");
+        assert!(matches!(open(&base, Some(&k_a)), Err(ureq::Error::Status(429, _))));
+        // Caller B on the same IP gets its own quota.
+        let s_b1 = open(&base, Some(&k_b)).expect("b1");
+        let s_b2 = open(&base, Some(&k_b)).expect("b2");
+        assert!(matches!(open(&base, Some(&k_b)), Err(ureq::Error::Status(429, _))));
+        // Anonymous callers share the IP quota.
+        let s_anon1 = open(&base, None).expect("anon1");
+        let s_anon2 = open(&base, None).expect("anon2");
+        assert!(matches!(open(&base, None), Err(ureq::Error::Status(429, _))));
+        drop((s_a1, s_a2, s_b1, s_b2, s_anon1, s_anon2));
+
+        // Setting limit to 0 disables the per-caller cap.
+        let unlimited = start(0, "off");
+        let _u1 = open(&unlimited, Some(&k_a)).expect("u1");
+        let _u2 = open(&unlimited, Some(&k_a)).expect("u2");
+        let _u3 = open(&unlimited, Some(&k_a)).expect("u3");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

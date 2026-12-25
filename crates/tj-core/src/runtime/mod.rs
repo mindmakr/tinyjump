@@ -516,6 +516,59 @@ impl Runtime {
         Ok((rt, out))
     }
 
+    /// Boots `program` in memory without rendering, server rules, or host storage, for
+    /// invoking top-level `.tj` functions repeatedly via [`Runtime::call_fn`].
+    pub fn stateless(program: Program, now: f64, seed: u64) -> Result<Runtime, BootError> {
+        let (rt, _) = Runtime::boot(program, Box::new(store::NullStore), Options { render: false, server: false, ..Options::new(now, seed) })?;
+        Ok(rt)
+    }
+
+    /// Synchronously invokes a top-level user function by name with JSON arguments.
+    /// Clears transient outputs and dirty-object tracking on both success and error so
+    /// repeated calls in edge isolates use bounded memory.
+    pub fn call_fn(&mut self, now: f64, name: &str, args: &[Json]) -> Result<Json, BootError> {
+        if now > self.now {
+            self.now = now;
+        }
+        if !args.iter().all(|a| nests_within(a, MAX_ARG_DEPTH)) {
+            return Err(BootError {
+                message: format!("{name}: arguments are nested more than {MAX_ARG_DEPTH} levels deep"),
+                trace: Vec::new(),
+            });
+        }
+        let callee = match self.program.global(name).and_then(|s| self.globals.get(s as usize)) {
+            Some(v @ Value::Func(c))
+                if self.program.protos.get(c.proto as usize).is_some_and(|p| p.source == crate::vm::program::Source::User) =>
+            {
+                v.clone()
+            }
+            Some(Value::Func(_)) | None => {
+                return Err(BootError {
+                    message: format!("unknown function '{name}'"),
+                    trace: Vec::new(),
+                });
+            }
+            Some(other) => {
+                return Err(BootError {
+                    message: format!("'{name}' is a {}, not a function", other.type_name()),
+                    trace: Vec::new(),
+                });
+            }
+        };
+        let vals: Vec<Value> = args.iter().map(Value::from_json).collect();
+        let caller = self.local();
+        let prev_caller = std::mem::replace(&mut self.running_caller, caller);
+        let result = self
+            .fiber_for(&callee, vals)
+            .map_err(|e| BootError { message: e.message(), trace: Vec::new() })
+            .and_then(|f| self.run_sync(f).map_err(Into::into))
+            .and_then(|v| v.to_json().map_err(|message| BootError { message, trace: Vec::new() }));
+        self.running_caller = prev_caller;
+        self.outputs.clear();
+        self.touched.clear();
+        result
+    }
+
     /// Handles one input at time `now` (epoch milliseconds) and returns what the host must do.
     pub fn handle(&mut self, now: f64, input: Input) -> Vec<Output> {
         if now > self.now {

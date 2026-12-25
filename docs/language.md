@@ -319,13 +319,14 @@ time, nothing runs. Details: [approvals](plugins.md#approvals).
 from `@server` methods, behind your own `@allow`:
 
 ```tsx
-import { ask, tell, post, askState, respondAsk, prepareTell, Answer, AskInbox } from "tj:ask"
+import { ask, cancelAsk, tell, post, askState, respondAsk, prepareTell, Answer, AskInbox } from "tj:ask"
 // Waits up to an hour; then, or when answered, this.answered(answer) runs.
 // Optional 7th arg `expect` specifies per-branch response fields (`yes`, `no`, opt-in `report`, `default`).
 const id = ask("user:ana", "50 chairs by Friday?", { qty: 50 }, 3600000, this, "answered", { yes: { price: { type: "number" } } })
+cancelAsk(id)                                              // server-only; true if pending and cancelled, false otherwise
 // No @allow on it, or ask() refuses. a.from says who answered; caller is "system", no roles.
 answered(a: Answer) { if (a.decision === "yes") { ... } }  // "yes", "no", "abstain", "report", "expired"
-askState(id)                                               // also "pending"; null: no such ask
+askState(id)                                               // also "pending", "cancelled"; null: no such ask
 tell(["user:ana", "key:agent"], "Order ready", { link: "https://..." })   // optional 4th arg `TellSchema`
 post("news", "Closed on Friday")                           // anyone signed in reads it; optional `TellSchema`
 // On the recipient's screen, once caller.id is not "": list, then answer (or use <AskPresenter> / <TellComposer> from "tj:ask-ui" with optional deviceProviders() from "tj:device" for from: "location" / "qr").

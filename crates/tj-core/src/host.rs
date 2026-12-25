@@ -14,6 +14,8 @@ pub const OK: i32 = 0;
 pub const INVALID: i32 = 1;
 /// The payload is `{ message, trace }`.
 pub const BOOT_FAILED: i32 = 2;
+/// Alias for [`BOOT_FAILED`]: runtime error during function evaluation (`{ message, trace }`).
+pub const RUNTIME_ERR: i32 = BOOT_FAILED;
 
 #[derive(Default)]
 pub struct JsonHost {
@@ -74,6 +76,33 @@ impl JsonHost {
         }
     }
 
+    /// Compiles (or decodes precompiled `//# tjb:1:...` bytecode) and boots `src` in
+    /// stateless mode (in-memory store, no rendering, zero host storage calls).
+    pub fn boot_stateless(&mut self, src: &str, now: f64, seed: u64) -> (i32, String) {
+        self.boot(src, Box::new(crate::runtime::store::NullStore), None, now, seed, false)
+    }
+
+    /// Synchronously invokes a top-level user function by name with a JSON array of
+    /// arguments. Empty/whitespace `args_json` is treated as `[]`.
+    pub fn call_fn(&mut self, now: f64, name: &str, args_json: &str) -> (i32, String) {
+        let args: Vec<Json> = if args_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            match serde_json::from_str::<Json>(args_json) {
+                Ok(Json::Array(a)) => a,
+                Ok(_) => return (INVALID, json!({ "message": "bad args: expected a JSON array" }).to_string()),
+                Err(e) => return (INVALID, json!({ "message": format!("bad args: {e}") }).to_string()),
+            }
+        };
+        match self.runtime.as_mut() {
+            Some(rt) => match rt.call_fn(now, name, &args) {
+                Ok(val) => (OK, to_json(&val)),
+                Err(e) => (RUNTIME_ERR, json!({ "message": e.message, "trace": e.trace }).to_string()),
+            },
+            None => (INVALID, json!({ "message": "not booted" }).to_string()),
+        }
+    }
+
     /// Handles one JSON-encoded [`Input`].
     pub fn handle(&mut self, now: f64, input: &str) -> (i32, String) {
         let input: Input = match serde_json::from_str(input) {
@@ -114,5 +143,47 @@ mod tests {
         assert_eq!(code, OK);
         assert!(body.contains(r#""reply":7,"ok":1"#), "{body}");
         assert_eq!(h.handle(1.0, "nope").0, INVALID);
+    }
+
+    #[test]
+    fn stateless_eval_runs_source_and_aot_bytecode_and_rejects_bad_calls() {
+        let src = r#"
+const answer = 42
+function sum(a: number, b: number): number { return a + b }
+function noop(): number { return answer }
+function boom() { throw new Error("kaboom") }
+async function slow(): Promise<number> { return await fetch("https://example.com") }
+"#;
+        let mut h = JsonHost::default();
+        assert_eq!(h.call_fn(0.0, "sum", "[1,2]").0, INVALID, "not booted yet");
+
+        let (code, _) = h.boot_stateless(src, 100.0, 7);
+        assert_eq!(code, OK);
+        assert_eq!(h.call_fn(101.0, "sum", "[19, 23]"), (OK, "42".into()));
+        assert_eq!(h.call_fn(102.0, "noop", ""), (OK, "42".into()));
+        assert_eq!(h.call_fn(103.0, "sum", "not-json").0, INVALID);
+        assert_eq!(h.call_fn(103.0, "missing", "[]").0, RUNTIME_ERR);
+        assert_eq!(h.call_fn(103.0, "answer", "[]").0, RUNTIME_ERR);
+        assert_eq!(h.call_fn(103.0, "__arr_map", "[]").0, RUNTIME_ERR);
+
+        let (code, body) = h.call_fn(104.0, "boom", "[]");
+        assert_eq!(code, RUNTIME_ERR);
+        assert!(body.contains("kaboom"), "{body}");
+
+        let (code, body) = h.call_fn(105.0, "slow", "[]");
+        assert_eq!(code, RUNTIME_ERR);
+        assert!(body.contains("await"), "{body}");
+
+        let deep = format!("{}{}", "[".repeat(70), "]".repeat(70));
+        let (code, body) = h.call_fn(106.0, "sum", &deep);
+        assert_eq!(code, RUNTIME_ERR);
+        assert!(body.contains("nested more than"), "{body}");
+
+        // Works identically with AOT precompiled `//# tjb:1:...` bundles.
+        let program = crate::compile(src).unwrap();
+        let bundle = crate::vm::bytecode::bundle_from_bytes(&program.to_bytes().unwrap());
+        let mut aot = JsonHost::default();
+        assert_eq!(aot.boot_stateless(&bundle, 200.0, 9).0, OK);
+        assert_eq!(aot.call_fn(201.0, "sum", "[4, 5]"), (OK, "9".into()));
     }
 }

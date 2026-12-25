@@ -41,7 +41,8 @@ import { ask, tell, post, Answer } from "tj:ask"
 | Function | What it does |
 |---|---|
 | `ask(to, summary, data, ttlMs, target?, method?, expect?)` | Asks one person and returns the ask's id. The result goes to the sender's inbox and, when given, to `target.method(answer)`. Optional `expect` declares the response fields wanted per decision (`yes`, `no`, opt-in `report`, `default`). |
-| `askState(id)` | `"pending"`, `"yes"`, `"no"`, `"abstain"`, `"report"` or `"expired"`; `null` when there is no such ask, or it ended over 90 days ago. |
+| `cancelAsk(id)` | Server-only, idempotent cancellation: removes a pending ask from the recipient's `AskInbox` and the sender's `AnswerInbox.waiting`, unschedules its expiry timer, and sets `askState(id)` to `"cancelled"` without calling `target.method` or appending to `AnswerInbox.list`. Returns `true` if cancelled, `false` if unknown, already finished, or already expired. |
+| `askState(id)` | `"pending"`, `"yes"`, `"no"`, `"abstain"`, `"report"`, `"cancelled"` or `"expired"`; `null` when there is no such ask, or it ended over 90 days ago. |
 | `askFields(expect, decision)` | Returns the expected field map for `decision` (`yes`, `no`, `report`, or `default` fallback), or `null`. |
 | `prepareResponse(item, decision, values?, providers?)` | Client Responder helper: resolves `from` attributes (`time` built in), applies defaults, validates required fields, and projects only requested keys. |
 | `respondAsk(item, decision, values?, providers?, message?)` | Runs `prepareResponse` and submits to `AskInbox.get(caller.id).respond(...)`. |

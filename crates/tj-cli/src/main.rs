@@ -80,8 +80,11 @@ USAGE:
   tj build <app.tj> [--out <path>] [--web | --linux | --android | --ios | --oci] [--app-id <id>] [--title <name>] [--version <x.y.z>] [--version-code <n>] [--server <url>] [--aot] [--release] [--assemble] [--abis <csv>] [--port <n>] [--arch <amd64|arm64|arm>] [--no-web] [--wasm <file>] [--runner <file>] [--min-trust <level>] [--json]
                                  compile AOT bytecode (.tjb) or package a static web bundle, standalone
                                  executable, turnkey Android (.apk) / iOS (.app) project, or sealed OCI unit
-  tj test  <app.tj> [trace...]   run deterministic .trace.jsonl tests in memory (controllable clock,
+  tj test  <app.tj> [trace|dir|glob...]
+                                 run deterministic .trace.jsonl tests in memory (controllable clock,
                                  fake plugins/HTTP, access & @pii checks, Taffy layout review, restarts)
+  tj eval  <file.tj|file.tjb> <fn> [--args <json-array> | --stdin | <json-arg>...] [--now <ms>] [--seed <n>]
+                                 call a top-level function synchronously in a stateless runtime and print JSON
   tj serve <app.tj> [options]    run the backend: objects, timers, HTTP API, realtime events
   tj dev   <app.tj> [options]    serve + the web host with live reload
   tj review <app.tj> [--locale <tag>]... [--pseudo] [--width <n>] [--height <n>]
@@ -144,7 +147,8 @@ ENVIRONMENT (tj serve):
                   maximum serialized JSON bytes per stored object (default 262144; 0 disables;
                   growth past the cap returns 413 while shrinking/erasing is always allowed)
   TJ_RATE_LIMIT   per-caller `/api/*` requests per minute on `tj serve` (default 600; 0 disables)
-  TJ_TRUST_PROXY  1 behind a proxy: per-caller limits use X-Forwarded-For
+  TJ_STREAM_LIMIT open `/api/events` streams per caller, or per IP when anonymous (default 8; 0 disables)
+  TJ_TRUST_PROXY  1 behind a proxy: anonymous/invalid per-IP limits use X-Forwarded-For
   TJ_FETCH_ALLOW  comma-separated outbound fetch host allowlist (exact `api.example.com` or
                   strict subdomain `*.example.com`, enforced on redirects too)
   TJ_ALLOW_PRIVATE_FETCH
@@ -352,6 +356,15 @@ fn main() -> ExitCode {
     }
     if raw.get(1).map(String::as_str) == Some("test") {
         return match test_runner::run(&raw[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw.get(1).map(String::as_str) == Some("eval") {
+        return match eval_cmd(&raw[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");
@@ -950,7 +963,7 @@ fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
     if tls {
         eprintln!("credentials: refused over plain HTTP on {}; behind a TLS proxy, set {}=1", args.host, http::TLS_TERMINATED_ENV);
     } else if !dev_mode && std::env::var(http::TLS_TERMINATED_ENV).is_ok_and(|v| v == "1") && std::env::var("TJ_TRUST_PROXY").ok().as_deref() != Some("1") {
-        eprintln!("note: {}=1 is set without TJ_TRUST_PROXY=1; per-IP rate and stream limits will see the proxy address", http::TLS_TERMINATED_ENV);
+        eprintln!("note: {}=1 is set without TJ_TRUST_PROXY=1; anonymous/invalid per-IP rate and stream limits will see the proxy address (authenticated calls and streams are keyed per caller id)", http::TLS_TERMINATED_ENV);
     }
     http::serve(&addr, http::Front::new(engine, web, dev, automation, identity, audit, leases, tls).with_app_file(file.to_path_buf()).with_webhooks(webhooks))
 }
@@ -1109,9 +1122,94 @@ fn serve_embedded(bytecode: &[u8], raw_args: &[String]) -> Result<(), String> {
     if tls {
         eprintln!("credentials: refused over plain HTTP on {}; behind a TLS proxy, set {}=1", opts.host, http::TLS_TERMINATED_ENV);
     } else if std::env::var(http::TLS_TERMINATED_ENV).is_ok_and(|v| v == "1") && std::env::var("TJ_TRUST_PROXY").ok().as_deref() != Some("1") {
-        eprintln!("note: {}=1 is set without TJ_TRUST_PROXY=1; per-IP rate and stream limits will see the proxy address", http::TLS_TERMINATED_ENV);
+        eprintln!("note: {}=1 is set without TJ_TRUST_PROXY=1; anonymous/invalid per-IP rate and stream limits will see the proxy address (authenticated calls and streams are keyed per caller id)", http::TLS_TERMINATED_ENV);
     }
     http::serve(&addr, http::Front::new(engine, web, None, automation, identity, audit, leases, tls).with_webhooks(webhooks))
+}
+
+fn parse_eval_args(raw: &[String]) -> Result<(PathBuf, String, String, f64, u64, bool), String> {
+    let usage = "usage: tj eval <file.tj|file.tjb> <fn> [--args <json-array> | --stdin | <json-arg>...] [--now <ms>] [--seed <n>]";
+    let mut file: Option<PathBuf> = None;
+    let mut func: Option<String> = None;
+    let mut args_flag: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut use_stdin = false;
+    let mut now = 0.0f64;
+    let mut seed = 1u64;
+    let mut it = raw.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--args" => args_flag = Some(it.next().ok_or("--args needs a JSON array")?.clone()),
+            "--stdin" => use_stdin = true,
+            "--now" => {
+                let s = it.next().ok_or("--now needs a number (epoch ms)")?;
+                let n: f64 = s.parse().map_err(|_| "--now must be a finite number")?;
+                if !n.is_finite() {
+                    return Err("--now must be a finite number".into());
+                }
+                now = n;
+            }
+            "--seed" => {
+                let s = it.next().ok_or("--seed needs a number")?;
+                seed = s.parse().map_err(|_| "--seed must be a non-negative integer")?;
+            }
+            other if other.starts_with("--") => return Err(format!("unknown option {other}\n\n{usage}")),
+            val => {
+                if file.is_none() {
+                    file = Some(PathBuf::from(val));
+                } else if func.is_none() {
+                    func = Some(val.to_string());
+                } else {
+                    positional.push(val.to_string());
+                }
+            }
+        }
+    }
+    let file = file.ok_or_else(|| format!("`tj eval` needs a file\n\n{usage}"))?;
+    let func = func.ok_or_else(|| format!("`tj eval` needs a function name\n\n{usage}"))?;
+    let modes = usize::from(args_flag.is_some()) + usize::from(use_stdin) + usize::from(!positional.is_empty());
+    if modes > 1 {
+        return Err("pass only one of --args, --stdin, or positional JSON arguments".into());
+    }
+    let args_json = if let Some(raw_arr) = args_flag {
+        raw_arr
+    } else if !positional.is_empty() {
+        let mut parsed = Vec::with_capacity(positional.len());
+        for p in &positional {
+            let v: serde_json::Value = serde_json::from_str(p).map_err(|e| format!("argument {p:?} is not valid JSON: {e}"))?;
+            parsed.push(v);
+        }
+        serde_json::to_string(&parsed).expect("JSON serializes")
+    } else {
+        "[]".to_string()
+    };
+    Ok((file, func, args_json, now, seed, use_stdin))
+}
+
+fn eval_cmd(raw: &[String]) -> Result<(), String> {
+    use std::io::Read;
+    let (file, func, mut args_json, now, seed, use_stdin) = parse_eval_args(raw)?;
+    if use_stdin {
+        args_json.clear();
+        std::io::stdin().read_to_string(&mut args_json).map_err(|e| format!("cannot read stdin: {e}"))?;
+        if args_json.trim().is_empty() {
+            args_json = "[]".into();
+        }
+    }
+    let args: Vec<serde_json::Value> = serde_json::from_str(&args_json).map_err(|e| format!("arguments must be a JSON array: {e}"))?;
+    let src = read_source(&file)?;
+    let name = file.display().to_string();
+    let program = tj_core::load(&src).map_err(|errs| errs.iter().map(|d| d.render(&name, &src)).collect::<Vec<_>>().join("\n\n"))?;
+    let mut rt = tj_core::Runtime::stateless(program, now, seed).map_err(|e| e.message)?;
+    let out = rt.call_fn(now, &func, &args).map_err(|e| {
+        if e.trace.is_empty() {
+            e.message
+        } else {
+            format!("{}\n{}", e.message, e.trace.join("\n"))
+        }
+    })?;
+    println!("{}", serde_json::to_string(&out).expect("JSON serializes"));
+    Ok(())
 }
 
 fn reload_cmd(args: &[String]) -> Result<(), String> {
@@ -1293,5 +1391,37 @@ mod tests {
         assert_eq!(resolve_embedded_port(None, Some("9000"), Some("8080"), Some("4700")).unwrap(), 9000);
         assert_eq!(resolve_embedded_port(Some(3000), Some("9000"), Some("8080"), Some("4700")).unwrap(), 3000);
         assert!(resolve_embedded_port(None, Some("0"), None, None).is_err());
+    }
+
+    #[test]
+    fn parses_and_evaluates_tj_eval_args() {
+        let (file, func, args_json, now, seed, use_stdin) = parse_eval_args(&[
+            "app.tj".into(),
+            "add".into(),
+            "--now".into(),
+            "123".into(),
+            "--seed".into(),
+            "7".into(),
+            "2".into(),
+            "3".into(),
+        ])
+        .unwrap();
+        assert_eq!(file, PathBuf::from("app.tj"));
+        assert_eq!(func, "add");
+        assert_eq!(args_json, "[2,3]");
+        assert_eq!(now, 123.0);
+        assert_eq!(seed, 7);
+        assert!(!use_stdin);
+
+        let (_, _, a2, _, _, s2) = parse_eval_args(&["app.tj".into(), "f".into(), "--args".into(), r#"["x",1]"#.into()]).unwrap();
+        assert_eq!(a2, r#"["x",1]"#);
+        assert!(!s2);
+        assert!(parse_eval_args(&["app.tj".into(), "f".into(), "--args".into(), "[]".into(), "--stdin".into()]).is_err());
+        assert!(parse_eval_args(&["app.tj".into(), "f".into(), "not-json".into()]).is_err());
+
+        // End-to-end eval through Runtime::stateless + call_fn.
+        let program = tj_core::load("function double(n: number): number { return n * 2 }").unwrap();
+        let mut rt = tj_core::Runtime::stateless(program, 0.0, 1).unwrap();
+        assert_eq!(rt.call_fn(0.0, "double", &[serde_json::json!(21)]).unwrap(), serde_json::json!(42));
     }
 }

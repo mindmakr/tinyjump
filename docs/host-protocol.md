@@ -371,6 +371,10 @@ also enforces configurable operational guardrails:
   rightmost valid `X-Forwarded-For` IP when `TJ_TRUST_PROXY=1`); excess requests receive
   `429` with `Retry-After` and a non-blocking `refused` audit entry (at most once per
   caller per minute).
+- **Per-caller stream cap (`TJ_STREAM_LIMIT`, default `8`; `0` disables):** maximum
+  concurrent `/api/events` SSE streams per verified caller id, or per IP when anonymous
+  (using the rightmost valid `X-Forwarded-For` IP when `TJ_TRUST_PROXY=1`); excess streams
+  receive `429`.
 - **Outbound fetch host allowlist (`TJ_FETCH_ALLOW`):** comma-separated exact hosts
   (`api.example.com`) or strict subdomains (`*.example.com`), enforced on both the initial
   URL and DNS resolution (so redirects cannot escape the allowlist).
@@ -424,7 +428,7 @@ Three tools build on this:
   tools `language` (the language reference, to load before writing code), `manifest`,
   `inspect`, `act`, `call`, `get`, `screenshot`, `review`, `input` and `record_trace`, so
   any coding agent can write, drive, test and record reproductions of an app.
-- **`tj test <app.tj> [trace.trace.jsonl ...] [--json] [--plugin name=fake:file.json]`**
+- **`tj test <app.tj> [trace.trace.jsonl | dir | glob ...] [--json] [--plugin name=fake:file.json]`**
   runs deterministic `.trace.jsonl` test traces directly against `tj-core` in memory (no
   ports or browser needed). Traces control the clock (`tick` with `advance` / `advanceMs`),
   script fake plugins (`plugin`) and HTTP responses (`http`), switch callers (`as`),
@@ -432,8 +436,10 @@ Three tools build on this:
   values, field errors (`expectField`), access refusals (`expectStatus`), `@pii` masking
   (`get` / `assertInspect`), privacy export/erasure (`privacy`), rendered screen text
   (`assertScreen`), Taffy flexbox layout + `tj review` (`assertLayout`), and work-counter
-  ceilings (`assertMetrics`). When no trace files are listed, `tj test` runs every
-  `*.trace.jsonl` next to the app and in its `tests/` folder.
+  ceilings (`assertMetrics`). Directories are searched recursively for `*.trace.jsonl`, and
+  wildcard patterns (`*`, `?`, `**`) are expanded natively (helpful in PowerShell). When no
+  trace arguments are listed, `tj test` runs every `*.trace.jsonl` next to the app and
+  recursively in its `tests/` folder.
 
 ## Server-to-server replicas (`remotes.json`)
 
@@ -513,3 +519,23 @@ Webhooks connect non-tinyjump systems to a server (`webhooks.json` next to `<app
 - Both `remotes.json` and `webhooks.json` are loaded at `tj serve` startup (restart `tj serve`
   to apply changes to either file; `tj reload` re-validates live webhook targets against the
   new `.tj` bundle).
+
+## Stateless function evaluation (edge / WASM)
+
+For edge workers, CLI scripts, or host runtimes that want to execute pure `.tj` functions
+synchronously at native/WASM speed without persistence, rendering, or host storage callbacks:
+
+- **Rust core (`tj-core`):** `Runtime::stateless(program, now, seed)` boots a program in
+  memory with no render tree and no server rules; `rt.call_fn(now, name, args)` calls a
+  top-level user function synchronously with JSON arguments (enforcing argument nesting depth
+  and rejecting missing names, non-functions, prelude helpers, and `await`) and clears
+  transient outputs and dirty tracking on every call so memory stays bounded.
+- **JSON host boundary (`tj-core::host::JsonHost`):** `boot_stateless(src, now, seed)`
+  (accepting `.tj` source or AOT `//# tjb:1:...` bundles) and `call_fn(now, name, args_json)`
+  returning `OK` (`0`), `INVALID` (`1`), or `RUNTIME_ERR` (`2`, `{ "message", "trace" }`).
+- **WebAssembly (`tj-wasm`):** `tj_eval_boot(src, len, now, seed)` and
+  `tj_call_fn(now, name, name_len, args, args_len)` reuse the existing `tj_alloc` / `tj_free` /
+  `tj_out_ptr` / `tj_out_len` ABI, add zero new imports, and never invoke `tj_host_*` storage
+  imports. Works with both the default WASM build and the compiler-free AOT WASM build.
+- **CLI:** `tj eval <file.tj|file.tjb> <fn> [--args <json-array> | --stdin | <json-arg>...] [--now <ms>] [--seed <n>]`
+  prints the JSON return value to stdout.

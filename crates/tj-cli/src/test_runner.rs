@@ -1115,21 +1115,180 @@ fn execute_trace(mut h: Harness, name: &str, trace_text: &str) -> TraceResult {
     TraceResult { name: name.to_string(), steps: executed, error, vm_steps, renders, patch_ops }
 }
 
-/// Finds `*.trace.jsonl` next to the app and in `<app_dir>/tests/`.
-fn discover_traces(app_file: &Path) -> Vec<PathBuf> {
-    let dir = app_file.parent().unwrap_or(Path::new("."));
-    let mut found = Vec::new();
-    for folder in [dir.to_path_buf(), dir.join("tests")] {
-        if let Ok(entries) = std::fs::read_dir(&folder) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".trace.jsonl")) {
-                    found.push(p);
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = if cfg!(windows) { pattern.to_lowercase().chars().collect() } else { pattern.chars().collect() };
+    let t: Vec<char> = if cfg!(windows) { text.to_lowercase().chars().collect() } else { text.chars().collect() };
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn collect_dir_traces(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for p in children {
+        if p.is_dir() {
+            collect_dir_traces(&p, out);
+        } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".trace.jsonl")) {
+            out.push(p);
+        }
+    }
+}
+
+fn match_glob_segments(dir: &Path, segs: &[String], out: &mut Vec<PathBuf>) {
+    let Some((first, rest)) = segs.split_first() else {
+        if dir.is_file() {
+            out.push(dir.to_path_buf());
+        }
+        return;
+    };
+    if first == "**" {
+        // `**` matches zero or more directories.
+        match_glob_segments(dir, rest, out);
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for p in children {
+            if p.is_dir() {
+                match_glob_segments(&p, segs, out);
+            }
+        }
+        return;
+    }
+    if !first.contains('*') && !first.contains('?') {
+        let next = dir.join(first);
+        if rest.is_empty() {
+            if next.is_file() {
+                out.push(next);
+            }
+        } else if next.is_dir() {
+            match_glob_segments(&next, rest, out);
+        }
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for p in children {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if !wildcard_match(first, name) {
+            continue;
+        }
+        if rest.is_empty() {
+            if p.is_file() {
+                out.push(p);
+            }
+        } else if p.is_dir() {
+            match_glob_segments(&p, rest, out);
+        }
+    }
+}
+
+fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>, String> {
+    use std::path::Component;
+    let mut base = PathBuf::new();
+    let mut segs: Vec<String> = Vec::new();
+    let mut wild = false;
+    for comp in Path::new(pattern).components() {
+        let text = comp.as_os_str().to_string_lossy();
+        if !wild {
+            match comp {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => base.push(comp.as_os_str()),
+                Component::Normal(_) if text.contains('*') || text.contains('?') => {
+                    wild = true;
+                    segs.push(text.into_owned());
                 }
+                Component::Normal(_) => base.push(comp.as_os_str()),
+            }
+        } else {
+            match comp {
+                Component::CurDir => {}
+                _ => segs.push(text.into_owned()),
             }
         }
     }
+    let start = if base.as_os_str().is_empty() { Path::new(".") } else { base.as_path() };
+    let mut matches = Vec::new();
+    if start.is_dir() {
+        match_glob_segments(start, &segs, &mut matches);
+    }
+    matches.sort();
+    if matches.is_empty() {
+        return Err(format!("no trace files matched pattern {pattern:?}"));
+    }
+    Ok(matches)
+}
+
+fn expand_trace_args(raw: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    for arg in raw {
+        if arg.contains('*') || arg.contains('?') {
+            for p in expand_glob(arg)? {
+                push_unique(p);
+            }
+        } else {
+            let p = Path::new(arg);
+            if p.is_dir() {
+                let mut found = Vec::new();
+                collect_dir_traces(p, &mut found);
+                if found.is_empty() {
+                    return Err(format!("no *.trace.jsonl files found in {}", p.display()));
+                }
+                for f in found {
+                    push_unique(f);
+                }
+            } else {
+                push_unique(p.to_path_buf());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Finds `*.trace.jsonl` next to the app and recursively in `<app_dir>/tests/`.
+fn discover_traces(app_file: &Path) -> Vec<PathBuf> {
+    let dir = app_file.parent().unwrap_or(Path::new("."));
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".trace.jsonl")) {
+                found.push(p);
+            }
+        }
+    }
+    let tests_dir = dir.join("tests");
+    if tests_dir.is_dir() {
+        collect_dir_traces(&tests_dir, &mut found);
+    }
     found.sort();
+    found.dedup();
     found
 }
 
@@ -1145,11 +1304,11 @@ fn parse_cli_plugins(overrides: &[String]) -> Result<HashMap<String, FakePlugin>
     Ok(out)
 }
 
-/// CLI entry point: `tj test <app.tj> [trace.trace.jsonl ...] [--json] [--plugin name=fake:file.json]`.
+/// CLI entry point: `tj test <app.tj> [trace.trace.jsonl | dir | glob ...] [--json] [--plugin name=fake:file.json]`.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: tj test <app.tj> [trace.trace.jsonl ...] [--json] [--plugin name=fake:file.json]";
+    let usage = "usage: tj test <app.tj> [trace.trace.jsonl | dir | glob ...] [--json] [--plugin name=fake:file.json]";
     let mut app_file: Option<PathBuf> = None;
-    let mut traces: Vec<PathBuf> = Vec::new();
+    let mut trace_args: Vec<String> = Vec::new();
     let mut as_json = false;
     let mut plugin_overrides: Vec<String> = Vec::new();
     let mut it = args.iter();
@@ -1162,7 +1321,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 if app_file.is_none() {
                     app_file = Some(PathBuf::from(path));
                 } else {
-                    traces.push(PathBuf::from(path));
+                    trace_args.push(path.to_string());
                 }
             }
         }
@@ -1174,12 +1333,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let name = app_file.display().to_string();
         return Err(errs.iter().map(|d| d.render(&name, &source)).collect::<Vec<_>>().join("\n\n"));
     }
-    if traces.is_empty() {
-        traces = discover_traces(&app_file);
-        if traces.is_empty() {
+    let traces = if trace_args.is_empty() {
+        let found = discover_traces(&app_file);
+        if found.is_empty() {
             return Err(format!("no *.trace.jsonl files found next to {} (or in its tests/ folder); pass trace files explicitly or record one with `tj mcp` record_trace", app_file.display()));
         }
-    }
+        found
+    } else {
+        expand_trace_args(&trace_args)?
+    };
     let cli_plugins = parse_cli_plugins(&plugin_overrides)?;
     let app_dir = app_file.parent().unwrap_or(Path::new("."));
     let mut results = Vec::new();
@@ -1506,5 +1668,53 @@ function App() {
 "##;
         let r = run_trace(Path::new("."), app, "overlay.trace.jsonl", trace, HashMap::new());
         assert!(r.passed(), "overlay trace failed: {:?}", r.error);
+    }
+
+    #[test]
+    fn expand_trace_args_supports_files_dirs_globs_and_dedups() {
+        let base = std::env::temp_dir().join(format!("tj-glob-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::create_dir_all(base.join("empty")).unwrap();
+        let a = base.join("a.trace.jsonl");
+        let b = base.join("b.trace.jsonl");
+        let c = base.join("sub").join("c.trace.jsonl");
+        let ignore = base.join("notes.txt");
+        for f in [&a, &b, &c, &ignore] {
+            std::fs::write(f, "").unwrap();
+        }
+
+        // Plain file + dedup.
+        let plain = expand_trace_args(&[a.to_string_lossy().into(), a.to_string_lossy().into()]).unwrap();
+        assert_eq!(plain, vec![a.clone()]);
+
+        // Directory expands recursively and ignores non-trace files.
+        let dir_res = expand_trace_args(&[base.to_string_lossy().into()]).unwrap();
+        assert_eq!(dir_res, vec![a.clone(), b.clone(), c.clone()]);
+
+        // Single-level `*` glob.
+        let star = expand_trace_args(&[format!("{}/*.trace.jsonl", base.display())]).unwrap();
+        assert_eq!(star, vec![a.clone(), b.clone()]);
+
+        // Recursive `**` glob.
+        let dstar = expand_trace_args(&[format!("{}/**/*.trace.jsonl", base.display())]).unwrap();
+        assert_eq!(dstar, vec![a.clone(), b.clone(), c.clone()]);
+
+        // `?` single-char wildcard.
+        let qmark = expand_trace_args(&[format!("{}/?.trace.jsonl", base.display())]).unwrap();
+        assert_eq!(qmark, vec![a.clone(), b.clone()]);
+
+        // Backslash separator on Windows works seamlessly.
+        #[cfg(windows)]
+        {
+            let bs = expand_trace_args(&[format!("{}\\*.trace.jsonl", base.display())]).unwrap();
+            assert_eq!(bs, vec![a.clone(), b.clone()]);
+        }
+
+        // Empty directory & unmatched glob return clear errors.
+        assert!(expand_trace_args(&[base.join("empty").to_string_lossy().into()]).unwrap_err().contains("no *.trace.jsonl files found"));
+        assert!(expand_trace_args(&[format!("{}/*.nope.jsonl", base.display())]).unwrap_err().contains("no trace files matched"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
