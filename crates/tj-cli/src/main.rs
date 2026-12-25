@@ -24,6 +24,7 @@ mod plugin_server;
 mod plugins;
 mod messages;
 mod privacy;
+mod proxy;
 mod registry;
 mod remotes;
 mod retro;
@@ -86,6 +87,9 @@ USAGE:
   tj eval  <file.tj|file.tjb> <fn> [--args <json-array> | --stdin | <json-arg>...] [--now <ms>] [--seed <n>]
                                  call a top-level function synchronously in a stateless runtime and print JSON
   tj serve <app.tj> [options]    run the backend: objects, timers, HTTP API, realtime events
+  tj proxy <shards.json> [--host <addr>] [--port <n>]
+                                 stateless edge router for sharded `tj serve` instances (prefix & hash
+                                 routing plus multi-shard `/api/events` SSE multiplexing)
   tj dev   <app.tj> [options]    serve + the web host with live reload
   tj review <app.tj> [--locale <tag>]... [--pseudo] [--width <n>] [--height <n>]
   tj review [--target <url>] [--golden <file.png> [--update-golden] [--threshold <pct>] [--diff <out.png>]]
@@ -166,6 +170,8 @@ ENVIRONMENT (tj serve):
                   the audit log's key (made on first start; default: audit.key in the data
                   folder). Keep it apart from the data, and back it up
   TJ_AUDIT_DAYS   days of audit log kept (default 365)
+  TJ_SQLITE_WAL_AUTOCHECKPOINT
+                  SQLite WAL auto-checkpoint page count (set 0 when running Litestream)
   TJ_REGISTRY     registry base URL or local directory for `tj add` / `search` / `info` (default: official index URL)
 ";
 
@@ -347,6 +353,15 @@ fn main() -> ExitCode {
     }
     if raw.get(1).map(String::as_str) == Some("build") {
         return match build::run(&raw[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw.get(1).map(String::as_str) == Some("proxy") {
+        return match proxy::run(&raw[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");

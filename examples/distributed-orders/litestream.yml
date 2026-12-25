@@ -1,0 +1,15 @@
+# Continuous SQLite WAL replication for one TinyJump shard.
+# Run `tj serve` with:
+#   TJ_SQLITE_WAL_AUTOCHECKPOINT=0
+#   TJ_KEY_FILE=/keys/app.key            # keep <TJ_KEY_FILE>.own/ separate from S3 backups
+#                                        # so `tj privacy erase` crypto-shreds historical WAL copies!
+
+dbs:
+  - path: /data/records.db
+    replicas:
+      - type: s3
+        bucket: my-tinyjump-backups
+        path: shards/eu-01/records.db
+        region: eu-central-1
+        sync-interval: 1s
+        retention: 720h

@@ -332,6 +332,11 @@ pub fn is_loopback(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+#[cfg(test)]
+pub(crate) fn handle_for_test(req: Request, front: &Front) {
+    handle(req, front);
+}
+
 pub fn serve(addr: &str, front: Front) -> Result<(), String> {
     let server = Server::http(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     let active = Arc::new(AtomicUsize::new(0));

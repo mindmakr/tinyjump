@@ -4,14 +4,33 @@
 //! through the same durable outbox, `Idempotency-Key` once-only calls, and resumable
 //! `/api/events` SSE change streams that devices use, authenticated with API keys.
 //!
+//! Each class may point to a single server (legacy form), a prefix-sharded map (for tenant
+//! or regional residency routing), or a Jump Consistent Hash ring:
+//!
 //!   remotes.json:
 //!   {
-//!     "Stock": { "url": "https://inventory.example.com", "keyEnv": "INVENTORY_API_KEY" }
+//!     "Stock": { "url": "https://inventory.example.com", "keyEnv": "INVENTORY_API_KEY" },
+//!     "Order": {
+//!       "strategy": "prefix",
+//!       "routes": {
+//!         "eu:": { "url": "https://eu.example.com", "keyEnv": "EU_API_KEY" },
+//!         "ksa:": { "url": "https://ksa.example.com", "keyEnv": "KSA_API_KEY" }
+//!       },
+//!       "default": { "url": "https://global.example.com", "keyEnv": "GLOBAL_API_KEY" }
+//!     },
+//!     "Session": {
+//!       "strategy": "hash",
+//!       "shards": [
+//!         { "url": "https://s0.example.com", "keyEnv": "SHARD_API_KEY" },
+//!         { "url": "https://s1.example.com", "keyEnv": "SHARD_API_KEY" }
+//!       ]
+//!     }
 //!   }
 
 use crate::engine::{netloc_allowed, public_only, FETCH_ALLOW_ENV};
-use serde_json::Value as Json;
-use std::collections::{BTreeMap, HashMap};
+use ring::digest::{digest, SHA256};
+use serde_json::{Map, Value as Json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,7 +45,29 @@ const RECONNECT_MIN: Duration = if cfg!(test) { Duration::from_millis(50) } else
 const RECONNECT_MAX: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(30) };
 const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
 
-/// One remote tinyjump server endpoint configured in `remotes.json`.
+/// Lamping–Veach Jump Consistent Hash: deterministic, zero-state, minimal-remapping shard picker.
+pub fn jump_consistent_hash(mut key: u64, num_buckets: usize) -> usize {
+    if num_buckets <= 1 {
+        return 0;
+    }
+    let mut b: i64 = -1;
+    let mut j: i64 = 0;
+    while j < num_buckets as i64 {
+        b = j;
+        key = key.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(1);
+        j = ((b + 1) as f64 * (f64::from(1u32 << 31) / (((key >> 33) + 1) as f64))) as i64;
+    }
+    b.max(0) as usize
+}
+
+/// Deterministic 64-bit hash of an object ID for Jump Consistent Hash routing.
+pub fn hash_key_u64(id: &str) -> u64 {
+    let h = digest(&SHA256, id.as_bytes());
+    let b = h.as_ref();
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// One remote tinyjump server endpoint configured in `remotes.json` or `shards.json`.
 #[derive(Clone, Debug)]
 pub struct RemoteTarget {
     pub url: String,
@@ -34,10 +75,211 @@ pub struct RemoteTarget {
     pub api_key: Option<String>,
 }
 
-/// All remote `@server` classes configured for an app.
+impl RemoteTarget {
+    pub fn dedup_key(&self) -> (String, Option<String>) {
+        (self.url.clone(), self.key_env.clone())
+    }
+}
+
+/// Routing rule for a single class: single server, prefix map, or Jump Consistent Hash ring.
+#[derive(Clone, Debug)]
+pub enum ShardRule {
+    Single(Arc<RemoteTarget>),
+    /// `routes` is sorted by descending prefix length for longest-prefix matching.
+    Prefix {
+        routes: Vec<(String, Arc<RemoteTarget>)>,
+        default: Option<Arc<RemoteTarget>>,
+    },
+    Hash {
+        shards: Vec<Arc<RemoteTarget>>,
+    },
+}
+
+impl ShardRule {
+    pub fn parse(
+        cfg: &Json,
+        label: &str,
+        require_env: bool,
+        private_fetch: bool,
+        fetch_allow: &[String],
+        shared: &mut HashMap<(String, Option<String>), Arc<RemoteTarget>>,
+    ) -> Result<ShardRule, String> {
+        let map = cfg.as_object().ok_or_else(|| format!("{label}: entry must be a JSON object"))?;
+        match map.get("strategy") {
+            None => {
+                let target = parse_target(map, label, require_env, private_fetch, fetch_allow, shared)?;
+                Ok(ShardRule::Single(target))
+            }
+            Some(Json::String(s)) if s == "prefix" => {
+                let routes_obj = map
+                    .get("routes")
+                    .and_then(Json::as_object)
+                    .ok_or_else(|| format!("{label}: strategy \"prefix\" needs a \"routes\" object"))?;
+                if routes_obj.is_empty() {
+                    return Err(format!("{label}: \"routes\" must contain at least one prefix"));
+                }
+                let mut routes = Vec::with_capacity(routes_obj.len());
+                for (prefix, target_json) in routes_obj {
+                    if prefix.is_empty() || prefix.contains('*') || prefix.contains('/') {
+                        return Err(format!("{label}: invalid route prefix {prefix:?} (must be non-empty and must not contain '*' or '/')"));
+                    }
+                    let tmap = target_json
+                        .as_object()
+                        .ok_or_else(|| format!("{label}: route {prefix:?} must be a JSON object"))?;
+                    let target = parse_target(tmap, &format!("{label}.routes[{prefix:?}]"), require_env, private_fetch, fetch_allow, shared)?;
+                    routes.push((prefix.clone(), target));
+                }
+                // Longest prefix wins so e.g. "eu:de:" beats "eu:".
+                routes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+                let default = match map.get("default") {
+                    None | Some(Json::Null) => None,
+                    Some(d) => {
+                        let dmap = d.as_object().ok_or_else(|| format!("{label}: \"default\" must be a JSON object"))?;
+                        Some(parse_target(dmap, &format!("{label}.default"), require_env, private_fetch, fetch_allow, shared)?)
+                    }
+                };
+                Ok(ShardRule::Prefix { routes, default })
+            }
+            Some(Json::String(s)) if s == "hash" => {
+                let arr = map
+                    .get("shards")
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| format!("{label}: strategy \"hash\" needs a \"shards\" array"))?;
+                if arr.is_empty() {
+                    return Err(format!("{label}: \"shards\" must contain at least one target"));
+                }
+                let mut shards = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let imap = item
+                        .as_object()
+                        .ok_or_else(|| format!("{label}: shards[{idx}] must be a JSON object"))?;
+                    let target = parse_target(imap, &format!("{label}.shards[{idx}]"), require_env, private_fetch, fetch_allow, shared)?;
+                    shards.push(target);
+                }
+                Ok(ShardRule::Hash { shards })
+            }
+            Some(other) => Err(format!("{label}: unknown strategy {other}; use \"prefix\" or \"hash\" (or omit for single target)")),
+        }
+    }
+
+    pub fn resolve(&self, id: &str) -> Option<&Arc<RemoteTarget>> {
+        self.resolve_label(id).map(|(_, t)| t)
+    }
+
+    /// Resolves `id` to `(non_secret_shard_label, target)`.
+    pub fn resolve_label(&self, id: &str) -> Option<(String, &Arc<RemoteTarget>)> {
+        match self {
+            ShardRule::Single(t) => Some(("single".to_string(), t)),
+            ShardRule::Prefix { routes, default } => {
+                for (prefix, t) in routes {
+                    if id.starts_with(prefix) {
+                        return Some((format!("prefix:{prefix}"), t));
+                    }
+                }
+                default.as_ref().map(|t| ("default".to_string(), t))
+            }
+            ShardRule::Hash { shards } => {
+                let idx = jump_consistent_hash(hash_key_u64(id), shards.len());
+                shards.get(idx).map(|t| (format!("hash:{idx}"), t))
+            }
+        }
+    }
+
+    /// Returns all unique targets that may hold objects matching `id_pattern` (exact id or `prefix*`).
+    pub fn targets_for_subscription(&self, id_pattern: &str) -> Vec<Arc<RemoteTarget>> {
+        let Some(prefix) = id_pattern.strip_suffix('*') else {
+            return self.resolve(id_pattern).cloned().into_iter().collect();
+        };
+        match self {
+            ShardRule::Single(t) => vec![t.clone()],
+            ShardRule::Hash { shards } => dedup_targets(shards.iter().cloned()),
+            ShardRule::Prefix { routes, default } => {
+                let mut matched = Vec::new();
+                let mut strictly_covered = false;
+                for (route_prefix, t) in routes {
+                    if prefix.starts_with(route_prefix) {
+                        matched.push(t.clone());
+                        strictly_covered = true;
+                        break;
+                    }
+                    if route_prefix.starts_with(prefix) {
+                        matched.push(t.clone());
+                    }
+                }
+                if !strictly_covered {
+                    if let Some(d) = default {
+                        matched.push(d.clone());
+                    }
+                }
+                dedup_targets(matched)
+            }
+        }
+    }
+
+    pub fn all_targets(&self) -> Vec<Arc<RemoteTarget>> {
+        match self {
+            ShardRule::Single(t) => vec![t.clone()],
+            ShardRule::Prefix { routes, default } => {
+                let iter = routes.iter().map(|(_, t)| t.clone()).chain(default.clone());
+                dedup_targets(iter)
+            }
+            ShardRule::Hash { shards } => dedup_targets(shards.iter().cloned()),
+        }
+    }
+}
+
+pub fn dedup_targets<I: IntoIterator<Item = Arc<RemoteTarget>>>(iter: I) -> Vec<Arc<RemoteTarget>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for t in iter {
+        if seen.insert(t.dedup_key()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+pub fn parse_target(
+    map: &Map<String, Json>,
+    label: &str,
+    require_env: bool,
+    private_fetch: bool,
+    fetch_allow: &[String],
+    shared: &mut HashMap<(String, Option<String>), Arc<RemoteTarget>>,
+) -> Result<Arc<RemoteTarget>, String> {
+    if map.contains_key("key") || map.contains_key("token") || map.contains_key("apiKey") {
+        return Err(format!("{label}: must not store raw keys in JSON; use \"keyEnv\" naming an environment variable"));
+    }
+    let raw_url = map
+        .get("url")
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{label}: needs a string \"url\""))?;
+    let url = validate_remote_url(raw_url, private_fetch, fetch_allow)
+        .map_err(|e| format!("{label} \"url\": {e}"))?;
+    let key_env = match map.get("keyEnv") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => return Err(format!("{label}: \"keyEnv\" must be a non-empty environment variable name")),
+    };
+    let api_key = match (&key_env, require_env) {
+        (Some(var), true) => {
+            let v = std::env::var(var).ok().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                format!("{label}: requires environment variable {var} (API key for {url})")
+            })?;
+            Some(v.trim().to_string())
+        }
+        _ => None,
+    };
+    Ok(shared
+        .entry((url.clone(), key_env.clone()))
+        .or_insert_with(|| Arc::new(RemoteTarget { url, key_env, api_key }))
+        .clone())
+}
+
+/// All remote `@server` classes configured for an app (single-target or sharded).
 #[derive(Clone, Default, Debug)]
 pub struct Remotes {
-    by_class: HashMap<String, Arc<RemoteTarget>>,
+    by_class: HashMap<String, ShardRule>,
 }
 
 impl Remotes {
@@ -56,7 +298,7 @@ impl Remotes {
 
     pub fn parse(text: &str, label: &str, program: &Program, require_env: bool, private_fetch: bool, fetch_allow: &[String]) -> Result<Remotes, String> {
         let root: Json = serde_json::from_str(text).map_err(|e| format!("{label} is not valid JSON: {e}"))?;
-        let obj = root.as_object().ok_or_else(|| format!("{label} must be a JSON object mapping @server class names to {{ \"url\", \"keyEnv\" }}"))?;
+        let obj = root.as_object().ok_or_else(|| format!("{label} must be a JSON object mapping @server class names to target or shard rules"))?;
         let mut by_class = HashMap::new();
         let mut shared: HashMap<(String, Option<String>), Arc<RemoteTarget>> = HashMap::new();
         for (class, cfg) in obj {
@@ -66,35 +308,8 @@ impl Remotes {
             if !program.objects[cid as usize].server {
                 return Err(format!("{label}: {class:?} must be declared with @server to be a remote replica"));
             }
-            let map = cfg.as_object().ok_or_else(|| format!("{label}: entry for {class:?} must be a JSON object"))?;
-            if map.contains_key("key") || map.contains_key("token") || map.contains_key("apiKey") {
-                return Err(format!("{label}: {class:?} must not store raw keys in remotes.json; use \"keyEnv\" naming an environment variable"));
-            }
-            let raw_url = map
-                .get("url")
-                .and_then(Json::as_str)
-                .ok_or_else(|| format!("{label}: {class:?} needs a string \"url\""))?;
-            let url = validate_remote_url(raw_url, private_fetch, fetch_allow)
-                .map_err(|e| format!("{label}: {class:?} \"url\": {e}"))?;
-            let key_env = match map.get("keyEnv") {
-                None | Some(Json::Null) => None,
-                Some(Json::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                _ => return Err(format!("{label}: {class:?} \"keyEnv\" must be a non-empty environment variable name")),
-            };
-            let api_key = match (&key_env, require_env) {
-                (Some(var), true) => {
-                    let v = std::env::var(var).ok().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
-                        format!("{label}: {class:?} requires environment variable {var} (API key for {url})")
-                    })?;
-                    Some(v.trim().to_string())
-                }
-                _ => None,
-            };
-            let target = shared
-                .entry((url.clone(), key_env.clone()))
-                .or_insert_with(|| Arc::new(RemoteTarget { url, key_env, api_key }))
-                .clone();
-            by_class.insert(class.clone(), target);
+            let rule = ShardRule::parse(cfg, &format!("{label}: {class:?}"), require_env, private_fetch, fetch_allow, &mut shared)?;
+            by_class.insert(class.clone(), rule);
         }
         Ok(Remotes { by_class })
     }
@@ -103,7 +318,7 @@ impl Remotes {
     pub fn from_targets(entries: Vec<(String, RemoteTarget)>) -> Remotes {
         let mut by_class = HashMap::new();
         for (c, t) in entries {
-            by_class.insert(c, Arc::new(t));
+            by_class.insert(c, ShardRule::Single(Arc::new(t)));
         }
         Remotes { by_class }
     }
@@ -119,16 +334,37 @@ impl Remotes {
     }
 
     pub fn target_for_object(&self, object: &str) -> Option<&Arc<RemoteTarget>> {
-        let class = object.split('/').next()?;
-        self.by_class.get(class)
+        let (class, id) = object.split_once('/')?;
+        self.by_class.get(class)?.resolve(id)
     }
 
-    /// Maps each remote class name to its network `Destination` for `@pii` flow & compliance checks.
-    pub fn destinations(&self) -> HashMap<String, tj_core::Destination> {
-        self.by_class.iter().map(|(c, t)| (c.clone(), url_destination(&t.url))).collect()
+    /// Returns all unique targets responsible for `object` (exact `Class/id`, `Class/*`, or `Class/prefix*`).
+    pub fn targets_for_subscription(&self, object: &str) -> Vec<Arc<RemoteTarget>> {
+        let Some((class, id_pattern)) = object.split_once('/') else {
+            return Vec::new();
+        };
+        let Some(rule) = self.by_class.get(class) else {
+            return Vec::new();
+        };
+        rule.targets_for_subscription(id_pattern)
     }
 
-    /// Executes one durable outbox `Effect::Call` against the remote server owning `object`.
+    /// Maps each remote class name to all unique network `Destination`s across its shards
+    /// for `@pii` flow & compliance checks.
+    pub fn destinations(&self) -> HashMap<String, Vec<tj_core::Destination>> {
+        self.by_class
+            .iter()
+            .map(|(c, rule)| {
+                let mut set = BTreeSet::new();
+                for t in rule.all_targets() {
+                    set.insert(url_destination(&t.url));
+                }
+                (c.clone(), set.into_iter().collect())
+            })
+            .collect()
+    }
+
+    /// Executes one durable outbox `Effect::Call` against the remote shard owning `object`.
     /// Returns `Ok(result)` on HTTP 200, `Err((msg, field, false))` on permanent 4xx refusal,
     /// or `Err((msg, None, true))` (`unreachable = true`) on 5xx / transport errors so the
     /// outbox retries with the same `Idempotency-Key`.
@@ -136,7 +372,10 @@ impl Remotes {
         let Some((class, id)) = object.split_once('/') else {
             return Err((format!("invalid remote object {object:?}"), None, false));
         };
-        let Some(target) = self.by_class.get(class) else {
+        let Some(target) = self.target_for_object(object) else {
+            if self.by_class.contains_key(class) {
+                return Err((format!("no shard route configured for {object:?}"), None, false));
+            }
             return Err(("server objects live here; there is no server to call".into(), None, false));
         };
         let url = format!("{}/api/{}/{}/{}", target.url, percent_encode(class), percent_encode(id), percent_encode(method));
@@ -342,11 +581,19 @@ impl RemoteHub {
         }
     }
 
-    /// Registers a subscription (`Class/id` or `Class/*` at `seq`) emitted by `Output::Subscribe`.
+    /// Registers a subscription (`Class/id`, `Class/*`, or `Class/prefix*` at `seq`) emitted by
+    /// `Output::Subscribe` on every remote shard responsible for matching objects.
     pub fn subscribe(&self, object: String, seq: u64) {
-        let Some(target) = self.remotes.target_for_object(&object).cloned() else {
+        let targets = self.remotes.targets_for_subscription(&object);
+        if targets.is_empty() {
             return;
-        };
+        }
+        for target in targets {
+            self.subscribe_target(target, object.clone(), seq);
+        }
+    }
+
+    fn subscribe_target(&self, target: Arc<RemoteTarget>, object: String, seq: u64) {
         let key = format!("{}|{}", target.url, target.key_env.as_deref().unwrap_or(""));
         let mut map = match self.streams.lock() {
             Ok(m) => m,
@@ -686,7 +933,7 @@ object LocalOnly { x: number = 0 }
         let ok = Remotes::parse(r#"{"Stock":{"url":"https://api.example.com/","keyEnv":"MY_KEY"}}"#, "remotes.json", &prog, false, false, &["api.example.com".into()]).unwrap();
         assert_eq!(ok.classes(), vec!["Stock"]);
         assert_eq!(ok.target_for_object("Stock/s1").unwrap().url, "https://api.example.com");
-        assert_eq!(ok.destinations().get("Stock"), Some(&tj_core::Destination::Host("api.example.com".into())));
+        assert_eq!(ok.destinations().get("Stock"), Some(&vec![tj_core::Destination::Host("api.example.com".into())]));
 
         // C-050.5: Class/* deduplicates per-instance subscriptions and prunes existing ones.
         let mut subs = BTreeMap::new();
@@ -708,5 +955,101 @@ object LocalOnly { x: number = 0 }
         assert_eq!(topic_subs.keys().cloned().collect::<Vec<_>>(), vec!["Stock/eu:*", "Stock/us:*"]);
         assert!(register_subscription(&mut topic_subs, "Stock/*".into(), 0));
         assert_eq!(topic_subs.keys().cloned().collect::<Vec<_>>(), vec!["Stock/*"]);
+    }
+
+    #[test]
+    fn sharded_remotes_prefix_and_hash_route_and_fan_out() {
+        let prog = tj_core::compile(
+            r#"
+@server object Order { total: number = 0 }
+@server object Session { user: string = "" }
+"#,
+        )
+        .unwrap();
+        let cfg = r#"{
+          "Order": {
+            "strategy": "prefix",
+            "routes": {
+              "eu:": { "url": "https://eu.example.com", "keyEnv": "EU_KEY" },
+              "eu:de:": { "url": "https://de.example.com", "keyEnv": "DE_KEY" },
+              "ksa:": { "url": "https://ksa.example.com", "keyEnv": "KSA_KEY" }
+            },
+            "default": { "url": "https://global.example.com" }
+          },
+          "Session": {
+            "strategy": "hash",
+            "shards": [
+              { "url": "https://s0.example.com" },
+              { "url": "https://s1.example.com" },
+              { "url": "https://s2.example.com" }
+            ]
+          }
+        }"#;
+        let remotes = Remotes::parse(cfg, "remotes.json", &prog, false, false, &[]).unwrap();
+
+        // Longest prefix wins, with fallback to default.
+        assert_eq!(remotes.target_for_object("Order/eu:de:1").unwrap().url, "https://de.example.com");
+        assert_eq!(remotes.target_for_object("Order/eu:fr:1").unwrap().url, "https://eu.example.com");
+        assert_eq!(remotes.target_for_object("Order/ksa:1").unwrap().url, "https://ksa.example.com");
+        assert_eq!(remotes.target_for_object("Order/us:1").unwrap().url, "https://global.example.com");
+
+        // Wildcard subscription fan-out: `eu:*` is strictly covered by `eu:` + `eu:de:`,
+        // so `default` (`global`) is not hit; `e*` is not strictly covered so `default` is included.
+        let mut eu_urls: Vec<String> = remotes.targets_for_subscription("Order/eu:*").into_iter().map(|t| t.url.clone()).collect();
+        eu_urls.sort();
+        assert_eq!(eu_urls, vec!["https://de.example.com", "https://eu.example.com"]);
+        let mut e_urls: Vec<String> = remotes.targets_for_subscription("Order/e*").into_iter().map(|t| t.url.clone()).collect();
+        e_urls.sort();
+        assert_eq!(e_urls, vec!["https://de.example.com", "https://eu.example.com", "https://global.example.com"]);
+        let de_urls: Vec<String> = remotes.targets_for_subscription("Order/eu:de:*").into_iter().map(|t| t.url.clone()).collect();
+        assert_eq!(de_urls, vec!["https://de.example.com"]);
+        let all_urls: Vec<String> = remotes.targets_for_subscription("Order/*").into_iter().map(|t| t.url.clone()).collect();
+        assert_eq!(all_urls.len(), 4);
+
+        // Compliance destinations capture EVERY shard host for the class.
+        assert_eq!(
+            remotes.destinations().get("Order"),
+            Some(&vec![
+                tj_core::Destination::Host("de.example.com".into()),
+                tj_core::Destination::Host("eu.example.com".into()),
+                tj_core::Destination::Host("global.example.com".into()),
+                tj_core::Destination::Host("ksa.example.com".into()),
+            ])
+        );
+
+        // Missing default returns None for unmatched prefix.
+        let no_default = Remotes::parse(
+            r#"{"Order":{"strategy":"prefix","routes":{"eu:":{"url":"https://eu.example.com"}}}}"#,
+            "remotes.json",
+            &prog,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(no_default.target_for_object("Order/us:1").is_none());
+
+        // Jump Consistent Hash is deterministic and spreads across all 3 shards.
+        let mut counts = [0usize; 3];
+        for i in 0..300 {
+            let id = format!("sess-{i}");
+            let b1 = jump_consistent_hash(hash_key_u64(&id), 3);
+            let b2 = jump_consistent_hash(hash_key_u64(&id), 3);
+            assert_eq!(b1, b2);
+            counts[b1] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 50), "uneven distribution: {counts:?}");
+        assert_eq!(remotes.targets_for_subscription("Session/*").len(), 3);
+
+        // Raw secret inside nested shard target is rejected.
+        let bad = Remotes::parse(
+            r#"{"Order":{"strategy":"prefix","routes":{"eu:":{"url":"https://eu.example.com","apiKey":"secret"}}}}"#,
+            "remotes.json",
+            &prog,
+            false,
+            false,
+            &[],
+        );
+        assert!(bad.unwrap_err().contains("keyEnv"));
     }
 }

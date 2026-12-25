@@ -1,0 +1,25 @@
+{
+  "presignPut": [
+    {
+      "url": "https://r2.example.com/receipts/eu/inv.pdf?X-Amz-Expires=300",
+      "method": "PUT",
+      "expiresIn": 300
+    }
+  ],
+  "head": [
+    {
+      "key": "receipts/eu/inv.pdf",
+      "size": 4096,
+      "contentType": "application/pdf",
+      "etag": "deadbeef1234",
+      "lastModified": "2026-12-25T12:00:00Z"
+    }
+  ],
+  "presignGet": [
+    {
+      "url": "https://r2.example.com/receipts/eu/inv.pdf?X-Amz-Expires=300",
+      "method": "GET",
+      "expiresIn": 300
+    }
+  ]
+}

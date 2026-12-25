@@ -1,0 +1,145 @@
+// Distributed orders example: sharded TinyJump actors + companion Postgres (pgvector) & S3/R2 blobs.
+//
+// - Operational state stays in SQLite (`records.db`), physically sharded by region (`eu:`, `ksa:`)
+//   via `tj proxy shards.json` (or server-to-server `remotes.json`).
+// - Large attachments live in S3/R2 via `tj:blob`; only keys and SHA-256 hashes stay in Order objects.
+// - Cross-region search and semantic RAG live in PostgreSQL (`pgvector`) via `tj:postgres`.
+//
+//   cargo tj check examples/distributed-orders/app.tj --privacy --access --min-trust official
+//   cargo tj test examples/distributed-orders/app.tj
+//   cargo tj dev examples/distributed-orders/app.tj --plugin postgres=fake:examples/distributed-orders/fake-postgres.json --plugin blob=fake:examples/distributed-orders/fake-blob.json
+
+import { queryObjects, vectorSearch } from "tj:postgres"
+import { presignPut, presignGet, head } from "tj:blob"
+
+const lawfulBasis = { account: "contract" }
+
+type OrderHit = {
+  object_key: string,
+  region: string,
+  amount_cents: number,
+}
+
+type DocHit = {
+  id: string,
+  score: number,
+  title: string,
+}
+
+// Per-person PII stays on Customer (keyed by caller.id, @read("owner")) so crypto-shredding
+// and `tj privacy erase` render historical Litestream WAL backups unreadable automatically.
+@server @read("owner") @retain("2y") object Customer {
+  @pii("contact", "account") email: string = ""
+
+  @allow("owner") save(email: string) {
+    const clean = email === null ? "" : email.trim()
+    check(clean !== "" && clean.includes("@"), "email", "Enter a valid email address")
+    this.email = clean
+  }
+}
+
+// Sharded by ID prefix (`eu:*` -> EU shard, `ksa:*` -> KSA shard) via `shards.json` / `remotes.json`.
+// Attachments are referenced by blob key + SHA-256 only, keeping SQLite records well under TJ_MAX_OBJECT_BYTES.
+@server @read("signedIn", "staff", "analytics") object Order {
+  region: string = ""
+  sku: string = ""
+  amountCents: number = 0
+  attachmentKey: string = ""
+  attachmentSha256: string = ""
+  @read("staff", "self") customer: string = ""
+
+  @allow("signedIn") place(region: string, sku: string, amountCents: number) {
+    check(this.sku === "", "sku", "Order already exists")
+    const r = region === null ? "" : region.trim().toLowerCase()
+    check(r === "eu" || r === "ksa", "region", "Use region eu or ksa")
+    const s = sku === null ? "" : sku.trim()
+    check(s !== "", "sku", "Enter a SKU")
+    check(Math.floor(amountCents) === amountCents && amountCents > 0, "amountCents", "Amount must be positive cents")
+    this.region = r
+    this.sku = s
+    this.amountCents = amountCents
+    this.customer = caller.id
+  }
+
+  @allow("signedIn") async requestReceiptUpload(fileName: string): Promise<string> {
+    check(this.sku !== "", "sku", "Order does not exist")
+    check(this.customer === caller.id || caller.roles.includes("staff"), "customer", "Not your order")
+    const clean = fileName.trim().replaceAll("/", "-").replaceAll("..", "")
+    check(clean !== "", "fileName", "Enter a file name")
+    const key = `receipts/${this.region}/${clean}`
+    const signed = await presignPut(key, "application/pdf", 300)
+    this.attachmentKey = key
+    return signed.url
+  }
+
+  @allow("signedIn") async confirmReceipt(): Promise<number> {
+    check(this.attachmentKey !== "", "attachmentKey", "No receipt upload requested")
+    const meta = await head(this.attachmentKey)
+    this.attachmentSha256 = meta.etag
+    return meta.size
+  }
+
+  @allow("signedIn") async receiptDownloadUrl(): Promise<string> {
+    check(this.attachmentKey !== "", "attachmentKey", "No receipt attached")
+    check(this.customer === caller.id || caller.roles.includes("staff"), "customer", "Not your order")
+    const signed = await presignGet(this.attachmentKey, 300)
+    return signed.url
+  }
+}
+
+// Companion PostgreSQL + pgvector read facade. Callers never pass raw SQL.
+@server @read("signedIn") object SearchFacade {
+  recentHits: OrderHit[] = []
+  docHits: DocHit[] = []
+
+  @allow("staff") async findLargeOrders(region: string, minCents: number): Promise<OrderHit[]> {
+    const r = region.trim().toLowerCase()
+    check(r === "eu" || r === "ksa", "region", "Use region eu or ksa")
+    const sql =
+      "SELECT object_key, state_json->>'region' AS region, " +
+      "CAST(state_json->>'amountCents' AS BIGINT) AS amount_cents " +
+      "FROM tj_objects " +
+      "WHERE class_name = 'Order' AND NOT deleted " +
+      "AND state_json->>'region' = $1 " +
+      "AND CAST(state_json->>'amountCents' AS BIGINT) >= $2 " +
+      "ORDER BY amount_cents DESC LIMIT 20"
+    const res = await queryObjects(sql, [r, minCents])
+    this.recentHits = res.rows
+    return this.recentHits
+  }
+
+  @allow("signedIn") async searchPolicies(embedding: number[], region: string): Promise<DocHit[]> {
+    const matches = await vectorSearch(
+      "public.policy_chunks",
+      "embedding",
+      embedding,
+      5,
+      "id",
+      "metadata",
+      "metadata->>'region' = $1",
+      [region],
+    )
+    const out: DocHit[] = []
+    for (const m of matches) {
+      out.push({ id: m.id, score: m.score, title: m.metadata.title })
+    }
+    this.docHits = out
+    return this.docHits
+  }
+}
+
+function App() {
+  const facade = SearchFacade.get("main")
+  return <Scroll padding={16} gap={12}>
+    <Text size={22} weight="bold">Distributed Orders</Text>
+    <Text color="#4b5563">Regional SQLite shards via tj proxy, receipts via tj:blob, and cross-shard search + pgvector via tj:postgres.</Text>
+    <Column id="hits" gap={6}>
+      {facade.recentHits.map(h => <Row key={h.object_key} gap={8}>
+        <Text weight="bold">{h.object_key}</Text>
+        <Text>{h.region.toUpperCase()}</Text>
+        <Text>{`$${h.amount_cents / 100}`}</Text>
+      </Row>)}
+      {facade.recentHits.length === 0 && <Text color="#6b7280">No cross-shard results loaded yet.</Text>}
+    </Column>
+  </Scroll>
+}

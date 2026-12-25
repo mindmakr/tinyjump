@@ -4266,13 +4266,28 @@ object LocalOnly { x: number = 0 }
 }
 "#;
     let mut rem_dests = std::collections::HashMap::new();
-    rem_dests.insert("RemoteBilling".to_string(), tj_core::Destination::Host("billing.example.com".into()));
+    rem_dests.insert(
+        "RemoteBilling".to_string(),
+        vec![
+            tj_core::Destination::Host("billing-eu.example.com".into()),
+            tj_core::Destination::Host("billing-ksa.example.com".into()),
+        ],
+    );
     let errs = tj_core::check_remote_flows(pii_remote_bad, &rem_dests);
     assert!(!errs.is_empty(), "unrevealed @pii passed to remote stub must be caught");
     let pii_remote_ok = pii_remote_bad.replace("this.email", "reveal(this.email, \"billing\")");
     assert!(tj_core::check_remote_flows(&pii_remote_ok, &rem_dests).is_empty());
     let f = tj_core::facts_with_remotes(&pii_remote_ok, &rem_dests);
-    assert!(f.transfers.iter().any(|t| t.to == tj_core::Destination::Host("billing.example.com".into()) && t.fields.contains(&"Account.email".to_string())), "remote transfer must be recorded: {:?}", f.transfers);
+    assert!(
+        f.transfers.iter().any(|t| t.to == tj_core::Destination::Host("billing-eu.example.com".into()) && t.fields.contains(&"Account.email".to_string())),
+        "remote transfer to first shard must be recorded: {:?}",
+        f.transfers
+    );
+    assert!(
+        f.transfers.iter().any(|t| t.to == tj_core::Destination::Host("billing-ksa.example.com".into()) && t.fields.contains(&"Account.email".to_string())),
+        "remote transfer to second shard must be recorded: {:?}",
+        f.transfers
+    );
 }
 
 #[test]

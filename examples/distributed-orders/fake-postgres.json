@@ -1,0 +1,17 @@
+{
+  "queryObjects": [
+    {
+      "columns": ["object_key", "region", "amount_cents"],
+      "rows": [
+        { "object_key": "Order/eu:101", "region": "eu", "amount_cents": 24000 },
+        { "object_key": "Order/eu:102", "region": "eu", "amount_cents": 15000 }
+      ],
+      "truncated": false
+    }
+  ],
+  "vectorSearch": [
+    [
+      { "id": "pol-eu-1", "score": 0.94, "metadata": { "title": "EU 14-day withdrawal policy" } }
+    ]
+  ]
+}

@@ -35,7 +35,9 @@ pause, and send what was waiting when the server is back.
 ## Before each deploy
 
 1. **Back up.** The command for a running server is in [host protocol](host-protocol.md) (Storage); for the keys, see
-   [personal data](privacy.md) (Backups). A volume is not a backup.
+   [personal data](privacy.md) (Backups). A volume is not a backup. For continuous WAL replication (e.g. Litestream),
+   set `TJ_SQLITE_WAL_AUTOCHECKPOINT=0` and keep `<TJ_KEY_FILE>.own/` separate from the backup bucket — see
+   [scaling and distributed apps](scaling.md) (also covers multi-node sharding with `tj proxy`).
 2. **Check the new app against the one that is live:** `tj check new/app.tj --against live/app.tj`. Adding a field is safe. Renaming or
    removing one drops its stored values at the next save, and changing its type leaves old values of the wrong type. This check stops on all three.
 3. **Once, before real people use it, prove it:** save something, deploy again, and read it back.

@@ -41,7 +41,7 @@ pub fn facts(src: &str) -> Facts {
 }
 
 #[cfg(feature = "check")]
-pub fn facts_with_remotes(src: &str, remote_dests: &HashMap<String, crate::flow::Destination>) -> Facts {
+pub fn facts_with_remotes(src: &str, remote_dests: &HashMap<String, Vec<crate::flow::Destination>>) -> Facts {
     let src = &*modules::with_built_ins(src);
     let files: Vec<_> = modules::files(src).into_iter().filter(|f| !crate::i18n::is_locale_file(&f.name)).collect();
     let parsed: Vec<_> = files.iter().filter_map(|f| parse_range(src, f.start, f.end).ok()).collect();
@@ -55,7 +55,7 @@ pub fn facts_with_remotes(src: &str, remote_dests: &HashMap<String, crate::flow:
 
 /// Checks personal-data flows in `src` treating `remote_dests` (`remotes.json`) as external sinks.
 #[cfg(feature = "check")]
-pub fn check_remote_flows(src: &str, remote_dests: &HashMap<String, crate::flow::Destination>) -> Vec<Diagnostic> {
+pub fn check_remote_flows(src: &str, remote_dests: &HashMap<String, Vec<crate::flow::Destination>>) -> Vec<Diagnostic> {
     if remote_dests.is_empty() {
         return Vec::new();
     }

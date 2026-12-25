@@ -191,7 +191,7 @@ impl Pack {
         src: &str,
         program: &Program,
         server: Option<&Server>,
-        remote_dests: &std::collections::HashMap<String, tj_core::Destination>,
+        remote_dests: &std::collections::HashMap<String, Vec<tj_core::Destination>>,
         extra_transfers: &[(String, tj_core::Destination, Vec<String>)],
     ) -> Vec<(&Control, Verdict)> {
         let special_bases = self.special_bases.clone().unwrap_or_else(|| BTreeSet::from(["consent".to_string()]));

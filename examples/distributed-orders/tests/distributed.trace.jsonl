@@ -1,0 +1,37 @@
+# Deterministic trace test for examples/distributed-orders/app.tj:
+# verifies @pii isolation, webhook `analytics` role masking of "self" fields,
+# tj:blob presigned receipt upload/head/download flow, @allow gating on tj:postgres
+# relational + pgvector queries, GDPR erasure, layout, and metrics.
+{"do": "boot", "now": 1800000000000, "seed": 1, "server": true, "render": true}
+
+# Scripted answers for the out-of-process `postgres` and `blob` MCP plugins.
+{"do": "plugin", "name": "postgres", "file": "fake-postgres.json"}
+{"do": "plugin", "name": "blob", "file": "fake-blob.json"}
+
+# Customer saves @pii email on their own Customer object.
+{"do": "call", "object": "Customer/user:ana", "method": "save", "args": ["ana@example.com"], "as": "user:ana"}
+{"do": "assertInspect", "object": "Customer/user:ana", "expectContains": {"email": "•••"}}
+
+# Signed-in customer places a regional order and attaches a receipt via tj:blob.
+{"do": "call", "object": "Order/eu:101", "method": "place", "args": ["eu", "widget", 24000], "as": "user:ana"}
+{"do": "call", "object": "Order/eu:101", "method": "requestReceiptUpload", "args": ["inv.pdf"], "as": "user:ana", "expect": "https://r2.example.com/receipts/eu/inv.pdf?X-Amz-Expires=300"}
+{"do": "call", "object": "Order/eu:101", "method": "confirmReceipt", "args": [], "as": "user:ana", "expect": 4096}
+{"do": "call", "object": "Order/eu:101", "method": "receiptDownloadUrl", "args": [], "as": "user:ana", "expect": "https://r2.example.com/receipts/eu/inv.pdf?X-Amz-Expires=300"}
+
+# Outgoing webhook reader (`roles: ["analytics"]`) sees operational fields with `customer` masked.
+{"do": "get", "object": "Order/eu:101", "as": "webhook:postgres:analytics", "expectContains": {"region": "eu", "sku": "widget", "amountCents": 24000, "customer": "•••"}}
+
+# Staff-only cross-shard Postgres query refuses regular callers (403) and succeeds for staff.
+{"do": "call", "object": "SearchFacade/main", "method": "findLargeOrders", "args": ["eu", 10000], "as": "user:ana", "expectStatus": 403}
+{"do": "call", "object": "SearchFacade/main", "method": "findLargeOrders", "args": ["eu", 10000], "as": "key:ops:staff", "expectContains": [{"object_key": "Order/eu:101", "region": "eu", "amount_cents": 24000}]}
+
+# Signed-in pgvector policy search.
+{"do": "call", "object": "SearchFacade/main", "method": "searchPolicies", "args": [[0.1, 0.2, 0.3], "eu"], "as": "user:ana", "expectContains": [{"id": "pol-eu-1", "score": 0.94, "title": "EU 14-day withdrawal policy"}]}
+
+# GDPR erasure clears Customer/user:ana and blanks Order/eu:101.customer.
+{"do": "privacy", "action": "erase", "subject": "user:ana"}
+{"do": "get", "object": "Order/eu:101", "as": "key:ops:staff", "expectContains": {"customer": ""}}
+
+# Layout review and VM step ceiling.
+{"do": "assertLayout", "width": 390, "height": 844, "review": true}
+{"do": "assertMetrics", "maxVmSteps": 200000}

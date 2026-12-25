@@ -147,9 +147,10 @@ struct Checker {
     needs_of: HashMap<*const FnDecl, Vec<String>>,
     /// The consents checked in the code being followed: the method's, and its closures'.
     needs: Vec<Vec<String>>,
-    /// Remote `@server` classes configured via `remotes.json`: calling a method on them sends
-    /// arguments over HTTP to another server, so they are treated as external sinks + transfers.
-    remote_dests: HashMap<String, Destination>,
+    /// Remote `@server` classes configured via `remotes.json` (including sharded classes with
+    /// multiple target hosts): calling a method on them sends arguments over HTTP to external
+    /// servers, so they are treated as external sinks + transfers to every target destination.
+    remote_dests: HashMap<String, Vec<Destination>>,
 }
 
 /// Where personal data goes when it leaves the server.
@@ -242,9 +243,10 @@ pub fn check(files: &[(&str, &Program)]) -> Vec<Diagnostic> {
     check_with_remotes(files, &HashMap::new())
 }
 
-/// Checks the files of an app, treating methods on `remote_dests` (`remotes.json` classes)
-/// as external network sinks requiring `reveal()` and recording transfers.
-pub fn check_with_remotes(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destination>) -> Vec<Diagnostic> {
+/// Checks the files of an app, treating methods on `remote_dests` (`remotes.json` classes,
+/// including sharded multi-host classes) as external network sinks requiring `reveal()` and
+/// recording transfers to every destination.
+pub fn check_with_remotes(files: &[(&str, &Program)], remote_dests: &HashMap<String, Vec<Destination>>) -> Vec<Diagnostic> {
     analyze(files, remote_dests).map(|c| c.errors).unwrap_or_default()
 }
 
@@ -254,7 +256,7 @@ pub fn reveals_and_transfers(files: &[(&str, &Program)]) -> (Vec<Reveal>, Vec<Tr
     reveals_and_transfers_with_remotes(files, &HashMap::new())
 }
 
-pub fn reveals_and_transfers_with_remotes(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destination>) -> (Vec<Reveal>, Vec<Transfer>) {
+pub fn reveals_and_transfers_with_remotes(files: &[(&str, &Program)], remote_dests: &HashMap<String, Vec<Destination>>) -> (Vec<Reveal>, Vec<Transfer>) {
     let Some(c) = analyze(files, remote_dests) else { return Default::default() };
     // The check follows each path through the code, so one place is seen many times: one
     // entry per place (and purpose or destination), with every field it lets out.
@@ -281,7 +283,7 @@ pub fn reveals_and_transfers_with_remotes(files: &[(&str, &Program)], remote_des
     (reveals, transfers)
 }
 
-fn analyze(files: &[(&str, &Program)], remote_dests: &HashMap<String, Destination>) -> Option<Checker> {
+fn analyze(files: &[(&str, &Program)], remote_dests: &HashMap<String, Vec<Destination>>) -> Option<Checker> {
     if !files.iter().any(|(_, p)| has_pii(p)) {
         return None;
     }
@@ -1238,12 +1240,14 @@ impl Checker {
         }
         let recv = self.expr(obj, fr);
         if let Val::Handle { class, other } = &recv {
-            if let Some(to) = self.remote_dests.get(&**class).cloned() {
+            if let Some(dests) = self.remote_dests.get(&**class).filter(|d| !d.is_empty()).cloned() {
                 let what = format!("the remote server `{class}.{name}()`");
                 for a in args {
                     let v = self.expr(a, fr);
                     self.sink(&v, a.span, &what);
-                    self.transfer(&v, a.span, &to);
+                    for to in &dests {
+                        self.transfer(&v, a.span, to);
+                    }
                 }
                 return clean();
             }

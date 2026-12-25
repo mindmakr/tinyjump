@@ -98,9 +98,27 @@ const DATABASE: &str = "records.db";
 const BUSY: std::time::Duration = std::time::Duration::from_secs(10);
 /// Where the record files of versions before the database are kept once imported.
 const OLD_FILES: &str = "before-database";
+/// Optional SQLite `wal_autocheckpoint` page threshold (`0` disables auto-checkpoint for Litestream).
+pub const WAL_AUTOCHECKPOINT_ENV: &str = "TJ_SQLITE_WAL_AUTOCHECKPOINT";
+
+fn wal_autocheckpoint_from_env() -> Result<Option<u32>, String> {
+    match std::env::var(WAL_AUTOCHECKPOINT_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("{WAL_AUTOCHECKPOINT_ENV} must be a non-negative integer, got {raw:?}")),
+        _ => Ok(None),
+    }
+}
 
 impl Database {
     pub fn open(dir: &Path) -> Result<Database, String> {
+        let wal_autocheckpoint = wal_autocheckpoint_from_env()?;
+        Self::open_with_checkpoint(dir, wal_autocheckpoint)
+    }
+
+    pub(crate) fn open_with_checkpoint(dir: &Path, wal_autocheckpoint: Option<u32>) -> Result<Database, String> {
         let path = dir.join(DATABASE);
         private_dir(dir)
             .and_then(|()| private_file().append(true).create(true).open(&path))
@@ -111,8 +129,12 @@ impl Database {
             db.busy_timeout(BUSY)?;
             db.execute_batch(
                 "pragma journal_mode = wal; pragma synchronous = full; pragma secure_delete = on;
+                 pragma temp_store = memory; pragma cache_size = -16384; pragma mmap_size = 67108864;
                  create table if not exists records (key text primary key, value text not null) without rowid;",
             )?;
+            if let Some(pages) = wal_autocheckpoint {
+                db.execute_batch(&format!("pragma wal_autocheckpoint = {pages};"))?;
+            }
             Ok(db)
         };
         let db = open().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -530,6 +552,20 @@ const lawfulBasis = { booking: "contract" }
         assert_eq!(verify.load("Slot/s1").unwrap().as_deref(), Some(r#"{"title":"Cut"}"#));
         assert_eq!(verify.load("Slot/s2").unwrap().as_deref(), Some(r#"{"title":"Trim"}"#));
         assert_eq!(verify.keys("Slot/").unwrap(), ["Slot/s1", "Slot/s2"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_autocheckpoint_preserves_durability_and_secure_delete() {
+        let dir = folder("wal-ckpt");
+        let s = Database::open_with_checkpoint(&dir, Some(0)).unwrap();
+        let sync_mode: i64 = s.db.query_row("pragma synchronous", [], |r| r.get(0)).unwrap();
+        let secure_del: i64 = s.db.query_row("pragma secure_delete", [], |r| r.get(0)).unwrap();
+        let wal_auto: i64 = s.db.query_row("pragma wal_autocheckpoint", [], |r| r.get(0)).unwrap();
+        assert_eq!(sync_mode, 2, "synchronous must remain FULL");
+        assert_eq!(secure_del, 1, "secure_delete must remain ON");
+        assert_eq!(wal_auto, 0, "wal_autocheckpoint must honor Litestream override");
+        drop(s);
         let _ = fs::remove_dir_all(&dir);
     }
 }

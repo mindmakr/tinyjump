@@ -1141,7 +1141,7 @@
           </div>
           <div class="proof-item">
             <b>0 B core</b>
-            <span>Device plugins, DuckDB, WebRTC, desktop hosts &amp; 14 registry packages</span>
+            <span>Device plugins, Postgres/DuckDB/Blob, sharded <code>tj proxy</code> &amp; 16 registry packages</span>
           </div>
         </div>
       </div>
@@ -1407,7 +1407,7 @@
             <p>Package native artifacts in one command and connect cleanly to existing systems.</p>
             <ul class="feature-list">
               <li><code>tj build</code>: <code>--web</code>, standalone <code>--linux</code>, <code>--android --assemble</code>, <code>--ios --assemble</code></li>
-              <li>MCP plugins (<code>tj:ai</code>, <code>tj:agent</code>, <code>tj:duckdb</code>) &amp; <code>tj bridge openapi</code></li>
+              <li>MCP plugins (<code>tj:ai</code>, <code>tj:agent</code>, <code>tj:duckdb</code>, <code>tj:postgres</code>, <code>tj:blob</code>) &amp; <code>tj bridge openapi</code></li>
               <li>Server-to-server object replicas &amp; HMAC-signed webhooks</li>
               <li>Live <a href="https://mindmakr.github.io/tj-plugins/"><code>tj-plugins</code></a> registry: <code>tj search</code>, <code>tj add</code>, SHA-256 lockfile</li>
             </ul>
@@ -1433,7 +1433,7 @@
           </div>
           <div class="num-card">
             <b>0 B wgpu cost</b>
-            <span>Opt-in <code>tj-gfx</code> (<code>wgpu</code>), <code>gfx.js</code>, <code>tj:duckdb</code>, device plugins (<code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>), WebRTC screen sharing, Whiteboard canvas, desktop hosts, audit log, and encryption add zero bytes to non-opting-in apps.</span>
+            <span>Opt-in <code>tj-gfx</code> (<code>wgpu</code>), <code>gfx.js</code>, <code>tj:duckdb</code>, <code>tj:postgres</code>, <code>tj:blob</code>, <code>tj proxy</code> sharding, device plugins (<code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>), WebRTC screen sharing, Whiteboard canvas, desktop hosts, audit log, and encryption add zero bytes to non-opting-in apps.</span>
           </div>
           <div class="num-card">
             <b>6 native targets</b>
@@ -1963,6 +1963,24 @@
               <span class="mini-tag">No borrowed rights</span>
               <span class="mini-tag">Survives restarts</span>
               <span class="mini-tag">examples/refunds</span>
+            </div>
+          </article>
+
+          <article class="tl-item done">
+            <div class="tl-head">
+              <h3>Phase 11 · Distributed Sharding, <code>tj:postgres</code> &amp; <code>tj:blob</code> (v0.2.5)</h3>
+              <div class="tl-badges">
+                <span class="badge date">Dec 25, 2026</span>
+                <span class="badge done">Shipped</span>
+              </div>
+            </div>
+            <p>Added prefix and Jump Consistent Hash sharding to <code>remotes.json</code> with multi-destination <code>@pii</code> transfer tracking; the stateless <code>tj proxy &lt;shards.json&gt;</code> edge router with multi-shard <code>/api/events</code> SSE multiplexing; SQLite read-cache tuning and <code>TJ_SQLITE_WAL_AUTOCHECKPOINT</code> for continuous Litestream WAL backups; and the official <code>tj:postgres</code> (SQL + <code>pgvector</code> RAG) and pure-stdlib <code>tj:blob</code> (S3/R2/MinIO/GCS SigV4) plugins (16 Official packages in <code>mindmakr/tj-plugins</code>).</p>
+            <div class="tl-pills">
+              <span class="mini-tag">tj proxy</span>
+              <span class="mini-tag">tj:postgres</span>
+              <span class="mini-tag">tj:blob</span>
+              <span class="mini-tag">Litestream WAL</span>
+              <span class="mini-tag">16 Official packages</span>
             </div>
           </article>
 

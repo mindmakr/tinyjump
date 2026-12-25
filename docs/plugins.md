@@ -212,3 +212,8 @@ is told that nothing has happened yet. `examples/refunds` shows it.
     out-of-process stdio MCP server for local DuckDB or DuckDB 2.0 Quack HTTP queries and
     Parquet export, paired with an HMAC-verifying `webhooks.json` sink (0 bytes in
     `tj-core`). See `examples/duckdb-analytics`.
+13. **Companion database plugins: `tj:postgres` & `tj:blob`** (`mindmakr/tj-plugins`
+    `packages/postgres`, `packages/blob`): opt-in PostgreSQL + `pgvector` RAG MCP plugin
+    (with `JSONB` + GIN `webhooks.json` sink) and pure-stdlib S3/R2/MinIO/GCS SigV4 blob
+    storage plugin (0 bytes in `tj-core`). See `examples/distributed-orders` and
+    [docs/scaling.md](scaling.md).

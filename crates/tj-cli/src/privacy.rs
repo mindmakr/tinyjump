@@ -64,7 +64,7 @@ pub fn record(src: &str, program: &Program) -> String {
 pub fn record_with_transfers(
     src: &str,
     program: &Program,
-    remote_dests: &std::collections::HashMap<String, tj_core::Destination>,
+    remote_dests: &std::collections::HashMap<String, Vec<tj_core::Destination>>,
     extra_transfers: &[(String, tj_core::Destination, Vec<String>)],
 ) -> String {
     let facts = tj_core::facts_with_remotes(src, remote_dests);

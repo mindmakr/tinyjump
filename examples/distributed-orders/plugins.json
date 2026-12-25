@@ -1,0 +1,27 @@
+{
+  "postgres": {
+    "command": ["python3", "../../../tj-plugins/packages/postgres/mcp_server.py"],
+    "env": [
+      "POSTGRES_URL",
+      "POSTGRES_ALLOW_WRITE",
+      "POSTGRES_ALLOW_INSECURE",
+      "POSTGRES_MAX_ROWS",
+      "POSTGRES_STATEMENT_TIMEOUT_MS"
+    ],
+    "maxCallsPerHour": 600
+  },
+  "blob": {
+    "command": ["python3", "../../../tj-plugins/packages/blob/mcp_server.py"],
+    "env": [
+      "BLOB_ENDPOINT",
+      "BLOB_BUCKET",
+      "BLOB_REGION",
+      "BLOB_ACCESS_KEY_ID",
+      "BLOB_SECRET_ACCESS_KEY",
+      "BLOB_KEY_PREFIX",
+      "BLOB_MAX_BYTES",
+      "BLOB_LOCAL_DIR"
+    ],
+    "maxCallsPerHour": 1200
+  }
+}

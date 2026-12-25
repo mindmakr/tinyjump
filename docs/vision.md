@@ -349,11 +349,19 @@ Raised by the owner. To be discussed and critiqued before any work starts:
   - **Access control:** done with API keys (`docs/access-control.md`). Sign-in tokens from
     OpenID Connect providers come next.
   - **Objects on different servers and apps talking to each other (done):** a server holds
-    replicas of another server's objects (`remotes.json`) and calls them through the same
-    outbox, change streams and once-only calls that devices use, authenticated with API keys.
+    replicas of another server's objects (`remotes.json`, supporting single-server,
+    `strategy: "prefix"` residency routing, and `strategy: "hash"` Jump Consistent Hash
+    sharding) and calls them through the same outbox, change streams and once-only calls
+    that devices use, authenticated with API keys. `tj proxy <shards.json>` provides a
+    stateless edge router with multi-shard `/api/events` SSE multiplexing, and
+    `TJ_SQLITE_WAL_AUTOCHECKPOINT` enables continuous Litestream WAL backups without
+    weakening `synchronous = full` or `secure_delete = on` ([docs/scaling.md](scaling.md)).
     Webhooks (`webhooks.json`) connect systems that are not tinyjump (incoming: HMAC-signed
     `POST /webhooks/{name}` becomes a method call under `@allow` rules; outgoing: `@read` /
     `@pii`-masked change subscriptions delivered durably by HTTP with retries).
+    Official companion plugins in `mindmakr/tj-plugins` cover analytics (`tj:duckdb`),
+    relational SQL + `pgvector` RAG (`tj:postgres`), and S3-compatible blobs (`tj:blob`)
+    with 0 bytes in `tj-core`.
   - **Topics across objects and cross-object delivery (done):** `Class.all(prefix?)`
     subscribes to `Class/prefix*` streams, and `this.deliver(target, "method", ...args)`
     commits durable server messages alongside the caller's turn (`examples/collab-studio`).

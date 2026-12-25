@@ -1,0 +1,20 @@
+{
+  "default": { "url": "https://eu.orders.example.com" },
+  "web": { "url": "https://eu.orders.example.com" },
+  "classes": {
+    "Order": {
+      "strategy": "prefix",
+      "routes": {
+        "eu:": { "url": "https://eu.orders.example.com" },
+        "ksa:": { "url": "https://ksa.orders.example.com" }
+      }
+    },
+    "Customer": {
+      "strategy": "hash",
+      "shards": [
+        { "url": "https://s0.orders.example.com" },
+        { "url": "https://s1.orders.example.com" }
+      ]
+    }
+  }
+}
