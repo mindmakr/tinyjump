@@ -299,6 +299,9 @@ export async function start(opts) {
   // a token, the browser reconnects by itself from the last event id. With one, EventSource
   // cannot send it, so the page gets a one-time ticket first, and reconnects itself (a used
   // ticket cannot be reused).
+  let streamCursor = '';
+  let streamKeys = '';
+
   function connectRealtime() {
     if (events) events.close();
     events = null;
@@ -307,10 +310,13 @@ export async function start(opts) {
     let since = Infinity;
     const keys = [], seqs = [];
     replicas.forEach((seq, k) => { since = Math.min(since, seq); keys.push(k); seqs.push(seq); });
+    const keySig = keys.join('\n');
+    if (keySig !== streamKeys) { streamKeys = keySig; streamCursor = ''; }
     if (!token) {
       openStream(server + '/api/events?' + keys.map((k, i) => 'object=' + encodeURIComponent(k) + '&seq=' + seqs[i]).join('&') + '&since=' + since, keys);
       return;
     }
+    const sinceParam = streamCursor || String(since);
     fetch(server + '/api/events/ticket', { method: 'POST', headers: auth({ 'content-type': 'application/json' }), body: JSON.stringify({ objects: keys, seqs }) })
       .then((r) => {
         if (r.status === 401) tokenExpired();
@@ -319,7 +325,7 @@ export async function start(opts) {
       .then((j) => {
         if (mine !== connects) return;
         if (!j.ok) throw new Error(j.error);
-        openStream(server + '/api/events?ticket=' + encodeURIComponent(j.ok.ticket) + '&since=' + since, keys);
+        openStream(server + '/api/events?ticket=' + encodeURIComponent(j.ok.ticket) + '&since=' + encodeURIComponent(sinceParam), keys);
       })
       .catch(() => {
         if (mine !== connects) return;
@@ -340,6 +346,7 @@ export async function start(opts) {
       reconnect = setTimeout(connectRealtime, 2000);
     });
     stream.addEventListener('changed', (e) => {
+      if (e.lastEventId && e.lastEventId.indexOf('tjv1:') === 0) streamCursor = e.lastEventId;
       const d = JSON.parse(e.data);
       // A class or topic stream (`Slot/*`, `Room/studio:*`) keeps the highest change number for
       // reconnects so the stream address stays short. One added since this stream opened keeps

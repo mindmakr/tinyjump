@@ -52,6 +52,7 @@ type DocHit = {
     check(this.sku === "", "sku", "Order already exists")
     const r = region === null ? "" : region.trim().toLowerCase()
     check(r === "eu" || r === "ksa", "region", "Use region eu or ksa")
+    check(this.id.startsWith(r + ":"), "region", "Order id must start with the region prefix")
     const s = sku === null ? "" : sku.trim()
     check(s !== "", "sku", "Enter a SKU")
     check(Math.floor(amountCents) === amountCents && amountCents > 0, "amountCents", "Amount must be positive cents")
@@ -66,7 +67,7 @@ type DocHit = {
     check(this.customer === caller.id || caller.roles.includes("staff"), "customer", "Not your order")
     const clean = fileName.trim().replaceAll("/", "-").replaceAll("..", "")
     check(clean !== "", "fileName", "Enter a file name")
-    const key = `receipts/${this.region}/${this.customer}/${crypto.randomId()}-${clean}`
+    const key = `receipts/${this.region}/${this.id}/${crypto.randomId()}-${clean}`
     const signed = await presignPut(key, "application/pdf", 300)
     this.attachmentKey = key
     return signed.url
@@ -90,7 +91,7 @@ type DocHit = {
 
 // Companion PostgreSQL + pgvector read facade. Callers never pass raw SQL.
 @server @read("signedIn") object SearchFacade {
-  recentHits: OrderHit[] = []
+  @read("staff") recentHits: OrderHit[] = []
   docHits: DocHit[] = []
 
   @allow("staff") async findLargeOrders(region: string, minCents: number): Promise<OrderHit[]> {

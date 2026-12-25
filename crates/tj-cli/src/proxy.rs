@@ -172,6 +172,43 @@ impl Drop for ReaderSlot<'_> {
     }
 }
 
+struct TicketReservation<'a> {
+    state: &'a ProxyState,
+    id: String,
+    hash: String,
+    committed: bool,
+}
+
+impl TicketReservation<'_> {
+    fn commit(mut self, shards: Vec<(String, String)>) -> Result<String, (u16, String)> {
+        let mut map = self.state.tickets.lock().map_err(|_| (500, "ticket store unavailable".to_string()))?;
+        let now = Instant::now();
+        let entry = map.get_mut(&self.hash).ok_or_else(|| (500, "ticket reservation lost".to_string()))?;
+        entry.shards = shards;
+        entry.expires = now + TICKET_LIFETIME;
+        self.committed = true;
+        Ok(self.id.clone())
+    }
+}
+
+impl Drop for TicketReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut map) = self.state.tickets.lock() {
+                map.remove(&self.hash);
+            }
+        }
+    }
+}
+
+struct ActiveGuard(Arc<ProxyState>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct ProxyState {
     config: ShardsConfig,
     agent: ureq::Agent,
@@ -222,8 +259,9 @@ impl ProxyState {
         }
     }
 
-    fn store_ticket(&self, owner_ip: Option<String>, shards: Vec<(String, String)>) -> Result<String, (u16, String)> {
+    fn reserve_ticket(&self, owner_ip: Option<String>) -> Result<TicketReservation<'_>, (u16, String)> {
         let id = format!("tjp_{}", hex(&random::<32>().map_err(|e| (500, e))?));
+        let hash = sha256_hex(&id);
         let now = Instant::now();
         let mut map = self.tickets.lock().map_err(|_| (500, "ticket store unavailable".to_string()))?;
         map.retain(|_, t| t.expires > now);
@@ -236,15 +274,19 @@ impl ProxyState {
                 return Err((429, "too many pending stream tickets for this client; try again shortly".to_string()));
             }
         }
-        map.insert(sha256_hex(&id), ProxyTicket { expires: now + TICKET_LIFETIME, owner_ip, shards });
-        Ok(id)
+        map.insert(hash.clone(), ProxyTicket { expires: now + TICKET_LIFETIME, owner_ip, shards: Vec::new() });
+        Ok(TicketReservation { state: self, id, hash, committed: false })
     }
 
     fn take_ticket(&self, id: &str) -> Option<Vec<(String, String)>> {
         let now = Instant::now();
         let mut map = self.tickets.lock().ok()?;
         map.retain(|_, t| t.expires > now);
-        map.remove(&sha256_hex(id)).map(|t| t.shards)
+        let key = sha256_hex(id);
+        if map.get(&key).is_some_and(|t| t.shards.is_empty()) {
+            return None;
+        }
+        map.remove(&key).map(|t| t.shards)
     }
 }
 
@@ -315,15 +357,13 @@ fn serve_on_server(
             continue;
         }
         state.active.fetch_add(1, Ordering::Relaxed);
-        let st = state.clone();
+        let guard = ActiveGuard(state.clone());
         let stop = shutdown.clone();
         let spawned = thread::Builder::new().name("tj-proxy-conn".into()).spawn(move || {
-            handle_request(req, &st, &stop);
-            st.active.fetch_sub(1, Ordering::Relaxed);
+            let _guard = guard;
+            handle_request(req, &_guard.0, &stop);
         });
-        if spawned.is_err() {
-            state.active.fetch_sub(1, Ordering::Relaxed);
-        }
+        let _ = spawned;
     }
 }
 
@@ -385,8 +425,8 @@ fn strict_percent_decode_path(s: &str) -> Result<String, (u16, String)> {
     String::from_utf8(out).map_err(|_| (400, "invalid UTF-8 in path".into()))
 }
 
-fn query_has_ticket(query: &str) -> bool {
-    parse_query_pairs(query).iter().any(|(k, v)| k == "ticket" && !v.is_empty())
+fn query_has_ticket(query: &str) -> Result<bool, String> {
+    Ok(parse_query_pairs(query)?.iter().any(|(k, v)| k == "ticket" && !v.is_empty()))
 }
 
 fn collect_response_headers(resp: &ureq::Response) -> Vec<(String, String)> {
@@ -415,16 +455,24 @@ fn handle_request(req: Request, state: &ProxyState, shutdown: &Arc<AtomicBool>) 
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let method = req.method().clone();
 
-    if state.credentials_need_tls
-        && (req_header(&req, "Authorization").is_some()
+    if state.credentials_need_tls {
+        let has_ticket = match query_has_ticket(query) {
+            Ok(v) => v,
+            Err(msg) => {
+                let _ = req.respond(json_response(400, &json!({ "error": msg })));
+                return;
+            }
+        };
+        if req_header(&req, "Authorization").is_some()
             || seg_refs.first() == Some(&"webhooks")
-            || query_has_ticket(query))
-    {
-        let _ = req.respond(json_response(
-            403,
-            &json!({ "error": format!("refusing credentials or webhooks over plain HTTP; terminate TLS in front of tj proxy and set {TLS_TERMINATED_ENV}=1") }),
-        ));
-        return;
+            || has_ticket
+        {
+            let _ = req.respond(json_response(
+                403,
+                &json!({ "error": format!("refusing credentials or webhooks over plain HTTP; terminate TLS in front of tj proxy and set {TLS_TERMINATED_ENV}=1") }),
+            ));
+            return;
+        }
     }
 
     // 1. Operational endpoints: only `/_tj/health` is exposed on the edge router.
@@ -561,6 +609,15 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
 
     let auth_hdr = req_header(&req, "Authorization");
     let client_ip = client_ip_opt(&req, state.trust_proxy);
+    // Reserve the proxy ticket slot BEFORE calling upstream shards so a rate-limited
+    // client cannot exhaust upstream shard ticket tables with orphaned tickets.
+    let reservation = match state.reserve_ticket(client_ip.clone()) {
+        Ok(r) => r,
+        Err((status, e)) => {
+            let _ = req.respond(json_response(status, &json!({ "error": e })));
+            return;
+        }
+    };
     let mut upstream_tickets = Vec::with_capacity(by_shard.len());
     for (url, entries) in by_shard {
         let objs: Vec<String> = entries.keys().cloned().collect();
@@ -604,7 +661,7 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
         };
         upstream_tickets.push((url, t));
     }
-    match state.store_ticket(client_ip, upstream_tickets) {
+    match reservation.commit(upstream_tickets) {
         Ok(id) => {
             let _ = req.respond(json_response(200, &json!({ "ok": { "ticket": id } })));
         }
@@ -653,7 +710,13 @@ fn format_vector_cursor(seqs: &BTreeMap<String, u64>) -> String {
 type UpstreamErr = (u16, String, Vec<(String, String)>);
 
 fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<AtomicBool>) {
-    let pairs = parse_query_pairs(query);
+    let pairs = match parse_query_pairs(query) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = req.respond(json_response(400, &json!({ "error": msg })));
+            return;
+        }
+    };
     let since_raw = pairs.iter().find(|(k, _)| k == "since").map(|(_, v)| v.as_str()).unwrap_or("0");
     let since_scalar = if since_raw.starts_with(VECTOR_CURSOR_PREFIX) { "0" } else { since_raw };
     let ticket_param = pairs.iter().find(|(k, _)| k == "ticket").map(|(_, v)| v.as_str());
@@ -678,6 +741,8 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
                 let cid = shard_cursor_id(&url);
                 let s = if multi {
                     vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()).unwrap_or(0).to_string()
+                } else if let Some(seq) = vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()) {
+                    seq.to_string()
                 } else {
                     last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
                 };
@@ -742,6 +807,8 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
                 let cid = shard_cursor_id(&url);
                 let s = if multi {
                     vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()).unwrap_or(0).to_string()
+                } else if let Some(seq) = vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()) {
+                    seq.to_string()
                 } else {
                     last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
                 };
@@ -1080,18 +1147,19 @@ fn raw_response(
     resp
 }
 
-fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (percent_decode_query(k), percent_decode_query(v)),
-            None => (percent_decode_query(pair), String::new()),
-        })
-        .collect()
+fn parse_query_pairs(query: &str) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (percent_decode_query(k)?, percent_decode_query(v)?),
+            None => (percent_decode_query(pair)?, String::new()),
+        };
+        pairs.push((k, v));
+    }
+    Ok(pairs)
 }
 
-fn percent_decode_query(s: &str) -> String {
+fn percent_decode_query(s: &str) -> Result<String, String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1106,7 +1174,7 @@ fn percent_decode_query(s: &str) -> String {
         out.push(if b[i] == b'+' { b' ' } else { b[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in query parameter".to_string())
 }
 
 #[cfg(test)]
@@ -1164,14 +1232,85 @@ mod tests {
         let st = ProxyState::new(cfg, true, Vec::new(), false, false);
         let mut first = String::new();
         for i in 0..MAX_TICKETS_PER_IP {
-            let t = st.store_ticket(Some("203.0.113.1".into()), vec![("http://127.0.0.1:4701".into(), format!("u{i}"))]).unwrap();
+            let r = st.reserve_ticket(Some("203.0.113.1".into())).unwrap();
+            let t = r.commit(vec![("http://127.0.0.1:4701".into(), format!("u{i}"))]).unwrap();
             if i == 0 {
                 first = t;
             }
         }
-        let err = st.store_ticket(Some("203.0.113.1".into()), vec![("http://127.0.0.1:4701".into(), "extra".into())]).unwrap_err();
+        let err = st.reserve_ticket(Some("203.0.113.1".into())).err().unwrap();
         assert_eq!(err.0, 429);
         assert!(st.take_ticket(&first).is_some(), "live tickets must never be evicted");
+    }
+
+    #[test]
+    fn ticket_cap_rejects_before_calling_upstream_and_sse_reader_cap_and_bad_utf8_query() {
+        let upstream_calls = Arc::new(AtomicUsize::new(0));
+        let upstream_calls_c = upstream_calls.clone();
+        let up_srv = Server::http("127.0.0.1:0").unwrap();
+        let up_port = up_srv.server_addr().to_ip().unwrap().port();
+        thread::spawn(move || {
+            for req in up_srv.incoming_requests() {
+                upstream_calls_c.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(json_response(200, &json!({ "ok": { "ticket": "u_tkt" } })));
+            }
+        });
+
+        let cfg = ShardsConfig::parse(&json!({ "default": { "url": format!("http://127.0.0.1:{up_port}") } }).to_string(), "shards.json", true, &[]).unwrap();
+        let state = Arc::new(ProxyState::new(cfg.clone(), true, Vec::new(), false, true));
+
+        // 1. SSE reader capacity enforcement & drop release.
+        let slot = state.reserve_sse_readers(MAX_SSE_READERS).expect("reserve full capacity");
+        assert!(state.reserve_sse_readers(1).is_none(), "must reject beyond MAX_SSE_READERS");
+        drop(slot);
+        assert!(state.reserve_sse_readers(1).is_some(), "drop must release reader slots");
+
+        // 2. HTTP-level ticket cap rejects 33rd request BEFORE hitting upstream.
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let h = thread::spawn(move || serve_on_server(server, cfg, true, Vec::new(), false, true, stop_c));
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+
+        for _ in 0..MAX_TICKETS_PER_IP {
+            let r = agent
+                .post(&format!("{proxy_url}/api/events/ticket"))
+                .set("Content-Type", "application/json")
+                .set("X-Forwarded-For", "198.51.100.7")
+                .send_string(r#"{"objects":["Order/eu:1"]}"#)
+                .unwrap();
+            assert_eq!(r.status(), 200);
+        }
+        assert_eq!(upstream_calls.load(Ordering::SeqCst), MAX_TICKETS_PER_IP);
+        let status_429 = agent
+            .post(&format!("{proxy_url}/api/events/ticket"))
+            .set("Content-Type", "application/json")
+            .set("X-Forwarded-For", "198.51.100.7")
+            .send_string(r#"{"objects":["Order/eu:1"]}"#)
+            .unwrap_err()
+            .into_response()
+            .unwrap()
+            .status();
+        assert_eq!(status_429, 429);
+        assert_eq!(
+            upstream_calls.load(Ordering::SeqCst),
+            MAX_TICKETS_PER_IP,
+            "rate-limited ticket request must never contact upstream shard"
+        );
+
+        // 3. Invalid UTF-8 percent-encoded query returns 400.
+        let status_400 = agent
+            .get(&format!("{proxy_url}/api/events?object=Order/%FF"))
+            .call()
+            .unwrap_err()
+            .into_response()
+            .unwrap()
+            .status();
+        assert_eq!(status_400, 400, "invalid UTF-8 query must return 400");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
     }
 
     #[test]

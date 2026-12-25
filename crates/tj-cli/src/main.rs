@@ -1146,6 +1146,13 @@ fn serve_embedded(bytecode: &[u8], raw_args: &[String]) -> Result<(), String> {
     } else if std::env::var(http::TLS_TERMINATED_ENV).is_ok_and(|v| v == "1") && std::env::var("TJ_TRUST_PROXY").ok().as_deref() != Some("1") {
         eprintln!("note: {}=1 is set without TJ_TRUST_PROXY=1; anonymous/invalid per-IP rate and stream limits will see the proxy address (authenticated calls and streams are keyed per caller id)", http::TLS_TERMINATED_ENV);
     }
+    if store::wal_autocheckpoint_from_env()? == Some(0) && std::env::var_os(sealed::KEY_FILE_ENV).filter(|v| !v.is_empty()).is_none() {
+        eprintln!(
+            "warning: {}=0 without {}: unencrypted erased personal data stays in the WAL until your replicator (e.g. Litestream) checkpoints it and in remote backups until retention expires",
+            store::WAL_AUTOCHECKPOINT_ENV,
+            sealed::KEY_FILE_ENV
+        );
+    }
     http::serve(&addr, http::Front::new(engine, web, None, automation, identity, audit, leases, tls).with_webhooks(webhooks))
 }
 

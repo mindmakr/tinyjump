@@ -91,19 +91,24 @@ exact same `ShardRule` format:
 
 - `GET /api/{Class}/{id}` and `POST /api/{Class}/{id}/{method}` route straight to the
   owning shard and include `X-TJ-Shard: <label>`.
+- `/webhooks/*` and non-object `/api/*` (for example `/api/whoami`) always route to
+  `default` (never static `web`). Unmatched prefix IDs on a class rule without a rule-level
+  `"default"` return `404` (fail-closed) rather than falling back to the top-level `"default"`.
 - `POST /api/events/ticket` and `GET /api/events` fan out wildcard subscriptions
   (`Order/*`, `Order/eu:*`) across every matching shard, preserve per-object `seqs`,
   connect to all shards before returning `200 OK` (propagating `401`/`403`/`429`/`502`),
-  and emit composite `tjv1:<idx>=<seq>,...` SSE `id:` cursors so independent shard
-  sequence spaces never skip events on reconnect.
+  and emit composite `tjv1:<8hex>=<seq>,...` SSE `id:` cursors (stable 8-hex SHA-256 URL
+  prefixes, safe across shard additions and reordering) so independent shard sequence
+  spaces never skip events on reconnect.
 - `GET /_tj/health` returns `200` with shard count and configured classes.
 - Every other `/_tj/*` operational endpoint returns `403` on the proxy (matched on strictly
   RFC-3986 decoded, dot-segment-free paths): operators always connect to a specific shard
   directly.
 - Set `TJ_TLS_TERMINATED=1` on `tj proxy` when running behind a TLS terminator on a
-  non-loopback address (otherwise requests carrying `Authorization` are refused with
-  `403`), and set `TJ_TRUST_PROXY=1` on **both** `tj proxy` and upstream shards so per-IP
-  rate and SSE stream limits see the real client IP across HTTP, ticket, and SSE routes.
+  non-loopback address (otherwise requests carrying `Authorization`, hitting `/webhooks/*`,
+  or passing `?ticket=` are refused with `403`), and set `TJ_TRUST_PROXY=1` on **both**
+  `tj proxy` and upstream shards so per-IP rate and SSE stream limits see the real client IP
+  across HTTP, ticket, and SSE routes.
 
 ### Sharded server-to-server calls (`remotes.json`)
 

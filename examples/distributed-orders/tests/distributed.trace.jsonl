@@ -13,6 +13,7 @@
 {"do": "assertInspect", "object": "Customer/user:ana", "expectContains": {"email": "•••"}}
 
 # Signed-in customer places a regional order and attaches a receipt via tj:blob.
+{"do": "call", "object": "Order/eu:102", "method": "place", "args": ["ksa", "widget", 1000], "as": "user:ana", "expectStatus": 400}
 {"do": "call", "object": "Order/eu:101", "method": "place", "args": ["eu", "widget", 24000], "as": "user:ana"}
 {"do": "call", "object": "Order/eu:101", "method": "requestReceiptUpload", "args": ["inv.pdf"], "as": "user:ana", "expect": "https://r2.example.com/receipts/eu/inv.pdf?X-Amz-Expires=300"}
 {"do": "call", "object": "Order/eu:101", "method": "confirmReceipt", "args": [], "as": "user:bob", "expectStatus": 400}
