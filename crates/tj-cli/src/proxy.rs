@@ -31,7 +31,7 @@
 //!   }
 
 use crate::bytes::{hex, random};
-use crate::http::{credentials_need_tls, TLS_TERMINATED_ENV};
+use crate::http::{client_ip_opt, credentials_need_tls, TLS_TERMINATED_ENV};
 use crate::identity::sha256_hex;
 use crate::remotes::{
     dedup_targets, parse_target, percent_encode, read_bounded_line, strict_agent, strict_sse_agent,
@@ -40,7 +40,6 @@ use crate::remotes::{
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Read, Write};
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -52,6 +51,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const MAX_BODY: u64 = 1 << 20;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 512;
+const MAX_SSE_READERS: usize = 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_READ_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(250) } else { Duration::from_secs(2) };
@@ -59,6 +59,7 @@ const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_TICKETS: usize = 1000;
+const MAX_TICKETS_PER_IP: usize = 32;
 const MAX_LISTED: usize = 1000;
 const VECTOR_CURSOR_PREFIX: &str = "tjv1:";
 
@@ -155,8 +156,20 @@ impl ShardsConfig {
 
 struct ProxyTicket {
     expires: Instant,
+    owner_ip: Option<String>,
     /// Ordered `(upstream_base_url, upstream_ticket)` pairs issued for one client SSE subscription.
     shards: Vec<(String, String)>,
+}
+
+struct ReaderSlot<'a> {
+    counter: &'a AtomicUsize,
+    count: usize,
+}
+
+impl Drop for ReaderSlot<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.count, Ordering::Relaxed);
+    }
 }
 
 struct ProxyState {
@@ -168,6 +181,7 @@ struct ProxyState {
     trust_proxy: bool,
     tickets: Mutex<HashMap<String, ProxyTicket>>,
     active: AtomicUsize,
+    sse_readers: AtomicUsize,
 }
 
 impl ProxyState {
@@ -191,10 +205,24 @@ impl ProxyState {
             trust_proxy,
             tickets: Mutex::default(),
             active: AtomicUsize::new(0),
+            sse_readers: AtomicUsize::new(0),
         }
     }
 
-    fn store_ticket(&self, shards: Vec<(String, String)>) -> Result<String, (u16, String)> {
+    fn reserve_sse_readers(&self, n: usize) -> Option<ReaderSlot<'_>> {
+        let mut cur = self.sse_readers.load(Ordering::Relaxed);
+        loop {
+            if cur + n > MAX_SSE_READERS {
+                return None;
+            }
+            match self.sse_readers.compare_exchange_weak(cur, cur + n, Ordering::SeqCst, Ordering::Relaxed) {
+                Ok(_) => return Some(ReaderSlot { counter: &self.sse_readers, count: n }),
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn store_ticket(&self, owner_ip: Option<String>, shards: Vec<(String, String)>) -> Result<String, (u16, String)> {
         let id = format!("tjp_{}", hex(&random::<32>().map_err(|e| (500, e))?));
         let now = Instant::now();
         let mut map = self.tickets.lock().map_err(|_| (500, "ticket store unavailable".to_string()))?;
@@ -202,7 +230,13 @@ impl ProxyState {
         if map.len() >= MAX_TICKETS {
             return Err((503, "too many pending stream tickets; try again shortly".to_string()));
         }
-        map.insert(sha256_hex(&id), ProxyTicket { expires: now + TICKET_LIFETIME, shards });
+        if let Some(ip) = &owner_ip {
+            let owned = map.values().filter(|t| t.owner_ip.as_deref() == Some(ip.as_str())).count();
+            if owned >= MAX_TICKETS_PER_IP {
+                return Err((429, "too many pending stream tickets for this client; try again shortly".to_string()));
+            }
+        }
+        map.insert(sha256_hex(&id), ProxyTicket { expires: now + TICKET_LIFETIME, owner_ip, shards });
         Ok(id)
     }
 
@@ -351,23 +385,18 @@ fn strict_percent_decode_path(s: &str) -> Result<String, (u16, String)> {
     String::from_utf8(out).map_err(|_| (400, "invalid UTF-8 in path".into()))
 }
 
-/// Mirrors `http.rs::client_ip`: when `trust_proxy` is true, picks the rightmost valid IP in
-/// the last `X-Forwarded-For` header; otherwise returns the socket peer IP. Never trusts a
-/// client-supplied header when `remote_addr()` is absent.
-fn resolved_client_ip(req: &Request, trust_proxy: bool) -> Option<String> {
-    if trust_proxy {
-        if let Some(ip) = req
-            .headers()
-            .iter()
-            .rev()
-            .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("X-Forwarded-For"))
-            .flat_map(|h| h.value.as_str().split(',').rev())
-            .find_map(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return Some(ip.to_string());
+fn query_has_ticket(query: &str) -> bool {
+    parse_query_pairs(query).iter().any(|(k, v)| k == "ticket" && !v.is_empty())
+}
+
+fn collect_response_headers(resp: &ureq::Response) -> Vec<(String, String)> {
+    let mut extra = Vec::new();
+    for &name in FORWARD_RESPONSE_HEADERS {
+        if let Some(val) = resp.header(name) {
+            extra.push((name.to_string(), val.to_string()));
         }
     }
-    req.remote_addr().map(|a| a.ip().to_string())
+    extra
 }
 
 fn handle_request(req: Request, state: &ProxyState, shutdown: &Arc<AtomicBool>) {
@@ -386,10 +415,14 @@ fn handle_request(req: Request, state: &ProxyState, shutdown: &Arc<AtomicBool>) 
     let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let method = req.method().clone();
 
-    if state.credentials_need_tls && req_header(&req, "Authorization").is_some() {
+    if state.credentials_need_tls
+        && (req_header(&req, "Authorization").is_some()
+            || seg_refs.first() == Some(&"webhooks")
+            || query_has_ticket(query))
+    {
         let _ = req.respond(json_response(
             403,
-            &json!({ "error": format!("refusing credentials over plain HTTP; terminate TLS in front of tj proxy and set {TLS_TERMINATED_ENV}=1") }),
+            &json!({ "error": format!("refusing credentials or webhooks over plain HTTP; terminate TLS in front of tj proxy and set {TLS_TERMINATED_ENV}=1") }),
         ));
         return;
     }
@@ -497,7 +530,10 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
         }
     };
 
-    let mut by_shard: BTreeMap<String, Vec<(String, Option<u64>)>> = BTreeMap::new();
+    // Group per-object subscriptions by shard. IMPORTANT: for multi-shard wildcards
+    // (`targets.len() > 1`), never forward the client's single scalar `seq` to every shard —
+    // shard B may have a much smaller `change_seq` than shard A and would skip missed events.
+    let mut by_shard: BTreeMap<String, BTreeMap<String, Option<u64>>> = BTreeMap::new();
     for (idx, item) in arr.iter().enumerate() {
         let Some(obj) = item.as_str().filter(|s| !s.is_empty()) else {
             let _ = req.respond(json_response(400, &json!({ "error": "objects entries must be non-empty strings" })));
@@ -508,22 +544,29 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
             let _ = req.respond(json_response(404, &json!({ "error": format!("no shard route configured for {obj}") })));
             return;
         }
-        let seq = seqs.get(idx).copied();
+        let seq = if targets.len() == 1 { seqs.get(idx).copied() } else { None };
         for t in targets {
-            let list = by_shard.entry(t.url.clone()).or_default();
-            if !list.iter().any(|(x, _)| x == obj) {
-                list.push((obj.to_string(), seq));
-            }
+            let map = by_shard.entry(t.url.clone()).or_default();
+            map.entry(obj.to_string())
+                .and_modify(|prev| {
+                    *prev = match (*prev, seq) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                })
+                .or_insert(seq);
         }
     }
 
     let auth_hdr = req_header(&req, "Authorization");
-    let client_ip = resolved_client_ip(&req, state.trust_proxy);
+    let client_ip = client_ip_opt(&req, state.trust_proxy);
     let mut upstream_tickets = Vec::with_capacity(by_shard.len());
     for (url, entries) in by_shard {
-        let objs: Vec<String> = entries.iter().map(|(o, _)| o.clone()).collect();
-        let shard_seqs: Vec<u64> = entries.iter().filter_map(|(_, s)| *s).collect();
-        let payload = if shard_seqs.len() == objs.len() && !shard_seqs.is_empty() {
+        let objs: Vec<String> = entries.keys().cloned().collect();
+        let shard_seqs: Vec<u64> = entries.values().map(|s| s.unwrap_or(0)).collect();
+        let has_nonzero_seq = shard_seqs.iter().any(|&s| s > 0);
+        let payload = if has_nonzero_seq {
             json!({ "objects": objs, "seqs": shard_seqs }).to_string()
         } else {
             json!({ "objects": objs }).to_string()
@@ -546,9 +589,10 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
             }
         };
         let status = resp.status();
+        let extra = collect_response_headers(&resp);
         let text = resp.into_string().unwrap_or_default();
         if !(200..300).contains(&status) {
-            let _ = req.respond(raw_response(status, "application/json", text.into_bytes(), &[], None));
+            let _ = req.respond(raw_response(status, "application/json", text.into_bytes(), &extra, None));
             return;
         }
         let ticket = serde_json::from_str::<Json>(&text)
@@ -560,7 +604,7 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
         };
         upstream_tickets.push((url, t));
     }
-    match state.store_ticket(upstream_tickets) {
+    match state.store_ticket(client_ip, upstream_tickets) {
         Ok(id) => {
             let _ = req.respond(json_response(200, &json!({ "ok": { "ticket": id } })));
         }
@@ -570,8 +614,14 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
     }
 }
 
-/// Parses a composite multi-shard cursor (`tjv1:0=500,1=12`).
-fn parse_vector_cursor(raw: &str) -> Option<BTreeMap<usize, u64>> {
+/// Stable 8-hex shard identifier derived from the shard's canonical URL (never positional,
+/// so adding or reordering shards never shifts vector-cursor entries onto another shard).
+fn shard_cursor_id(url: &str) -> String {
+    sha256_hex(url)[..8].to_string()
+}
+
+/// Parses a composite multi-shard cursor (`tjv1:<8hex>=500,<8hex>=12`).
+fn parse_vector_cursor(raw: &str) -> Option<BTreeMap<String, u64>> {
     let body = raw.trim().strip_prefix(VECTOR_CURSOR_PREFIX)?;
     let mut map = BTreeMap::new();
     if body.is_empty() {
@@ -579,35 +629,44 @@ fn parse_vector_cursor(raw: &str) -> Option<BTreeMap<usize, u64>> {
     }
     for part in body.split(',') {
         let (k, v) = part.split_once('=')?;
-        let idx = k.trim().parse::<usize>().ok()?;
+        let id = k.trim();
+        if id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let seq = v.trim().parse::<u64>().ok()?;
-        map.insert(idx, seq);
+        map.insert(id.to_ascii_lowercase(), seq);
     }
     Some(map)
 }
 
-fn format_vector_cursor(seqs: &[u64]) -> String {
+fn format_vector_cursor(seqs: &BTreeMap<String, u64>) -> String {
     let mut out = String::from(VECTOR_CURSOR_PREFIX);
-    for (i, s) in seqs.iter().enumerate() {
+    for (i, (id, s)) in seqs.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!("{i}={s}"));
+        out.push_str(&format!("{id}={s}"));
     }
     out
 }
 
+type UpstreamErr = (u16, String, Vec<(String, String)>);
+
 fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<AtomicBool>) {
     let pairs = parse_query_pairs(query);
-    let since_scalar = pairs.iter().find(|(k, _)| k == "since").map(|(_, v)| v.as_str()).unwrap_or("0");
+    let since_raw = pairs.iter().find(|(k, _)| k == "since").map(|(_, v)| v.as_str()).unwrap_or("0");
+    let since_scalar = if since_raw.starts_with(VECTOR_CURSOR_PREFIX) { "0" } else { since_raw };
     let ticket_param = pairs.iter().find(|(k, _)| k == "ticket").map(|(_, v)| v.as_str());
     let last_event_id = req_header(&req, "Last-Event-ID");
     let auth_hdr = req_header(&req, "Authorization");
-    let client_ip = resolved_client_ip(&req, state.trust_proxy);
+    let client_ip = client_ip_opt(&req, state.trust_proxy);
 
-    let vector_cursor = last_event_id.as_deref().and_then(parse_vector_cursor);
+    let vector_cursor = last_event_id
+        .as_deref()
+        .and_then(parse_vector_cursor)
+        .or_else(|| parse_vector_cursor(since_raw));
 
-    let upstream_specs: Vec<(String, String)> = if let Some(tid) = ticket_param {
+    let upstream_specs: Vec<(String, String, String)> = if let Some(tid) = ticket_param {
         let Some(entries) = state.take_ticket(tid) else {
             let _ = req.respond(json_response(401, &json!({ "error": "invalid or expired event ticket" })));
             return;
@@ -615,14 +674,14 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
         let multi = entries.len() > 1;
         entries
             .into_iter()
-            .enumerate()
-            .map(|(idx, (url, t))| {
+            .map(|(url, t)| {
+                let cid = shard_cursor_id(&url);
                 let s = if multi {
-                    vector_cursor.as_ref().and_then(|m| m.get(&idx).copied()).unwrap_or(0).to_string()
+                    vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()).unwrap_or(0).to_string()
                 } else {
                     last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
                 };
-                (format!("{url}/api/events?ticket={}&since={}", percent_encode(&t), percent_encode(&s)), s)
+                (cid, format!("{url}/api/events?ticket={}&since={}", percent_encode(&t), percent_encode(&s)), s)
             })
             .collect()
     } else {
@@ -632,7 +691,13 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
             if k == "object" {
                 objects.push(v.clone());
             } else if k == "seq" {
-                seqs.push(v.clone());
+                match v.parse::<u64>() {
+                    Ok(n) => seqs.push(n),
+                    Err(_) => {
+                        let _ = req.respond(json_response(400, &json!({ "error": format!("bad seq {v:?}: expected a non-negative integer") })));
+                        return;
+                    }
+                }
             }
         }
         if objects.is_empty() {
@@ -643,29 +708,44 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
             let _ = req.respond(json_response(400, &json!({ "error": format!("list at most {MAX_LISTED} objects") })));
             return;
         }
-        let use_seqs = seqs.len() == objects.len();
-        let mut by_shard: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+        if !seqs.is_empty() && seqs.len() != objects.len() {
+            let _ = req.respond(json_response(400, &json!({ "error": "`seq` count must match `object` count" })));
+            return;
+        }
+        let mut by_shard: BTreeMap<String, BTreeMap<String, Option<u64>>> = BTreeMap::new();
         for (idx, obj) in objects.iter().enumerate() {
             let targets = state.config.targets_for_subscription(obj);
             if targets.is_empty() {
                 let _ = req.respond(json_response(404, &json!({ "error": format!("no shard route configured for {obj}") })));
                 return;
             }
-            let seq = if use_seqs { Some(seqs[idx].clone()) } else { None };
+            // Only forward per-object seq when uniquely owned by one shard; multi-shard wildcards
+            // must rely on per-shard `tjv1:` vector cursors (or safe replay from 0).
+            let seq = if targets.len() == 1 { seqs.get(idx).copied() } else { None };
             for t in targets {
-                by_shard.entry(t.url.clone()).or_default().push((obj.clone(), seq.clone()));
+                let map = by_shard.entry(t.url.clone()).or_default();
+                map.entry(obj.clone())
+                    .and_modify(|prev| {
+                        *prev = match (*prev, seq) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                    })
+                    .or_insert(seq);
             }
         }
         let multi = by_shard.len() > 1;
         by_shard
             .into_iter()
-            .enumerate()
-            .map(|(idx, (url, objs))| {
+            .map(|(url, objs)| {
+                let cid = shard_cursor_id(&url);
                 let s = if multi {
-                    vector_cursor.as_ref().and_then(|m| m.get(&idx).copied()).unwrap_or(0).to_string()
+                    vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()).unwrap_or(0).to_string()
                 } else {
                     last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
                 };
+                let has_nonzero_seq = objs.values().any(|v| v.unwrap_or(0) > 0);
                 let mut qs = String::new();
                 for (o, sv) in &objs {
                     if !qs.is_empty() {
@@ -673,22 +753,27 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
                     }
                     qs.push_str("object=");
                     qs.push_str(&percent_encode(o));
-                    if let Some(seqv) = sv {
+                    if has_nonzero_seq {
                         qs.push_str("&seq=");
-                        qs.push_str(&percent_encode(seqv));
+                        qs.push_str(&sv.unwrap_or(0).to_string());
                     }
                 }
                 qs.push_str("&since=");
                 qs.push_str(&percent_encode(&s));
-                (format!("{url}/api/events?{qs}"), s)
+                (cid, format!("{url}/api/events?{qs}"), s)
             })
             .collect()
+    };
+
+    let Some(_reader_slot) = state.reserve_sse_readers(upstream_specs.len()) else {
+        let _ = req.respond(json_response(503, &json!({ "error": "proxy SSE reader capacity reached; try again shortly" })));
+        return;
     };
 
     // Connect to ALL upstream shards BEFORE writing 200 OK so 401/403/429/502 surface honestly.
     let multi = upstream_specs.len() > 1;
     let mut connect_handles = Vec::with_capacity(upstream_specs.len());
-    for (idx, (url, shard_since)) in upstream_specs.into_iter().enumerate() {
+    for (cid, url, shard_since) in upstream_specs {
         let agent = state.sse_agent.clone();
         let auth = auth_hdr.clone();
         let ip = client_ip.clone();
@@ -704,20 +789,21 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
                 r = r.set("Last-Event-ID", &shard_since);
             }
             match r.call() {
-                Ok(resp) => Ok((idx, shard_since.parse::<u64>().unwrap_or(0), resp)),
+                Ok(resp) => Ok((cid, shard_since.parse::<u64>().unwrap_or(0), resp)),
                 Err(ureq::Error::Status(status, resp)) => {
+                    let extra = collect_response_headers(&resp);
                     let body = resp.into_string().unwrap_or_default();
-                    Err((status, body))
+                    Err((status, body, extra))
                 }
                 Err(ureq::Error::Transport(e)) => {
-                    Err((502, json!({ "error": format!("upstream shard unreachable: {}", e.kind()) }).to_string()))
+                    Err((502, json!({ "error": format!("upstream shard unreachable: {}", e.kind()) }).to_string(), Vec::new()))
                 }
             }
         }));
     }
 
     let mut connected = Vec::with_capacity(connect_handles.len());
-    let mut first_err: Option<(u16, String)> = None;
+    let mut first_err: Option<UpstreamErr> = None;
     for h in connect_handles {
         match h.ok().and_then(|jh| jh.join().ok()) {
             Some(Ok(ok)) => connected.push(ok),
@@ -728,28 +814,26 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
             }
             None => {
                 if first_err.is_none() {
-                    first_err = Some((502, json!({ "error": "failed to connect to upstream shard" }).to_string()));
+                    first_err = Some((502, json!({ "error": "failed to connect to upstream shard" }).to_string(), Vec::new()));
                 }
             }
         }
     }
-    if let Some((status, body)) = first_err {
+    if let Some((status, body, extra)) = first_err {
         drop(connected);
-        let _ = req.respond(raw_response(status, "application/json", body.into_bytes(), &[], None));
+        let _ = req.respond(raw_response(status, "application/json", body.into_bytes(), &extra, None));
         return;
     }
 
-    let mut shard_seqs = vec![0u64; connected.len()];
-    for &(idx, init_seq, _) in &connected {
-        if let Some(slot) = shard_seqs.get_mut(idx) {
-            *slot = init_seq;
-        }
+    let mut shard_seqs: BTreeMap<String, u64> = BTreeMap::new();
+    for (cid, init_seq, _) in &connected {
+        shard_seqs.insert(cid.clone(), *init_seq);
     }
 
-    let (tx, rx) = mpsc::sync_channel::<(usize, Option<u64>, String)>(256);
+    let (tx, rx) = mpsc::sync_channel::<(String, Option<u64>, String)>(256);
     let stop = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::with_capacity(connected.len());
-    for (idx, _init_seq, resp) in connected {
+    for (cid, _init_seq, resp) in connected {
         let tx = tx.clone();
         let stop = stop.clone();
         let shutdown = shutdown.clone();
@@ -802,7 +886,7 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
                                 block_lines.clear();
                                 block_bytes = 0;
                                 let seq = event_seq.take();
-                                if tx.send((idx, seq, payload)).is_err() {
+                                if tx.send((cid.clone(), seq, payload)).is_err() {
                                     break;
                                 }
                             }
@@ -851,12 +935,10 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
     }
     while !shutdown.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(SSE_KEEPALIVE) {
-            Ok((idx, seq_opt, ev)) => {
+            Ok((cid, seq_opt, ev)) => {
                 let to_write = if multi {
                     if let Some(s) = seq_opt {
-                        if let Some(slot) = shard_seqs.get_mut(idx) {
-                            *slot = (*slot).max(s);
-                        }
+                        shard_seqs.entry(cid).and_modify(|cur| *cur = (*cur).max(s)).or_insert(s);
                     }
                     format!("id: {}\n{ev}\n", format_vector_cursor(&shard_seqs))
                 } else {
@@ -900,7 +982,7 @@ fn forward_http(
             ureq_req = ureq_req.set(hdr_name, &v);
         }
     }
-    if let Some(ip) = resolved_client_ip(&req, state.trust_proxy) {
+    if let Some(ip) = client_ip_opt(&req, state.trust_proxy) {
         ureq_req = ureq_req.set("X-Forwarded-For", &ip);
     }
 
@@ -1062,11 +1144,34 @@ mod tests {
 
     #[test]
     fn composite_vector_cursor_round_trips() {
-        assert_eq!(format_vector_cursor(&[5000, 12]), "tjv1:0=5000,1=12");
-        let parsed = parse_vector_cursor("tjv1:0=5000,1=12").unwrap();
-        assert_eq!(parsed.get(&0), Some(&5000));
-        assert_eq!(parsed.get(&1), Some(&12));
+        let id_a = shard_cursor_id("https://a.example.com");
+        let id_b = shard_cursor_id("https://b.example.com");
+        let mut seqs = BTreeMap::new();
+        seqs.insert(id_a.clone(), 5000);
+        seqs.insert(id_b.clone(), 12);
+        let encoded = format_vector_cursor(&seqs);
+        assert!(encoded.starts_with(VECTOR_CURSOR_PREFIX));
+        let parsed = parse_vector_cursor(&encoded).unwrap();
+        assert_eq!(parsed.get(&id_a), Some(&5000));
+        assert_eq!(parsed.get(&id_b), Some(&12));
         assert!(parse_vector_cursor("5000").is_none());
+        assert!(parse_vector_cursor("tjv1:0=5000,1=12").is_none(), "positional indices are rejected");
+    }
+
+    #[test]
+    fn ticket_per_ip_cap_returns_429_without_evicting_live_tickets() {
+        let cfg = ShardsConfig::parse(r#"{"default":{"url":"http://127.0.0.1:4701"}}"#, "shards.json", true, &[]).unwrap();
+        let st = ProxyState::new(cfg, true, Vec::new(), false, false);
+        let mut first = String::new();
+        for i in 0..MAX_TICKETS_PER_IP {
+            let t = st.store_ticket(Some("203.0.113.1".into()), vec![("http://127.0.0.1:4701".into(), format!("u{i}"))]).unwrap();
+            if i == 0 {
+                first = t;
+            }
+        }
+        let err = st.store_ticket(Some("203.0.113.1".into()), vec![("http://127.0.0.1:4701".into(), "extra".into())]).unwrap_err();
+        assert_eq!(err.0, 429);
+        assert!(st.take_ticket(&first).is_some(), "live tickets must never be evicted");
     }
 
     #[test]
@@ -1299,15 +1404,16 @@ mod tests {
         assert_eq!(seen, vec!["Order/eu:1", "Order/ksa:1"]);
         assert!(last_id.starts_with(VECTOR_CURSOR_PREFIX), "expected composite tjv1: cursor, got {last_id:?}");
 
-        // 6. Direct non-ticket SSE reconnect with skewed scalar `Last-Event-ID` does NOT crash
-        //    and with `tjv1:` receives new KSA event cleanly.
-        let direct_url = format!("{proxy_url}/api/events?object=Order%2F*");
+        // 6. Direct non-ticket SSE reconnect with BOTH a skewed scalar `seq=9999999999999999`
+        //    AND `Last-Event-ID: tjv1:...` still delivers Shard B's low-seq event Order/ksa:2!
+        let direct_url = format!("{proxy_url}/api/events?object=Order%2F*&seq=9999999999999999");
+        let last_id_c = last_id.clone();
         let direct_handle = thread::spawn(move || {
             let resp = ureq::AgentBuilder::new()
                 .timeout_read(Duration::from_secs(3))
                 .build()
                 .get(&direct_url)
-                .set("Last-Event-ID", &last_id)
+                .set("Last-Event-ID", &last_id_c)
                 .call()
                 .unwrap();
             let mut reader = BufReader::new(resp.into_reader());
@@ -1335,7 +1441,43 @@ mod tests {
             .set("Content-Type", "application/json")
             .send_string(r#"["ksa"]"#)
             .unwrap();
-        assert!(direct_handle.join().unwrap(), "multi-shard tjv1: reconnect must deliver Order/ksa:2");
+        assert!(direct_handle.join().unwrap(), "multi-shard wildcard scalar seq must not skip Order/ksa:2");
+
+        // 7. Authenticated ticket reconnect with skewed `seqs: [9999999999999999]` does NOT skip
+        //    Order/ksa:1 or Order/ksa:2 on the lower-seq shard!
+        let skewed_ticket = read_json(
+            agent
+                .post(&format!("{proxy_url}/api/events/ticket"))
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"objects":["Order/*"],"seqs":[9999999999999999]}"#)
+                .unwrap(),
+        )["ok"]["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let skew_resp = ureq::AgentBuilder::new()
+            .timeout_read(Duration::from_secs(2))
+            .build()
+            .get(&format!("{proxy_url}/api/events?ticket={skewed_ticket}&since=0"))
+            .call()
+            .unwrap();
+        let mut skew_reader = BufReader::new(skew_resp.into_reader());
+        let mut skew_line = Vec::new();
+        let mut saw_ksa2 = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_ksa2 {
+            match read_bounded_line(&mut skew_reader, &mut skew_line, 65536) {
+                Ok(LineRead::Line) => {
+                    let s = String::from_utf8_lossy(&skew_line).trim().to_string();
+                    skew_line.clear();
+                    if s.starts_with("data:") && s.contains("Order/ksa:2") {
+                        saw_ksa2 = true;
+                    }
+                }
+                Ok(_) | Err(_) => break,
+            }
+        }
+        assert!(saw_ksa2, "ticket reconnect with skewed multi-shard wildcard seq must replay Order/ksa:2");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
@@ -1382,6 +1524,23 @@ mod tests {
             .unwrap()
             .status();
         assert_eq!(status2, 403);
+        let status_wh = agent
+            .post(&format!("{proxy_url2}/webhooks/stripe"))
+            .set("Content-Type", "application/json")
+            .send_string("{}")
+            .unwrap_err()
+            .into_response()
+            .unwrap()
+            .status();
+        assert_eq!(status_wh, 403, "plain-HTTP /webhooks/* must be refused when credentials_need_tls");
+        let status_ticket = agent
+            .get(&format!("{proxy_url2}/api/events?ticket=abc"))
+            .call()
+            .unwrap_err()
+            .into_response()
+            .unwrap()
+            .status();
+        assert_eq!(status_ticket, 403, "plain-HTTP ?ticket= must be refused when credentials_need_tls");
         stop2.store(true, Ordering::Relaxed);
         let _ = h2.join();
     }

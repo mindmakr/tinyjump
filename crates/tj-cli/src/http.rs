@@ -1255,9 +1255,9 @@ fn release(front: &Front, slot: Option<&str>) {
 }
 
 /// Client IP address: behind a single trusted reverse proxy (`TJ_TRUST_PROXY=1`), uses the
-/// rightmost valid IP in the **last** `X-Forwarded-For` header (the entry appended by the proxy,
-/// not an attacker-controlled leftmost value or earlier duplicate header), falling back to peer IP.
-fn client_ip(req: &Request, trust_proxy: bool) -> String {
+/// rightmost non-empty token of the **last** `X-Forwarded-For` header only (never walking left
+/// into attacker-controlled entries or earlier duplicate headers), falling back to peer IP.
+pub(crate) fn client_ip_opt(req: &Request, trust_proxy: bool) -> Option<String> {
     if trust_proxy {
         if let Some(ip) = req
             .headers()
@@ -1273,10 +1273,14 @@ fn client_ip(req: &Request, trust_proxy: bool) -> String {
                     .and_then(|s| s.parse::<std::net::IpAddr>().ok())
             })
         {
-            return ip.to_string();
+            return Some(ip.to_string());
         }
     }
-    req.remote_addr().map_or_else(|| "unknown".into(), |a| a.ip().to_string())
+    req.remote_addr().map(|a| a.ip().to_string())
+}
+
+fn client_ip(req: &Request, trust_proxy: bool) -> String {
+    client_ip_opt(req, trust_proxy).unwrap_or_else(|| "unknown".into())
 }
 
 /// Streams server-sent events from `events` until the client goes away or `still_valid`

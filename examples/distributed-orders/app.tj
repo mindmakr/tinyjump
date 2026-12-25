@@ -2,7 +2,7 @@
 //
 // - Operational state stays in SQLite (`records.db`), physically sharded by region (`eu:`, `ksa:`)
 //   via `tj proxy shards.json` (or server-to-server `remotes.json`).
-// - Large attachments live in S3/R2 via `tj:blob`; only keys and SHA-256 hashes stay in Order objects.
+// - Large attachments live in S3/R2 via `tj:blob`; only keys and ETags stay in Order objects.
 // - Cross-region search and semantic RAG live in PostgreSQL (`pgvector`) via `tj:postgres`.
 //
 //   cargo tj check examples/distributed-orders/app.tj --privacy --access --min-trust official
@@ -39,7 +39,7 @@ type DocHit = {
 }
 
 // Sharded by ID prefix (`eu:*` -> EU shard, `ksa:*` -> KSA shard) via `shards.json` / `remotes.json`.
-// Attachments are referenced by blob key + SHA-256 only, keeping SQLite records well under TJ_MAX_OBJECT_BYTES.
+// Attachments are referenced by blob key + ETag only, keeping SQLite records well under TJ_MAX_OBJECT_BYTES.
 @server @read("signedIn", "staff", "analytics") object Order {
   region: string = ""
   sku: string = ""
@@ -66,7 +66,7 @@ type DocHit = {
     check(this.customer === caller.id || caller.roles.includes("staff"), "customer", "Not your order")
     const clean = fileName.trim().replaceAll("/", "-").replaceAll("..", "")
     check(clean !== "", "fileName", "Enter a file name")
-    const key = `receipts/${this.region}/${clean}`
+    const key = `receipts/${this.region}/${this.customer}/${crypto.randomId()}-${clean}`
     const signed = await presignPut(key, "application/pdf", 300)
     this.attachmentKey = key
     return signed.url
