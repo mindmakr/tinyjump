@@ -1077,4 +1077,95 @@ object LocalOnly { x: number = 0 }
         );
         assert!(bad.unwrap_err().contains("keyEnv"));
     }
+
+    #[test]
+    fn sharded_remote_hub_calls_and_fans_out_sse_across_two_live_shards() {
+        use crate::audit::Audit;
+        use crate::auth::Automation;
+        use crate::engine::Engine;
+        use crate::http::{self, Front};
+        use crate::identity::Identity;
+        use crate::leases::Leases;
+        use crate::plugins::Plugins;
+        use tiny_http::Server;
+
+        let src = r#"
+@server @read("anyone") object Order {
+  region: string = ""
+  @allow("anyone") place(r: string) { this.region = r }
+}
+"#;
+        let spawn = |tag: &str| -> (String, std::path::PathBuf) {
+            let dir = std::env::temp_dir().join(format!("tj-remotes-shard-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (audit, _) = Audit::start(&dir).unwrap();
+            let engine = Engine::start(src.to_string(), dir.clone(), false, true, Arc::new(Plugins::default()), audit.clone()).unwrap();
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let port = server.server_addr().to_ip().unwrap().port();
+            let front = Arc::new(Front::new(engine, None, None, Automation::Open, Identity::anonymous(), audit, Leases::in_memory(), false));
+            thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    let f = front.clone();
+                    thread::spawn(move || http::handle_for_test(req, &f));
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), dir)
+        };
+
+        struct RecordingSink {
+            seen: Mutex<BTreeSet<(String, String)>>,
+        }
+        impl SyncSink for RecordingSink {
+            fn on_sync(&self, object: String, state: Json, _seq: u64) {
+                let region = state.get("region").and_then(Json::as_str).unwrap_or("").to_string();
+                if let Ok(mut set) = self.seen.lock() {
+                    set.insert((object, region));
+                }
+            }
+            fn on_online(&self) {}
+        }
+
+        let (url_a, dir_a) = spawn("a");
+        let (url_b, dir_b) = spawn("b");
+        let prog = tj_core::compile(src).unwrap();
+        let cfg = serde_json::json!({
+            "Order": {
+                "strategy": "prefix",
+                "routes": {
+                    "eu:": { "url": url_a },
+                    "ksa:": { "url": url_b },
+                }
+            }
+        })
+        .to_string();
+        let remotes = Arc::new(Remotes::parse(&cfg, "remotes.json", &prog, true, true, &[]).unwrap());
+        let sink = Arc::new(RecordingSink { seen: Mutex::default() });
+        let hub = RemoteHub::new(remotes.clone(), sink.clone(), true, Arc::new(Vec::new()));
+        hub.subscribe("Order/*".into(), 0);
+
+        thread::sleep(Duration::from_millis(120));
+        let agent = strict_agent(Duration::from_secs(5), true, Arc::new(Vec::new()));
+        remotes.call(&agent, "Order/eu:1", "place", &[serde_json::json!("eu")], "c-eu-1").unwrap();
+        remotes.call(&agent, "Order/ksa:1", "place", &[serde_json::json!("ksa")], "c-ksa-1").unwrap();
+
+        let expected: BTreeSet<(String, String)> = [
+            ("Order/eu:1".to_string(), "eu".to_string()),
+            ("Order/ksa:1".to_string(), "ksa".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let mut matched = false;
+        for _ in 0..60 {
+            if sink.seen.lock().unwrap().is_superset(&expected) {
+                matched = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matched, "RemoteHub must receive updates from both shards, got {:?}", *sink.seen.lock().unwrap());
+
+        drop(hub);
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
 }

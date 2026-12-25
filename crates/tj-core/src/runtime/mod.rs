@@ -620,7 +620,7 @@ impl Runtime {
                 } else {
                     match self.admit(&object, None, caller) {
                         Err((status, why)) => self.reply_status(reply, status, why),
-                        Ok(who) if object.contains('*') => {
+                        Ok(_) if object.contains('*') => {
                             self.reply_status(reply, 400, format!("cannot get wildcard {object:?}; use /api/events?object=... to stream it"))
                         }
                         Ok(who) => {

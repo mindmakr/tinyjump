@@ -346,6 +346,7 @@ export async function start(opts) {
       reconnect = setTimeout(connectRealtime, 2000);
     });
     stream.addEventListener('changed', (e) => {
+      if (events !== stream) return;
       if (e.lastEventId && e.lastEventId.indexOf('tjv1:') === 0) streamCursor = e.lastEventId;
       const d = JSON.parse(e.data);
       // A class or topic stream (`Slot/*`, `Room/studio:*`) keeps the highest change number for

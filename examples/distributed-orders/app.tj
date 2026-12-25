@@ -65,7 +65,7 @@ type DocHit = {
   @allow("signedIn") async requestReceiptUpload(fileName: string): Promise<string> {
     check(this.sku !== "", "sku", "Order does not exist")
     check(this.customer === caller.id || caller.roles.includes("staff"), "customer", "Not your order")
-    const clean = fileName.trim().replaceAll("/", "-").replaceAll("..", "")
+    const clean = fileName.trim().replaceAll("/", "-").replaceAll("\\", "-").replaceAll("..", "")
     check(clean !== "", "fileName", "Enter a file name")
     const key = `receipts/${this.region}/${this.id}/${crypto.randomId()}-${clean}`
     const signed = await presignPut(key, "application/pdf", 300)

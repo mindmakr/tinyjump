@@ -13,7 +13,8 @@ Reference architecture showing how TinyJump scales beyond one SQLite node while 
   `webhooks.json` (`roles: ["analytics"]`) into Postgres (`JSONB` + `pgvector`), and
   `@allow`-guarded `@server` methods query with bound `$1`, `$2` parameters.
 - **Note on `plugins.json` paths:** command paths resolve relative to the shell working
-  directory where `tj serve` runs; use absolute paths in production.
+  directory where `tj serve` runs; the sample `../../../tj-plugins/...` paths assume
+  running from `examples/distributed-orders/`. Use absolute paths in production.
 - **Continuous WAL backups (`litestream.yml`):** Run each shard with
   `TJ_SQLITE_WAL_AUTOCHECKPOINT=0` while keeping `<TJ_KEY_FILE>.own/` separate from WAL
   archives so `tj privacy erase` crypto-shreds historical backups.
