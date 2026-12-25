@@ -91,6 +91,9 @@ pub struct Database {
     db: Connection,
     /// Erased text is still in the write-ahead log, because another process was reading.
     unscrubbed: bool,
+    /// Configured `wal_autocheckpoint` override (`Some(0)` disables automatic and `scrub()`
+    /// truncation so Litestream owns WAL checkpointing cleanly).
+    wal_autocheckpoint: Option<u32>,
 }
 
 const DATABASE: &str = "records.db";
@@ -101,15 +104,21 @@ const OLD_FILES: &str = "before-database";
 /// Optional SQLite `wal_autocheckpoint` page threshold (`0` disables auto-checkpoint for Litestream).
 pub const WAL_AUTOCHECKPOINT_ENV: &str = "TJ_SQLITE_WAL_AUTOCHECKPOINT";
 
-fn wal_autocheckpoint_from_env() -> Result<Option<u32>, String> {
+pub fn wal_autocheckpoint_from_env() -> Result<Option<u32>, String> {
     match std::env::var(WAL_AUTOCHECKPOINT_ENV) {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .trim()
-            .parse::<u32>()
-            .map(Some)
-            .map_err(|_| format!("{WAL_AUTOCHECKPOINT_ENV} must be a non-negative integer, got {raw:?}")),
+        Ok(raw) if !raw.trim().is_empty() => parse_wal_autocheckpoint(&raw),
         _ => Ok(None),
     }
+}
+
+fn parse_wal_autocheckpoint(raw: &str) -> Result<Option<u32>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    raw.trim()
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| format!("{WAL_AUTOCHECKPOINT_ENV} must be a non-negative integer, got {raw:?}"))
 }
 
 impl Database {
@@ -129,7 +138,7 @@ impl Database {
             db.busy_timeout(BUSY)?;
             db.execute_batch(
                 "pragma journal_mode = wal; pragma synchronous = full; pragma secure_delete = on;
-                 pragma temp_store = memory; pragma cache_size = -16384; pragma mmap_size = 67108864;
+                 pragma temp_store = memory; pragma cache_size = -16384;
                  create table if not exists records (key text primary key, value text not null) without rowid;",
             )?;
             if let Some(pages) = wal_autocheckpoint {
@@ -138,7 +147,7 @@ impl Database {
             Ok(db)
         };
         let db = open().map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut store = Database { db, unscrubbed: false };
+        let mut store = Database { db, unscrubbed: false, wal_autocheckpoint };
         store.import(dir)?;
         Ok(store)
     }
@@ -236,8 +245,13 @@ impl Store for Database {
     }
 
     /// Empties the write-ahead log. With a reader in the way, such as a backup, it does not
-    /// wait: it tries again after each commit.
+    /// wait: it tries again after each commit. When `TJ_SQLITE_WAL_AUTOCHECKPOINT=0` (Litestream),
+    /// checkpointing is owned externally so `scrub()` leaves the WAL intact.
     fn scrub(&mut self) {
+        if self.wal_autocheckpoint == Some(0) {
+            self.unscrubbed = false;
+            return;
+        }
         let empty = || -> rusqlite::Result<bool> {
             self.db.busy_timeout(std::time::Duration::ZERO)?;
             let busy: rusqlite::Result<bool> = self.db.query_row("pragma wal_checkpoint(truncate)", [], |row| row.get(0));
@@ -556,16 +570,31 @@ const lawfulBasis = { booking: "contract" }
     }
 
     #[test]
-    fn wal_autocheckpoint_preserves_durability_and_secure_delete() {
+    fn wal_autocheckpoint_preserves_durability_and_skips_scrub_for_litestream() {
         let dir = folder("wal-ckpt");
-        let s = Database::open_with_checkpoint(&dir, Some(0)).unwrap();
+        let mut s = Database::open_with_checkpoint(&dir, Some(0)).unwrap();
         let sync_mode: i64 = s.db.query_row("pragma synchronous", [], |r| r.get(0)).unwrap();
         let secure_del: i64 = s.db.query_row("pragma secure_delete", [], |r| r.get(0)).unwrap();
         let wal_auto: i64 = s.db.query_row("pragma wal_autocheckpoint", [], |r| r.get(0)).unwrap();
         assert_eq!(sync_mode, 2, "synchronous must remain FULL");
         assert_eq!(secure_del, 1, "secure_delete must remain ON");
         assert_eq!(wal_auto, 0, "wal_autocheckpoint must honor Litestream override");
-        drop(s);
+
+        // scrub() must be a no-op when Litestream owns checkpointing (even with a reader open).
+        let backup = Database::open_with_checkpoint(&dir, Some(0)).unwrap();
+        backup.db.execute_batch("begin; select * from records;").unwrap();
+        s.save("Account/ana", "secret").unwrap();
+        s.save("Account/ana", "").unwrap();
+        s.scrub();
+        assert!(!s.unscrubbed, "scrub() must not set unscrubbed or fight Litestream when wal_autocheckpoint=0");
+        backup.db.execute_batch("commit").unwrap();
+        drop((s, backup));
         let _ = fs::remove_dir_all(&dir);
+
+        // Invalid TJ_SQLITE_WAL_AUTOCHECKPOINT values fail closed.
+        assert!(parse_wal_autocheckpoint("abc").is_err());
+        assert!(parse_wal_autocheckpoint("-1").is_err());
+        assert_eq!(parse_wal_autocheckpoint("").unwrap(), None);
+        assert_eq!(parse_wal_autocheckpoint("0").unwrap(), Some(0));
     }
 }

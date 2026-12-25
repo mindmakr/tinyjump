@@ -20,7 +20,10 @@
       "BLOB_SECRET_ACCESS_KEY",
       "BLOB_KEY_PREFIX",
       "BLOB_MAX_BYTES",
-      "BLOB_LOCAL_DIR"
+      "BLOB_PATH_STYLE",
+      "BLOB_ALLOW_INSECURE",
+      "BLOB_LOCAL_DIR",
+      "BLOB_PUBLIC_BASE_URL"
     ],
     "maxCallsPerHour": 1200
   }

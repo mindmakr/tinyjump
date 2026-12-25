@@ -586,6 +586,9 @@ impl RemoteHub {
     pub fn subscribe(&self, object: String, seq: u64) {
         let targets = self.remotes.targets_for_subscription(&object);
         if targets.is_empty() {
+            if object.split_once('/').is_some_and(|(class, _)| self.remotes.by_class.contains_key(class)) {
+                eprintln!("[tj] warning: no shard route configured for subscription {object:?}");
+            }
             return;
         }
         for target in targets {
@@ -643,17 +646,17 @@ impl Drop for RemoteHub {
     }
 }
 
-fn run_sse_worker(
-    target: Arc<RemoteTarget>,
-    stream: Arc<TargetStream>,
-    sink: Arc<dyn SyncSink>,
-    shutdown: Arc<AtomicBool>,
+/// Builds a redirect-free `ureq::Agent` for SSE streams with `public_only` + `TJ_FETCH_ALLOW`
+/// enforcement (shared by `RemoteHub` and `tj proxy`).
+pub(crate) fn strict_sse_agent(
+    connect_timeout: Duration,
+    read_timeout: Duration,
     private_fetch: bool,
     fetch_allow: Arc<Vec<String>>,
-) {
+) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
-        .timeout_connect(SSE_CONNECT_TIMEOUT)
-        .timeout_read(SSE_READ_TIMEOUT)
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
         .redirects(0);
     if !private_fetch || !fetch_allow.is_empty() {
         let allow = fetch_allow.clone();
@@ -672,7 +675,18 @@ fn run_sse_worker(
             }
         });
     }
-    let agent = b.build();
+    b.build()
+}
+
+fn run_sse_worker(
+    target: Arc<RemoteTarget>,
+    stream: Arc<TargetStream>,
+    sink: Arc<dyn SyncSink>,
+    shutdown: Arc<AtomicBool>,
+    private_fetch: bool,
+    fetch_allow: Arc<Vec<String>>,
+) {
+    let agent = strict_sse_agent(SSE_CONNECT_TIMEOUT, SSE_READ_TIMEOUT, private_fetch, fetch_allow);
     let mut backoff = RECONNECT_MIN;
     let mut logged_outage = false;
 
@@ -728,12 +742,13 @@ fn run_sse_worker(
                             break;
                         }
                         Ok(LineRead::Line) => {
-                            let Ok(s) = std::str::from_utf8(&line) else {
+                            let parsed_line = std::str::from_utf8(&line).ok().map(|s| s.trim_end_matches(['\r', '\n']).to_string());
+                            line.clear();
+                            let Some(l) = parsed_line else {
                                 event_name.clear();
                                 data_buf.clear();
                                 continue;
                             };
-                            let l = s.trim_end_matches(['\r', '\n']);
                             if l.is_empty() {
                                 if !data_buf.is_empty() {
                                     handle_sse_event(&event_name, &data_buf, &stream, &objects, &*sink, &target.url);
@@ -810,14 +825,15 @@ fn register_subscription(objs: &mut BTreeMap<String, u64>, object: String, seq: 
     }
 }
 
-enum LineRead {
+pub(crate) enum LineRead {
     Line,
     Eof,
     TooLong,
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<LineRead> {
-    out.clear();
+/// Appends bytes into `out` until `\n` or EOF without discarding partial bytes on `TimedOut`
+/// or `WouldBlock` errors; caller clears `out` after consuming `LineRead::Line`.
+pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<LineRead> {
     loop {
         let buf = reader.fill_buf()?;
         if buf.is_empty() {
@@ -827,6 +843,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: u
             let take = pos + 1;
             if out.len() + take > max_bytes {
                 reader.consume(take);
+                out.clear();
                 return Ok(LineRead::TooLong);
             }
             out.extend_from_slice(&buf[..take]);
@@ -836,6 +853,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: u
         let n = buf.len();
         if out.len() + n > max_bytes {
             reader.consume(n);
+            out.clear();
             return Ok(LineRead::TooLong);
         }
         out.extend_from_slice(buf);
@@ -866,10 +884,17 @@ fn handle_sse_event(event: &str, data: &str, stream: &TargetStream, asked: &[(St
                 let names: Vec<String> = list.iter().filter_map(Json::as_str).map(str::to_string).collect();
                 if !names.is_empty() {
                     eprintln!("[tj] remote {url} refused subscription for: {}", names.join(", "));
+                    let mut removed = false;
                     if let Ok(mut objs) = stream.objects.lock() {
                         for n in &names {
-                            objs.remove(n);
+                            if objs.remove(n).is_some() {
+                                removed = true;
+                            }
                         }
+                    }
+                    if removed {
+                        stream.version.fetch_add(1, Ordering::SeqCst);
+                        stream.wake.notify_all();
                     }
                 }
             }

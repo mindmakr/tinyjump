@@ -23,13 +23,15 @@ Instead, TinyJump scales each workload with the right companion mechanism — ke
 ## 1. Continuous WAL replication (Litestream)
 
 Each `tj serve` node opens SQLite with `journal_mode = wal`, `synchronous = full`,
-`secure_delete = on`, `temp_store = memory`, `cache_size = -16384`, and
-`mmap_size = 67108864`.
+`secure_delete = on`, `temp_store = memory`, and `cache_size = -16384`.
 
 To ship WAL segments continuously to S3, R2, or GCS with [Litestream](https://litestream.io):
 
-1. Set `TJ_SQLITE_WAL_AUTOCHECKPOINT=0` so SQLite leaves checkpointing to Litestream.
-   `synchronous = full` and `secure_delete = on` stay enabled.
+1. Set `TJ_SQLITE_WAL_AUTOCHECKPOINT=0` so SQLite leaves checkpointing to Litestream
+   (both auto-checkpointing and `Database::scrub()` truncation are skipped while `0`).
+   `synchronous = full` and `secure_delete = on` stay enabled. **Do not set `=0` unless
+   Litestream is actively running**, or `records.db-wal` will grow unboundedly until disk
+   is full.
 2. Point Litestream at `/data/records.db` (see `examples/distributed-orders/litestream.yml`):
    ```yaml
    dbs:
@@ -42,9 +44,11 @@ To ship WAL segments continuously to S3, R2, or GCS with [Litestream](https://li
            retention: 720h
    ```
 3. **Privacy / crypto-shredding rule:** Enable `TJ_KEY_FILE` and keep
-   `<TJ_KEY_FILE>.own/` **separate** from your WAL backup bucket. When
-   `tj privacy erase` runs, it destroys the person's own key, rendering historical WAL
-   segments unreadable automatically even before they expire from S3.
+   `<TJ_KEY_FILE>.own/` **separate** from your WAL backup bucket. For per-person objects
+   (keyed by `caller.id` with `@read("owner")`), `tj privacy erase` destroys the person's
+   own key, rendering historical WAL segments unreadable automatically before they expire
+   from S3. Shared `@by(...)` list objects use the shared KEK rather than per-person keys,
+   so keep personal data in per-person objects whenever long-retention WAL backups are used.
 
 ## 2. Horizontal sharding and regional residency (`tj proxy`)
 
@@ -88,13 +92,18 @@ exact same `ShardRule` format:
 - `GET /api/{Class}/{id}` and `POST /api/{Class}/{id}/{method}` route straight to the
   owning shard and include `X-TJ-Shard: <label>`.
 - `POST /api/events/ticket` and `GET /api/events` fan out wildcard subscriptions
-  (`Order/*`, `Order/eu:*`) across every matching shard and multiplex their SSE events
-  back onto one client stream.
+  (`Order/*`, `Order/eu:*`) across every matching shard, preserve per-object `seqs`,
+  connect to all shards before returning `200 OK` (propagating `401`/`403`/`429`/`502`),
+  and emit composite `tjv1:<idx>=<seq>,...` SSE `id:` cursors so independent shard
+  sequence spaces never skip events on reconnect.
 - `GET /_tj/health` returns `200` with shard count and configured classes.
-- Every other `/_tj/*` operational endpoint returns `403` on the proxy: operators always
-  connect to a specific shard directly.
-- Set `TJ_TRUST_PROXY=1` on shards behind `tj proxy` so per-IP rate limiting reads
-  `X-Forwarded-For`.
+- Every other `/_tj/*` operational endpoint returns `403` on the proxy (matched on strictly
+  RFC-3986 decoded, dot-segment-free paths): operators always connect to a specific shard
+  directly.
+- Set `TJ_TLS_TERMINATED=1` on `tj proxy` when running behind a TLS terminator on a
+  non-loopback address (otherwise requests carrying `Authorization` are refused with
+  `403`), and set `TJ_TRUST_PROXY=1` on **both** `tj proxy` and upstream shards so per-IP
+  rate and SSE stream limits see the real client IP across HTTP, ticket, and SSE routes.
 
 ### Sharded server-to-server calls (`remotes.json`)
 

@@ -913,6 +913,13 @@ fn serve(args: &Args, dev_mode: bool) -> Result<(), String> {
     plugins.start_all()?;
     // Checked before anything starts: a folder that mixes plain and sealed records, or a key
     // file that cannot be read, stops the server here.
+    if store::wal_autocheckpoint_from_env()? == Some(0) && std::env::var_os(sealed::KEY_FILE_ENV).filter(|v| !v.is_empty()).is_none() {
+        eprintln!(
+            "warning: {}=0 without {}: unencrypted erased personal data stays in the WAL until your replicator (e.g. Litestream) checkpoints it and in remote backups until retention expires",
+            store::WAL_AUTOCHECKPOINT_ENV,
+            sealed::KEY_FILE_ENV
+        );
+    }
     let (_, storage) = sealed::open_store(&data, &[])?;
     let flow_errs = if is_bytecode { Vec::new() } else { tj_core::check_remote_flows(&source, &remote_dests) };
     if !flow_errs.is_empty() {

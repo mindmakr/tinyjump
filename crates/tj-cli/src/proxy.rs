@@ -3,8 +3,9 @@
 //! Routes `/api/{Class}/{id}` and `/api/{Class}/{id}/{method}` requests to the owning
 //! `tj serve` shard using the same prefix and Jump Consistent Hash rules as `remotes.json`.
 //! Merges multi-shard `/api/events` SSE streams (including `POST /api/events/ticket`) into
-//! a single client event stream. Operational `/_tj/*` endpoints (other than `/_tj/health`)
-//! are refused (`403`) so operators always connect to a specific shard directly.
+//! a single client event stream using composite `tjv1:` vector cursors so independent shard
+//! sequence spaces never skip events on reconnect. Operational `/_tj/*` endpoints (other than
+//! `/_tj/health`) are refused (`403`) on decoded, normalized path segments.
 //!
 //!   shards.json:
 //!   {
@@ -30,10 +31,16 @@
 //!   }
 
 use crate::bytes::{hex, random};
-use crate::remotes::{dedup_targets, parse_target, percent_encode, strict_agent, RemoteTarget, ShardRule};
+use crate::http::{credentials_need_tls, TLS_TERMINATED_ENV};
+use crate::identity::sha256_hex;
+use crate::remotes::{
+    dedup_targets, parse_target, percent_encode, read_bounded_line, strict_agent, strict_sse_agent,
+    LineRead, RemoteTarget, ShardRule,
+};
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -43,6 +50,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_BODY: u64 = 1 << 20;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 512;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +59,16 @@ const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 const MAX_SSE_EVENT_BYTES: usize = 1 << 20;
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 const MAX_TICKETS: usize = 1000;
+const MAX_LISTED: usize = 1000;
+const VECTOR_CURSOR_PREFIX: &str = "tjv1:";
+
+const FORWARD_RESPONSE_HEADERS: &[&str] = &[
+    "Cache-Control",
+    "Retry-After",
+    "WWW-Authenticate",
+    "ETag",
+    "Vary",
+];
 
 /// Parsed `shards.json` routing table.
 #[derive(Clone, Debug)]
@@ -137,44 +155,54 @@ impl ShardsConfig {
 
 struct ProxyTicket {
     expires: Instant,
-    /// `(upstream_base_url, upstream_ticket)` pairs issued for one client SSE subscription.
+    /// Ordered `(upstream_base_url, upstream_ticket)` pairs issued for one client SSE subscription.
     shards: Vec<(String, String)>,
 }
 
 struct ProxyState {
     config: ShardsConfig,
     agent: ureq::Agent,
-    private_fetch: bool,
-    fetch_allow: Arc<Vec<String>>,
+    ticket_agent: ureq::Agent,
+    sse_agent: ureq::Agent,
+    credentials_need_tls: bool,
+    trust_proxy: bool,
     tickets: Mutex<HashMap<String, ProxyTicket>>,
     active: AtomicUsize,
 }
 
 impl ProxyState {
-    fn new(config: ShardsConfig, private_fetch: bool, fetch_allow: Vec<String>) -> ProxyState {
+    fn new(
+        config: ShardsConfig,
+        private_fetch: bool,
+        fetch_allow: Vec<String>,
+        credentials_need_tls: bool,
+        trust_proxy: bool,
+    ) -> ProxyState {
         let allow = Arc::new(fetch_allow);
         let agent = strict_agent(UPSTREAM_TIMEOUT, private_fetch, allow.clone());
+        let ticket_agent = strict_agent(SSE_CONNECT_TIMEOUT, private_fetch, allow.clone());
+        let sse_agent = strict_sse_agent(SSE_CONNECT_TIMEOUT, SSE_READ_TIMEOUT, private_fetch, allow);
         ProxyState {
             config,
             agent,
-            private_fetch,
-            fetch_allow: allow,
+            ticket_agent,
+            sse_agent,
+            credentials_need_tls,
+            trust_proxy,
             tickets: Mutex::default(),
             active: AtomicUsize::new(0),
         }
     }
 
-    fn store_ticket(&self, shards: Vec<(String, String)>) -> Result<String, String> {
-        let id = format!("tjp_{}", hex(&random::<16>()?));
+    fn store_ticket(&self, shards: Vec<(String, String)>) -> Result<String, (u16, String)> {
+        let id = format!("tjp_{}", hex(&random::<32>().map_err(|e| (500, e))?));
         let now = Instant::now();
-        let mut map = self.tickets.lock().map_err(|_| "ticket store unavailable".to_string())?;
+        let mut map = self.tickets.lock().map_err(|_| (500, "ticket store unavailable".to_string()))?;
         map.retain(|_, t| t.expires > now);
         if map.len() >= MAX_TICKETS {
-            if let Some(oldest) = map.iter().min_by_key(|(_, t)| t.expires).map(|(k, _)| k.clone()) {
-                map.remove(&oldest);
-            }
+            return Err((503, "too many pending stream tickets; try again shortly".to_string()));
         }
-        map.insert(id.clone(), ProxyTicket { expires: now + TICKET_LIFETIME, shards });
+        map.insert(sha256_hex(&id), ProxyTicket { expires: now + TICKET_LIFETIME, shards });
         Ok(id)
     }
 
@@ -182,7 +210,7 @@ impl ProxyState {
         let now = Instant::now();
         let mut map = self.tickets.lock().ok()?;
         map.retain(|_, t| t.expires > now);
-        map.remove(id).map(|t| t.shards)
+        map.remove(&sha256_hex(id)).map(|t| t.shards)
     }
 }
 
@@ -203,19 +231,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let path = file.ok_or("usage: tj proxy <shards.json> [--host <addr>] [--port <n>]")?;
     let private_fetch = std::env::var(crate::engine::PRIVATE_FETCH_ENV).is_ok_and(|v| v == "1");
     let fetch_allow = crate::engine::fetch_allow_from_env()?;
+    let need_tls = credentials_need_tls(false, &host, std::env::var(TLS_TERMINATED_ENV).ok().as_deref());
+    let trust_proxy = std::env::var("TJ_TRUST_PROXY").is_ok_and(|v| v == "1");
     let config = ShardsConfig::load(Path::new(&path), private_fetch, &fetch_allow)?;
+    if need_tls {
+        eprintln!("warning: {host} is reachable over plain HTTP without {TLS_TERMINATED_ENV}=1; requests carrying credentials will be refused (403)");
+    }
     eprintln!(
         "tj proxy listening on http://{host}:{port} ({} shard(s), classes: [{}])",
         config.unique_shard_count(),
         config.class_names().join(", ")
     );
-    serve(config, &host, port, private_fetch, fetch_allow)
+    serve(config, &host, port, private_fetch, fetch_allow, need_tls, trust_proxy)
 }
 
-pub fn serve(config: ShardsConfig, host: &str, port: u16, private_fetch: bool, fetch_allow: Vec<String>) -> Result<(), String> {
+pub fn serve(
+    config: ShardsConfig,
+    host: &str,
+    port: u16,
+    private_fetch: bool,
+    fetch_allow: Vec<String>,
+    need_tls: bool,
+    trust_proxy: bool,
+) -> Result<(), String> {
     let addr = format!("{host}:{port}");
     let server = Server::http(&addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
-    serve_on_server(server, config, private_fetch, fetch_allow, Arc::new(AtomicBool::new(false)));
+    serve_on_server(server, config, private_fetch, fetch_allow, need_tls, trust_proxy, Arc::new(AtomicBool::new(false)));
     Ok(())
 }
 
@@ -224,9 +265,11 @@ fn serve_on_server(
     config: ShardsConfig,
     private_fetch: bool,
     fetch_allow: Vec<String>,
+    need_tls: bool,
+    trust_proxy: bool,
     shutdown: Arc<AtomicBool>,
 ) {
-    let state = Arc::new(ProxyState::new(config, private_fetch, fetch_allow));
+    let state = Arc::new(ProxyState::new(config, private_fetch, fetch_allow, need_tls, trust_proxy));
     while !shutdown.load(Ordering::Relaxed) {
         let req = match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(r)) => r,
@@ -250,18 +293,110 @@ fn serve_on_server(
     }
 }
 
+/// Validates and strictly RFC-3986 percent-decodes an HTTP request-target path into segments.
+/// Rejects non-`/`-rooted paths (preventing `@attacker.com` SSRF), backslashes, control chars,
+/// double slashes, malformed `%XX`, decoded `/`/`\`/`\0`, and `.`/`..` dot segments.
+fn parse_canonical_path(raw_path: &str) -> Result<(Vec<String>, String), (u16, String)> {
+    if !raw_path.starts_with('/') {
+        return Err((400, "request path must start with '/'".into()));
+    }
+    if raw_path.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return Err((400, "request path contains forbidden characters".into()));
+    }
+    if raw_path == "/" {
+        return Ok((Vec::new(), "/".to_string()));
+    }
+    let trimmed = raw_path.strip_prefix('/').unwrap_or(raw_path);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let mut segs = Vec::new();
+    for raw_seg in trimmed.split('/') {
+        if raw_seg.is_empty() {
+            return Err((400, "request path must not contain empty segments".into()));
+        }
+        let decoded = strict_percent_decode_path(raw_seg)?;
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err((400, "request path contains an invalid segment".into()));
+        }
+        segs.push(decoded);
+    }
+    let canonical = format!("/{}", segs.iter().map(|s| percent_encode(s)).collect::<Vec<_>>().join("/"));
+    Ok((segs, canonical))
+}
+
+/// RFC 3986 path segment percent-decoder: preserves `+` literally (never turns `+` into space).
+fn strict_percent_decode_path(s: &str) -> Result<String, (u16, String)> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return Err((400, "malformed percent-encoding in path".into()));
+            }
+            let hex_s = std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| (400, "malformed percent-encoding in path".to_string()))?;
+            let v = u8::from_str_radix(hex_s, 16).map_err(|_| (400, "malformed percent-encoding in path".to_string()))?;
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| (400, "invalid UTF-8 in path".into()))
+}
+
+/// Mirrors `http.rs::client_ip`: when `trust_proxy` is true, picks the rightmost valid IP in
+/// the last `X-Forwarded-For` header; otherwise returns the socket peer IP. Never trusts a
+/// client-supplied header when `remote_addr()` is absent.
+fn resolved_client_ip(req: &Request, trust_proxy: bool) -> Option<String> {
+    if trust_proxy {
+        if let Some(ip) = req
+            .headers()
+            .iter()
+            .rev()
+            .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case("X-Forwarded-For"))
+            .flat_map(|h| h.value.as_str().split(',').rev())
+            .find_map(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return Some(ip.to_string());
+        }
+    }
+    req.remote_addr().map(|a| a.ip().to_string())
+}
+
 fn handle_request(req: Request, state: &ProxyState, shutdown: &Arc<AtomicBool>) {
     let full_url = req.url().to_string();
     let (raw_path, query) = match full_url.split_once('?') {
         Some((p, q)) => (p, q),
         None => (full_url.as_str(), ""),
     };
-    let segs: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    let (segs, canonical_path) = match parse_canonical_path(raw_path) {
+        Ok(v) => v,
+        Err((status, msg)) => {
+            let _ = req.respond(json_response(status, &json!({ "error": msg })));
+            return;
+        }
+    };
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let method = req.method().clone();
 
-    // 1. Operational endpoints: only `/_tj/health` is public on the edge router.
-    if segs.first() == Some(&"_tj") {
-        if method == Method::Get && segs.as_slice() == ["_tj", "health"] {
+    if state.credentials_need_tls && req_header(&req, "Authorization").is_some() {
+        let _ = req.respond(json_response(
+            403,
+            &json!({ "error": format!("refusing credentials over plain HTTP; terminate TLS in front of tj proxy and set {TLS_TERMINATED_ENV}=1") }),
+        ));
+        return;
+    }
+
+    // 1. Operational endpoints: only `/_tj/health` is exposed on the edge router.
+    if seg_refs.first() == Some(&"_tj") {
+        if method == Method::Get && seg_refs.as_slice() == ["_tj", "health"] {
             let _ = req.respond(json_response(
                 200,
                 &json!({
@@ -280,44 +415,43 @@ fn handle_request(req: Request, state: &ProxyState, shutdown: &Arc<AtomicBool>) 
     }
 
     // 2. Multi-shard SSE ticket issuing.
-    if method == Method::Post && segs.as_slice() == ["api", "events", "ticket"] {
+    if method == Method::Post && seg_refs.as_slice() == ["api", "events", "ticket"] {
         handle_ticket(req, state);
         return;
     }
 
     // 3. Multi-shard SSE stream multiplexing.
-    if method == Method::Get && segs.as_slice() == ["api", "events"] {
+    if method == Method::Get && seg_refs.as_slice() == ["api", "events"] {
         handle_events(req, query, state, shutdown);
         return;
     }
 
     // 4. Sharded object API calls & reads.
-    if segs.first() == Some(&"api") {
-        if segs.len() == 3 && method == Method::Get {
-            let class = percent_decode_simple(segs[1]);
-            let id = percent_decode_simple(segs[2]);
-            let Some((label, target)) = state.config.resolve(&class, &id) else {
+    if seg_refs.first() == Some(&"api") {
+        if (seg_refs.len() == 3 && method == Method::Get) || (seg_refs.len() == 4 && method == Method::Post) {
+            let class = seg_refs[1];
+            let id = seg_refs[2];
+            let Some((label, target)) = state.config.resolve(class, id) else {
                 let _ = req.respond(json_response(404, &json!({ "error": format!("no shard route configured for {class}/{id}") })));
                 return;
             };
-            forward_http(req, &state.agent, &target.url, raw_path, query, Some(&label));
+            forward_http(req, state, &target.url, &canonical_path, query, Some(&label));
             return;
         }
-        if segs.len() == 4 && method == Method::Post {
-            let class = percent_decode_simple(segs[1]);
-            let id = percent_decode_simple(segs[2]);
-            let Some((label, target)) = state.config.resolve(&class, &id) else {
-                let _ = req.respond(json_response(404, &json!({ "error": format!("no shard route configured for {class}/{id}") })));
-                return;
-            };
-            forward_http(req, &state.agent, &target.url, raw_path, query, Some(&label));
-            return;
-        }
+        // Other API endpoints (e.g. `/api/whoami`) ALWAYS go to `default`, never static `web`.
+        forward_http(req, state, &state.config.default.url, &canonical_path, query, None);
+        return;
     }
 
-    // 5. Fallback (whoami, webhooks, static web assets) -> `web` or `default`.
+    // 5. Incoming webhooks always go to `default`, never static `web`.
+    if seg_refs.first() == Some(&"webhooks") {
+        forward_http(req, state, &state.config.default.url, &canonical_path, query, None);
+        return;
+    }
+
+    // 6. Static web assets -> `web` (or `default` fallback).
     let target = state.config.web.as_ref().unwrap_or(&state.config.default);
-    forward_http(req, &state.agent, &target.url, raw_path, query, None);
+    forward_http(req, state, &target.url, &canonical_path, query, None);
 }
 
 fn handle_ticket(mut req: Request, state: &ProxyState) {
@@ -339,10 +473,34 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
         let _ = req.respond(json_response(400, &json!({ "error": "send {\"objects\": [...]}" })));
         return;
     };
-    let mut by_shard: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for item in arr {
-        let Some(obj) = item.as_str() else {
-            let _ = req.respond(json_response(400, &json!({ "error": "objects entries must be strings" })));
+    if arr.is_empty() || arr.len() > MAX_LISTED {
+        let _ = req.respond(json_response(400, &json!({ "error": format!("list between 1 and {MAX_LISTED} objects") })));
+        return;
+    }
+    let seqs: Vec<u64> = match parsed.get("seqs") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(sarr)) => {
+            let parsed_seqs: Option<Vec<u64>> = sarr.iter().map(Json::as_u64).collect();
+            let Some(v) = parsed_seqs else {
+                let _ = req.respond(json_response(400, &json!({ "error": "`seqs` must be an array of change numbers" })));
+                return;
+            };
+            if !v.is_empty() && v.len() != arr.len() {
+                let _ = req.respond(json_response(400, &json!({ "error": "`seqs` length must match `objects`" })));
+                return;
+            }
+            v
+        }
+        Some(_) => {
+            let _ = req.respond(json_response(400, &json!({ "error": "`seqs` must be an array of change numbers" })));
+            return;
+        }
+    };
+
+    let mut by_shard: BTreeMap<String, Vec<(String, Option<u64>)>> = BTreeMap::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_str().filter(|s| !s.is_empty()) else {
+            let _ = req.respond(json_response(400, &json!({ "error": "objects entries must be non-empty strings" })));
             return;
         };
         let targets = state.config.targets_for_subscription(obj);
@@ -350,24 +508,36 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
             let _ = req.respond(json_response(404, &json!({ "error": format!("no shard route configured for {obj}") })));
             return;
         }
+        let seq = seqs.get(idx).copied();
         for t in targets {
             let list = by_shard.entry(t.url.clone()).or_default();
-            if !list.iter().any(|x| x == obj) {
-                list.push(obj.to_string());
+            if !list.iter().any(|(x, _)| x == obj) {
+                list.push((obj.to_string(), seq));
             }
         }
     }
+
     let auth_hdr = req_header(&req, "Authorization");
+    let client_ip = resolved_client_ip(&req, state.trust_proxy);
     let mut upstream_tickets = Vec::with_capacity(by_shard.len());
-    for (url, objects) in by_shard {
+    for (url, entries) in by_shard {
+        let objs: Vec<String> = entries.iter().map(|(o, _)| o.clone()).collect();
+        let shard_seqs: Vec<u64> = entries.iter().filter_map(|(_, s)| *s).collect();
+        let payload = if shard_seqs.len() == objs.len() && !shard_seqs.is_empty() {
+            json!({ "objects": objs, "seqs": shard_seqs }).to_string()
+        } else {
+            json!({ "objects": objs }).to_string()
+        };
         let mut r = state
-            .agent
+            .ticket_agent
             .post(&format!("{url}/api/events/ticket"))
             .set("Content-Type", "application/json");
         if let Some(auth) = &auth_hdr {
             r = r.set("Authorization", auth);
         }
-        let payload = json!({ "objects": objects }).to_string();
+        if let Some(ip) = &client_ip {
+            r = r.set("X-Forwarded-For", ip);
+        }
         let resp = match r.send_string(&payload) {
             Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
             Err(ureq::Error::Transport(e)) => {
@@ -378,7 +548,7 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
         let status = resp.status();
         let text = resp.into_string().unwrap_or_default();
         if !(200..300).contains(&status) {
-            let _ = req.respond(raw_response(status, "application/json", text.into_bytes(), None));
+            let _ = req.respond(raw_response(status, "application/json", text.into_bytes(), &[], None));
             return;
         }
         let ticket = serde_json::from_str::<Json>(&text)
@@ -394,27 +564,66 @@ fn handle_ticket(mut req: Request, state: &ProxyState) {
         Ok(id) => {
             let _ = req.respond(json_response(200, &json!({ "ok": { "ticket": id } })));
         }
-        Err(e) => {
-            let _ = req.respond(json_response(500, &json!({ "error": e })));
+        Err((status, e)) => {
+            let _ = req.respond(json_response(status, &json!({ "error": e })));
         }
     }
 }
 
+/// Parses a composite multi-shard cursor (`tjv1:0=500,1=12`).
+fn parse_vector_cursor(raw: &str) -> Option<BTreeMap<usize, u64>> {
+    let body = raw.trim().strip_prefix(VECTOR_CURSOR_PREFIX)?;
+    let mut map = BTreeMap::new();
+    if body.is_empty() {
+        return Some(map);
+    }
+    for part in body.split(',') {
+        let (k, v) = part.split_once('=')?;
+        let idx = k.trim().parse::<usize>().ok()?;
+        let seq = v.trim().parse::<u64>().ok()?;
+        map.insert(idx, seq);
+    }
+    Some(map)
+}
+
+fn format_vector_cursor(seqs: &[u64]) -> String {
+    let mut out = String::from(VECTOR_CURSOR_PREFIX);
+    for (i, s) in seqs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("{i}={s}"));
+    }
+    out
+}
+
 fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<AtomicBool>) {
     let pairs = parse_query_pairs(query);
-    let since = pairs.iter().find(|(k, _)| k == "since").map(|(_, v)| v.as_str()).unwrap_or("0");
+    let since_scalar = pairs.iter().find(|(k, _)| k == "since").map(|(_, v)| v.as_str()).unwrap_or("0");
     let ticket_param = pairs.iter().find(|(k, _)| k == "ticket").map(|(_, v)| v.as_str());
     let last_event_id = req_header(&req, "Last-Event-ID");
     let auth_hdr = req_header(&req, "Authorization");
+    let client_ip = resolved_client_ip(&req, state.trust_proxy);
 
-    let upstream_urls: Vec<String> = if let Some(tid) = ticket_param {
+    let vector_cursor = last_event_id.as_deref().and_then(parse_vector_cursor);
+
+    let upstream_specs: Vec<(String, String)> = if let Some(tid) = ticket_param {
         let Some(entries) = state.take_ticket(tid) else {
             let _ = req.respond(json_response(401, &json!({ "error": "invalid or expired event ticket" })));
             return;
         };
+        let multi = entries.len() > 1;
         entries
             .into_iter()
-            .map(|(url, t)| format!("{url}/api/events?ticket={}&since={}", percent_encode(&t), percent_encode(since)))
+            .enumerate()
+            .map(|(idx, (url, t))| {
+                let s = if multi {
+                    vector_cursor.as_ref().and_then(|m| m.get(&idx).copied()).unwrap_or(0).to_string()
+                } else {
+                    last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
+                };
+                (format!("{url}/api/events?ticket={}&since={}", percent_encode(&t), percent_encode(&s)), s)
+            })
             .collect()
     } else {
         let mut objects = Vec::new();
@@ -430,6 +639,10 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
             let _ = req.respond(json_response(400, &json!({ "error": "missing object= or ticket= parameter" })));
             return;
         }
+        if objects.len() > MAX_LISTED {
+            let _ = req.respond(json_response(400, &json!({ "error": format!("list at most {MAX_LISTED} objects") })));
+            return;
+        }
         let use_seqs = seqs.len() == objects.len();
         let mut by_shard: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
         for (idx, obj) in objects.iter().enumerate() {
@@ -443,99 +656,183 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
                 by_shard.entry(t.url.clone()).or_default().push((obj.clone(), seq.clone()));
             }
         }
+        let multi = by_shard.len() > 1;
         by_shard
             .into_iter()
-            .map(|(url, objs)| {
+            .enumerate()
+            .map(|(idx, (url, objs))| {
+                let s = if multi {
+                    vector_cursor.as_ref().and_then(|m| m.get(&idx).copied()).unwrap_or(0).to_string()
+                } else {
+                    last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
+                };
                 let mut qs = String::new();
-                for (o, s) in &objs {
+                for (o, sv) in &objs {
                     if !qs.is_empty() {
                         qs.push('&');
                     }
                     qs.push_str("object=");
                     qs.push_str(&percent_encode(o));
-                    if let Some(sv) = s {
+                    if let Some(seqv) = sv {
                         qs.push_str("&seq=");
-                        qs.push_str(&percent_encode(sv));
+                        qs.push_str(&percent_encode(seqv));
                     }
                 }
                 qs.push_str("&since=");
-                qs.push_str(&percent_encode(since));
-                format!("{url}/api/events?{qs}")
+                qs.push_str(&percent_encode(&s));
+                (format!("{url}/api/events?{qs}"), s)
             })
             .collect()
     };
 
-    let (tx, rx) = mpsc::sync_channel::<String>(256);
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut readers = Vec::with_capacity(upstream_urls.len());
-    for url in upstream_urls {
-        let tx = tx.clone();
-        let stop = stop.clone();
-        let shutdown = shutdown.clone();
+    // Connect to ALL upstream shards BEFORE writing 200 OK so 401/403/429/502 surface honestly.
+    let multi = upstream_specs.len() > 1;
+    let mut connect_handles = Vec::with_capacity(upstream_specs.len());
+    for (idx, (url, shard_since)) in upstream_specs.into_iter().enumerate() {
+        let agent = state.sse_agent.clone();
         let auth = auth_hdr.clone();
-        let lei = last_event_id.clone();
-        let private_fetch = state.private_fetch;
-        let allow = state.fetch_allow.clone();
-        readers.push(thread::Builder::new().name("tj-proxy-sse".into()).spawn(move || {
-            let mut b = ureq::AgentBuilder::new()
-                .timeout_connect(SSE_CONNECT_TIMEOUT)
-                .timeout_read(SSE_READ_TIMEOUT)
-                .redirects(0);
-            if !private_fetch || !allow.is_empty() {
-                let allow_c = allow.clone();
-                b = b.resolver(move |netloc: &str| {
-                    if !allow_c.is_empty() && !crate::engine::netloc_allowed(netloc, &allow_c) {
-                        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "host blocked by TJ_FETCH_ALLOW"));
-                    }
-                    if !private_fetch {
-                        crate::engine::public_only(netloc)
-                    } else {
-                        use std::net::ToSocketAddrs;
-                        Ok(netloc.to_socket_addrs()?.collect())
-                    }
-                });
-            }
-            let agent = b.build();
+        let ip = client_ip.clone();
+        connect_handles.push(thread::Builder::new().name("tj-proxy-sse-conn".into()).spawn(move || {
             let mut r = agent.get(&url).set("Accept", "text/event-stream");
             if let Some(a) = &auth {
                 r = r.set("Authorization", a);
             }
-            if let Some(id) = &lei {
-                r = r.set("Last-Event-ID", id);
+            if let Some(ip) = &ip {
+                r = r.set("X-Forwarded-For", ip);
             }
-            let Ok(resp) = r.call() else { return };
+            if shard_since != "0" && !shard_since.is_empty() {
+                r = r.set("Last-Event-ID", &shard_since);
+            }
+            match r.call() {
+                Ok(resp) => Ok((idx, shard_since.parse::<u64>().unwrap_or(0), resp)),
+                Err(ureq::Error::Status(status, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    Err((status, body))
+                }
+                Err(ureq::Error::Transport(e)) => {
+                    Err((502, json!({ "error": format!("upstream shard unreachable: {}", e.kind()) }).to_string()))
+                }
+            }
+        }));
+    }
+
+    let mut connected = Vec::with_capacity(connect_handles.len());
+    let mut first_err: Option<(u16, String)> = None;
+    for h in connect_handles {
+        match h.ok().and_then(|jh| jh.join().ok()) {
+            Some(Ok(ok)) => connected.push(ok),
+            Some(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            None => {
+                if first_err.is_none() {
+                    first_err = Some((502, json!({ "error": "failed to connect to upstream shard" }).to_string()));
+                }
+            }
+        }
+    }
+    if let Some((status, body)) = first_err {
+        drop(connected);
+        let _ = req.respond(raw_response(status, "application/json", body.into_bytes(), &[], None));
+        return;
+    }
+
+    let mut shard_seqs = vec![0u64; connected.len()];
+    for &(idx, init_seq, _) in &connected {
+        if let Some(slot) = shard_seqs.get_mut(idx) {
+            *slot = init_seq;
+        }
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<(usize, Option<u64>, String)>(256);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::with_capacity(connected.len());
+    for (idx, _init_seq, resp) in connected {
+        let tx = tx.clone();
+        let stop = stop.clone();
+        let shutdown = shutdown.clone();
+        readers.push(thread::Builder::new().name("tj-proxy-sse".into()).spawn(move || {
             let mut reader = BufReader::new(resp.into_reader());
-            let mut block = String::new();
             let mut line = Vec::new();
+            let mut block_lines: Vec<String> = Vec::new();
+            let mut block_bytes: usize = 0;
+            let mut event_seq: Option<u64> = None;
             while !stop.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
-                line.clear();
-                match reader.read_until(b'\n', &mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if block.len() + line.len() > MAX_SSE_EVENT_BYTES {
-                            break;
-                        }
-                        let Ok(s) = std::str::from_utf8(&line) else {
-                            block.clear();
+                match read_bounded_line(&mut reader, &mut line, MAX_SSE_EVENT_BYTES) {
+                    Ok(LineRead::Eof) => {
+                        // A shard closed: signal other readers + client writer to close so client reconnects cleanly.
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(LineRead::TooLong) => {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Ok(LineRead::Line) => {
+                        let parsed = std::str::from_utf8(&line).ok().map(|s| s.trim_end_matches(['\r', '\n']).to_string());
+                        line.clear();
+                        let Some(trimmed) = parsed else {
+                            block_lines.clear();
+                            block_bytes = 0;
+                            event_seq = None;
                             continue;
                         };
-                        let trimmed = s.trim_end_matches(['\r', '\n']);
                         if trimmed.is_empty() {
-                            if !block.is_empty() && !block.starts_with(':') {
-                                block.push('\n');
-                                if tx.send(std::mem::take(&mut block)).is_err() {
+                            if !block_lines.is_empty() {
+                                let payload = if multi {
+                                    let mut out = String::with_capacity(block_bytes + 16);
+                                    for bl in &block_lines {
+                                        if !bl.starts_with("id:") {
+                                            out.push_str(bl);
+                                            out.push('\n');
+                                        }
+                                    }
+                                    out
+                                } else {
+                                    let mut out = String::with_capacity(block_bytes + 1);
+                                    for bl in &block_lines {
+                                        out.push_str(bl);
+                                        out.push('\n');
+                                    }
+                                    out.push('\n');
+                                    out
+                                };
+                                block_lines.clear();
+                                block_bytes = 0;
+                                let seq = event_seq.take();
+                                if tx.send((idx, seq, payload)).is_err() {
                                     break;
                                 }
-                            } else {
-                                block.clear();
                             }
                         } else if !trimmed.starts_with(':') {
-                            block.push_str(trimmed);
-                            block.push('\n');
+                            if let Some(idv) = trimmed.strip_prefix("id:") {
+                                if let Ok(n) = idv.trim().parse::<u64>() {
+                                    event_seq = Some(n);
+                                }
+                            } else if event_seq.is_none() {
+                                if let Some(d) = trimmed.strip_prefix("data:") {
+                                    if let Ok(j) = serde_json::from_str::<Json>(d.trim()) {
+                                        event_seq = j.get("seq").and_then(Json::as_u64);
+                                    }
+                                }
+                            }
+                            if block_bytes + trimmed.len() + 1 > MAX_SSE_EVENT_BYTES {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            block_bytes += trimmed.len() + 1;
+                            block_lines.push(trimmed);
                         }
                     }
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
-                    Err(_) => break,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                        continue;
+                    }
+                    Err(_) => {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         }));
@@ -546,12 +843,26 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
     if writer.write_all(head.as_bytes()).is_err() || writer.flush().is_err() {
         stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        for h in readers.into_iter().flatten() {
+            let _ = h.join();
+        }
         return;
     }
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(SSE_KEEPALIVE) {
-            Ok(ev) => {
-                if writer.write_all(ev.as_bytes()).is_err() || writer.flush().is_err() {
+            Ok((idx, seq_opt, ev)) => {
+                let to_write = if multi {
+                    if let Some(s) = seq_opt {
+                        if let Some(slot) = shard_seqs.get_mut(idx) {
+                            *slot = (*slot).max(s);
+                        }
+                    }
+                    format!("id: {}\n{ev}\n", format_vector_cursor(&shard_seqs))
+                } else {
+                    ev
+                };
+                if writer.write_all(to_write.as_bytes()).is_err() || writer.flush().is_err() {
                     break;
                 }
             }
@@ -570,28 +881,27 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
     }
 }
 
-fn forward_http(mut req: Request, agent: &ureq::Agent, base_url: &str, raw_path: &str, query: &str, shard_label: Option<&str>) {
+fn forward_http(
+    mut req: Request,
+    state: &ProxyState,
+    base_url: &str,
+    canonical_path: &str,
+    query: &str,
+    shard_label: Option<&str>,
+) {
     let url = if query.is_empty() {
-        format!("{base_url}{raw_path}")
+        format!("{base_url}{canonical_path}")
     } else {
-        format!("{base_url}{raw_path}?{query}")
+        format!("{base_url}{canonical_path}?{query}")
     };
-    let mut ureq_req = agent.request(req.method().as_str(), &url);
+    let mut ureq_req = state.agent.request(req.method().as_str(), &url);
     for hdr_name in ["Authorization", "Idempotency-Key", "Content-Type", "X-TinyJump-Timestamp", "X-TinyJump-Signature", "X-TinyJump-Delivery"] {
         if let Some(v) = req_header(&req, hdr_name) {
             ureq_req = ureq_req.set(hdr_name, &v);
         }
     }
-    let forwarded = req
-        .remote_addr()
-        .map(|a| a.ip().to_string())
-        .or_else(|| req_header(&req, "X-Forwarded-For"));
-    if let Some(ip) = forwarded {
-        let combined = match req_header(&req, "X-Forwarded-For") {
-            Some(prev) => format!("{prev}, {ip}"),
-            None => ip,
-        };
-        ureq_req = ureq_req.set("X-Forwarded-For", &combined);
+    if let Some(ip) = resolved_client_ip(&req, state.trust_proxy) {
+        ureq_req = ureq_req.set("X-Forwarded-For", &ip);
     }
 
     let result = match req.method() {
@@ -614,9 +924,22 @@ fn forward_http(mut req: Request, agent: &ureq::Agent, base_url: &str, raw_path:
     };
     let status = resp.status();
     let content_type = resp.header("Content-Type").unwrap_or("application/octet-stream").to_string();
+    let mut extra_headers = Vec::new();
+    for &name in FORWARD_RESPONSE_HEADERS {
+        if let Some(val) = resp.header(name) {
+            extra_headers.push((name.to_string(), val.to_string()));
+        }
+    }
     let mut body = Vec::new();
-    let _ = resp.into_reader().take(MAX_BODY * 4).read_to_end(&mut body);
-    let _ = req.respond(raw_response(status, &content_type, body, shard_label));
+    if resp.into_reader().take((MAX_RESPONSE_BYTES + 1) as u64).read_to_end(&mut body).is_err() {
+        let _ = req.respond(json_response(502, &json!({ "error": "upstream response unreadable" })));
+        return;
+    }
+    if body.len() > MAX_RESPONSE_BYTES {
+        let _ = req.respond(json_response(502, &json!({ "error": "upstream response exceeded proxy size limit" })));
+        return;
+    }
+    let _ = req.respond(raw_response(status, &content_type, body, &extra_headers, shard_label));
 }
 
 fn read_body(req: &mut Request) -> Result<Vec<u8>, (u16, String)> {
@@ -638,20 +961,39 @@ fn req_header(req: &Request, name: &str) -> Option<String> {
         .map(|h| h.value.as_str().to_string())
 }
 
-fn header(k: &str, v: &str) -> Header {
-    Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("valid HTTP header")
+fn safe_header(k: &str, v: &str) -> Option<Header> {
+    Header::from_bytes(k.as_bytes(), v.as_bytes()).ok()
 }
 
 fn json_response(status: u16, v: &Json) -> Response<std::io::Cursor<Vec<u8>>> {
-    raw_response(status, "application/json", serde_json::to_vec(v).unwrap_or_default(), None)
+    raw_response(status, "application/json", serde_json::to_vec(v).unwrap_or_default(), &[], None)
 }
 
-fn raw_response(status: u16, content_type: &str, body: Vec<u8>, shard_label: Option<&str>) -> Response<std::io::Cursor<Vec<u8>>> {
-    let mut resp = Response::from_data(body)
-        .with_status_code(status)
-        .with_header(header("Content-Type", content_type));
+fn raw_response(
+    status: u16,
+    content_type: &str,
+    body: Vec<u8>,
+    extra_headers: &[(String, String)],
+    shard_label: Option<&str>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut resp = Response::from_data(body).with_status_code(status);
+    if let Some(h) = safe_header("Content-Type", content_type) {
+        resp = resp.with_header(h);
+    }
+    for (k, v) in extra_headers {
+        if let Some(h) = safe_header(k, v) {
+            resp = resp.with_header(h);
+        }
+    }
     if let Some(label) = shard_label {
-        resp = resp.with_header(header("X-TJ-Shard", label));
+        let ascii_label = if label.is_ascii() {
+            label.to_string()
+        } else {
+            percent_encode(label)
+        };
+        if let Some(h) = safe_header("X-TJ-Shard", &ascii_label) {
+            resp = resp.with_header(h);
+        }
     }
     resp
 }
@@ -661,13 +1003,13 @@ fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (percent_decode_simple(k), percent_decode_simple(v)),
-            None => (percent_decode_simple(pair), String::new()),
+            Some((k, v)) => (percent_decode_query(k), percent_decode_query(v)),
+            None => (percent_decode_query(pair), String::new()),
         })
         .collect()
 }
 
-fn percent_decode_simple(s: &str) -> String {
+fn percent_decode_query(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -695,6 +1037,37 @@ mod tests {
     use crate::identity::Identity;
     use crate::leases::Leases;
     use crate::plugins::Plugins;
+    use crate::remotes::{hash_key_u64, jump_consistent_hash};
+
+    #[test]
+    fn validates_canonical_paths_and_blocks_ssrf_and_encoding_bypasses() {
+        assert!(parse_canonical_path("@attacker.com/steal").is_err());
+        assert!(parse_canonical_path(".attacker.com/steal").is_err());
+        assert!(parse_canonical_path("/x/../_tj/inspect").is_err());
+        assert!(parse_canonical_path("/_tj/%2e%2e/api").is_err());
+        assert!(parse_canonical_path("/_tj//inspect").is_err());
+        assert!(parse_canonical_path("/api/a%2Fb").is_err());
+        assert!(parse_canonical_path("/api/a%ZZ").is_err());
+        assert!(parse_canonical_path("/api\\evil").is_err());
+
+        // `%5Ftj` decodes to `_tj` so route matcher blocks it as 403.
+        let (segs, _) = parse_canonical_path("/%5Ftj/inspect").unwrap();
+        assert_eq!(segs, vec!["_tj", "inspect"]);
+
+        // `+` stays literal in URL path segments (never turned into space).
+        let (segs, canon) = parse_canonical_path("/api/Session/user+1/setUser").unwrap();
+        assert_eq!(segs, vec!["api", "Session", "user+1", "setUser"]);
+        assert_eq!(canon, "/api/Session/user%2B1/setUser");
+    }
+
+    #[test]
+    fn composite_vector_cursor_round_trips() {
+        assert_eq!(format_vector_cursor(&[5000, 12]), "tjv1:0=5000,1=12");
+        let parsed = parse_vector_cursor("tjv1:0=5000,1=12").unwrap();
+        assert_eq!(parsed.get(&0), Some(&5000));
+        assert_eq!(parsed.get(&1), Some(&12));
+        assert!(parse_vector_cursor("5000").is_none());
+    }
 
     #[test]
     fn validates_shards_json() {
@@ -760,8 +1133,19 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), dir)
     }
 
+    fn spawn_static_web() -> String {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let _ = req.respond(Response::from_string("STATIC_WEB").with_status_code(200));
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
     #[test]
-    fn routes_prefix_hash_health_and_merges_multi_shard_sse() {
+    fn routes_security_checks_and_multi_shard_sse_vector_cursor() {
         let src = r#"
 @server @read("anyone") object Order {
   region: string = ""
@@ -774,9 +1158,11 @@ mod tests {
 "#;
         let (url_a, dir_a) = spawn_shard(src, "a");
         let (url_b, dir_b) = spawn_shard(src, "b");
+        let web_url = spawn_static_web();
         let cfg = ShardsConfig::parse(
             &json!({
                 "default": { "url": url_a },
+                "web": { "url": web_url },
                 "classes": {
                     "Order": {
                         "strategy": "prefix",
@@ -803,22 +1189,49 @@ mod tests {
         let proxy_url = format!("http://127.0.0.1:{proxy_port}");
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = shutdown.clone();
-        let handle = thread::spawn(move || serve_on_server(server, cfg, true, Vec::new(), stop));
+        let handle = thread::spawn(move || serve_on_server(server, cfg, true, Vec::new(), false, true, stop));
 
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
-
         let read_json = |r: ureq::Response| -> Json {
             serde_json::from_str(&r.into_string().unwrap()).unwrap()
         };
 
-        // /_tj/health allowed; /_tj/inspect blocked (403).
+        // 1. /_tj/health allowed; encoded/traversal /_tj/* blocked (400/403).
         let health = read_json(agent.get(&format!("{proxy_url}/_tj/health")).call().unwrap());
         assert_eq!(health["ok"], true);
-        assert_eq!(health["shards"], 2);
-        let inspect_status = agent.get(&format!("{proxy_url}/_tj/inspect")).call().unwrap_err().into_response().unwrap().status();
-        assert_eq!(inspect_status, 403);
+        assert_eq!(health["shards"], 3);
+        assert_eq!(agent.get(&format!("{proxy_url}/_tj/inspect")).call().unwrap_err().into_response().unwrap().status(), 403);
+        assert_eq!(agent.get(&format!("{proxy_url}/%5Ftj/inspect")).call().unwrap_err().into_response().unwrap().status(), 403);
+        assert_eq!(agent.get(&format!("{proxy_url}/_t%6a/reload")).call().unwrap_err().into_response().unwrap().status(), 403);
 
-        // Multi-shard ticket + SSE stream receives live changes from BOTH shards.
+        // 2. `/api/whoami` routes to `default`, NOT static `web`; `/` routes to `web`.
+        let whoami = read_json(agent.get(&format!("{proxy_url}/api/whoami")).call().unwrap());
+        assert!(whoami["ok"].get("id").is_some(), "whoami must hit default shard, got {whoami}");
+        let index = agent.get(&format!("{proxy_url}/")).call().unwrap().into_string().unwrap();
+        assert_eq!(index, "STATIC_WEB");
+
+        // 3. Percent-encoded `/%61pi/Order/ksa:1/place` still routes to `ksa:` shard.
+        let enc_resp = agent
+            .post(&format!("{proxy_url}/%61pi/Order/ksa:99/place"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"["ksa"]"#)
+            .unwrap();
+        assert_eq!(enc_resp.header("X-TJ-Shard"), Some("prefix:ksa:"));
+        let b_99 = read_json(agent.get(&format!("{url_b}/api/Order/ksa:99")).call().unwrap());
+        assert_eq!(b_99["ok"]["region"], "ksa");
+        let a_99 = read_json(agent.get(&format!("{url_a}/api/Order/ksa:99")).call().unwrap());
+        assert_eq!(a_99["ok"]["region"], "");
+
+        // 4. `+` in object ID routes identically to Jump Consistent Hash on literal `user+1`.
+        let expected_idx = jump_consistent_hash(hash_key_u64("user+1"), 2);
+        let plus_resp = agent
+            .post(&format!("{proxy_url}/api/Session/user+1/setUser"))
+            .set("Content-Type", "application/json")
+            .send_string(r#"["alice"]"#)
+            .unwrap();
+        assert_eq!(plus_resp.header("X-TJ-Shard"), Some(format!("hash:{expected_idx}").as_str()));
+
+        // 5. Multi-shard SSE ticket + vector cursor (`tjv1:`) reconnect works without skipping lower-seq shard.
         let ticket_res = read_json(
             agent
                 .post(&format!("{proxy_url}/api/events/ticket"))
@@ -834,17 +1247,23 @@ mod tests {
             let resp = ureq::AgentBuilder::new().timeout_read(Duration::from_secs(3)).build().get(&sse_url).call().unwrap();
             let mut reader = BufReader::new(resp.into_reader());
             let mut seen = Vec::new();
+            let mut last_id = String::new();
             let deadline = Instant::now() + Duration::from_secs(3);
-            let mut line = String::new();
+            let mut line = Vec::new();
             while Instant::now() < deadline && seen.len() < 2 {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if let Some(d) = line.strip_prefix("data:") {
+                match read_bounded_line(&mut reader, &mut line, 65536) {
+                    Ok(LineRead::Eof) | Ok(LineRead::TooLong) => break,
+                    Ok(LineRead::Line) => {
+                        let s = String::from_utf8_lossy(&line).trim().to_string();
+                        line.clear();
+                        if let Some(idv) = s.strip_prefix("id:") {
+                            last_id = idv.trim().to_string();
+                        } else if let Some(d) = s.strip_prefix("data:") {
                             if let Ok(j) = serde_json::from_str::<Json>(d.trim()) {
                                 if let Some(obj) = j["object"].as_str() {
-                                    seen.push(obj.to_string());
+                                    if obj == "Order/eu:1" || obj == "Order/ksa:1" {
+                                        seen.push(obj.to_string());
+                                    }
                                 }
                             }
                         }
@@ -852,50 +1271,118 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            seen
+            (seen, last_id)
         });
 
         thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            agent
+                .post(&format!("{proxy_url}/api/Order/eu:1/place"))
+                .set("Content-Type", "application/json")
+                .send_string(r#"["eu"]"#)
+                .unwrap()
+                .header("X-TJ-Shard"),
+            Some("prefix:eu:")
+        );
+        assert_eq!(
+            agent
+                .post(&format!("{proxy_url}/api/Order/ksa:1/place"))
+                .set("Content-Type", "application/json")
+                .send_string(r#"["ksa"]"#)
+                .unwrap()
+                .header("X-TJ-Shard"),
+            Some("prefix:ksa:")
+        );
 
-        // Write EU order via proxy -> shard A; KSA order via proxy -> shard B.
-        let eu_resp = agent
-            .post(&format!("{proxy_url}/api/Order/eu:1/place"))
-            .set("Content-Type", "application/json")
-            .send_string(r#"["eu"]"#)
-            .unwrap();
-        assert_eq!(eu_resp.header("X-TJ-Shard"), Some("prefix:eu:"));
+        let (mut seen, last_id) = sse_handle.join().unwrap();
+        seen.sort();
+        assert_eq!(seen, vec!["Order/eu:1", "Order/ksa:1"]);
+        assert!(last_id.starts_with(VECTOR_CURSOR_PREFIX), "expected composite tjv1: cursor, got {last_id:?}");
 
-        let ksa_resp = agent
-            .post(&format!("{proxy_url}/api/Order/ksa:1/place"))
+        // 6. Direct non-ticket SSE reconnect with skewed scalar `Last-Event-ID` does NOT crash
+        //    and with `tjv1:` receives new KSA event cleanly.
+        let direct_url = format!("{proxy_url}/api/events?object=Order%2F*");
+        let direct_handle = thread::spawn(move || {
+            let resp = ureq::AgentBuilder::new()
+                .timeout_read(Duration::from_secs(3))
+                .build()
+                .get(&direct_url)
+                .set("Last-Event-ID", &last_id)
+                .call()
+                .unwrap();
+            let mut reader = BufReader::new(resp.into_reader());
+            let mut line = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match read_bounded_line(&mut reader, &mut line, 65536) {
+                    Ok(LineRead::Line) => {
+                        let s = String::from_utf8_lossy(&line).trim().to_string();
+                        line.clear();
+                        if let Some(d) = s.strip_prefix("data:") {
+                            if d.contains("Order/ksa:2") {
+                                return true;
+                            }
+                        }
+                    }
+                    Ok(_) | Err(_) => break,
+                }
+            }
+            false
+        });
+        thread::sleep(Duration::from_millis(120));
+        agent
+            .post(&format!("{proxy_url}/api/Order/ksa:2/place"))
             .set("Content-Type", "application/json")
             .send_string(r#"["ksa"]"#)
             .unwrap();
-        assert_eq!(ksa_resp.header("X-TJ-Shard"), Some("prefix:ksa:"));
-
-        // Verify physical shard isolation: shard A has eu:1, shard B has ksa:1.
-        let a_eu = read_json(agent.get(&format!("{url_a}/api/Order/eu:1")).call().unwrap());
-        assert_eq!(a_eu["ok"]["region"], "eu");
-        let b_ksa = read_json(agent.get(&format!("{url_b}/api/Order/ksa:1")).call().unwrap());
-        assert_eq!(b_ksa["ok"]["region"], "ksa");
-        let a_ksa = read_json(agent.get(&format!("{url_a}/api/Order/ksa:1")).call().unwrap());
-        assert_eq!(a_ksa["ok"]["region"], "", "shard A must not hold shard B's order");
-
-        // Hash routing returns consistent hash:<idx> header.
-        let s1 = agent
-            .post(&format!("{proxy_url}/api/Session/u1/setUser"))
-            .set("Content-Type", "application/json")
-            .send_string(r#"["ana"]"#)
-            .unwrap();
-        let shard_hdr = s1.header("X-TJ-Shard").unwrap().to_string();
-        assert!(shard_hdr.starts_with("hash:"), "{shard_hdr}");
-
-        let mut seen = sse_handle.join().unwrap();
-        seen.sort();
-        assert_eq!(seen, vec!["Order/eu:1", "Order/ksa:1"]);
+        assert!(direct_handle.join().unwrap(), "multi-shard tjv1: reconnect must deliver Order/ksa:2");
 
         shutdown.store(true, Ordering::Relaxed);
         let _ = handle.join();
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn refuses_credentials_without_tls_and_surfaces_upstream_sse_401() {
+        // 1. Upstream returning 401 on SSE surfaces as 401 (never hidden behind 200 OK).
+        let unauth_srv = Server::http("127.0.0.1:0").unwrap();
+        let unauth_port = unauth_srv.server_addr().to_ip().unwrap().port();
+        thread::spawn(move || {
+            for req in unauth_srv.incoming_requests() {
+                let _ = req.respond(json_response(401, &json!({ "error": "unauthorized" })));
+            }
+        });
+        let cfg = ShardsConfig::parse(&json!({ "default": { "url": format!("http://127.0.0.1:{unauth_port}") } }).to_string(), "shards.json", true, &[]).unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let h = thread::spawn(move || serve_on_server(server, cfg, true, Vec::new(), false, false, stop_c));
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+        let status = agent.get(&format!("{proxy_url}/api/events?object=Order%2F*")).call().unwrap_err().into_response().unwrap().status();
+        assert_eq!(status, 401, "upstream SSE 401 must propagate honestly");
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
+
+        // 2. Non-loopback proxy without TJ_TLS_TERMINATED=1 refuses Authorization header (403).
+        let cfg2 = ShardsConfig::parse(&json!({ "default": { "url": format!("http://127.0.0.1:{unauth_port}") } }).to_string(), "shards.json", true, &[]).unwrap();
+        let server2 = Server::http("127.0.0.1:0").unwrap();
+        let proxy_url2 = format!("http://127.0.0.1:{}", server2.server_addr().to_ip().unwrap().port());
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let stop2_c = stop2.clone();
+        let h2 = thread::spawn(move || serve_on_server(server2, cfg2, true, Vec::new(), true, false, stop2_c));
+        let status2 = agent
+            .get(&format!("{proxy_url2}/api/whoami"))
+            .set("Authorization", "Bearer secret")
+            .call()
+            .unwrap_err()
+            .into_response()
+            .unwrap()
+            .status();
+        assert_eq!(status2, 403);
+        stop2.store(true, Ordering::Relaxed);
+        let _ = h2.join();
     }
 }
