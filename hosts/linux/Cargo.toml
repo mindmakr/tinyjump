@@ -1,6 +1,6 @@
 [package]
 name = "tj-linux"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Native GTK 3 Linux desktop host for tinyjump (dlopen libgtk-3.so.0, zero dev headers required)"
