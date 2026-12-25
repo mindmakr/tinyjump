@@ -379,6 +379,8 @@ export async function start(opts) {
       roles = newRoles || [];
       // Another user or other roles: replicas start over, as the runtime's do.
       replicas.clear();
+      streamCursor = '';
+      streamKeys = '';
       if (events) events.close();
       events = null;
       connects++;

@@ -410,7 +410,7 @@ fn strict_percent_decode_path(s: &str) -> Result<String, (u16, String)> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            if i + 2 >= b.len() {
+            if i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
                 return Err((400, "malformed percent-encoding in path".into()));
             }
             let hex_s = std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| (400, "malformed percent-encoding in path".to_string()))?;
@@ -707,6 +707,22 @@ fn format_vector_cursor(seqs: &BTreeMap<String, u64>) -> String {
     out
 }
 
+fn shard_since(
+    multi: bool,
+    cid: &str,
+    vector_cursor: Option<&BTreeMap<String, u64>>,
+    last_event_id: Option<&str>,
+    since_scalar: &str,
+) -> String {
+    if multi {
+        vector_cursor.and_then(|m| m.get(cid).copied()).unwrap_or(0).to_string()
+    } else if let Some(seq) = vector_cursor.and_then(|m| m.get(cid).copied()) {
+        seq.to_string()
+    } else {
+        last_event_id.filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
+    }
+}
+
 type UpstreamErr = (u16, String, Vec<(String, String)>);
 
 fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<AtomicBool>) {
@@ -739,13 +755,7 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
             .into_iter()
             .map(|(url, t)| {
                 let cid = shard_cursor_id(&url);
-                let s = if multi {
-                    vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()).unwrap_or(0).to_string()
-                } else if let Some(seq) = vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()) {
-                    seq.to_string()
-                } else {
-                    last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
-                };
+                let s = shard_since(multi, &cid, vector_cursor.as_ref(), last_event_id.as_deref(), since_scalar);
                 (cid, format!("{url}/api/events?ticket={}&since={}", percent_encode(&t), percent_encode(&s)), s)
             })
             .collect()
@@ -805,13 +815,7 @@ fn handle_events(req: Request, query: &str, state: &ProxyState, shutdown: &Arc<A
             .into_iter()
             .map(|(url, objs)| {
                 let cid = shard_cursor_id(&url);
-                let s = if multi {
-                    vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()).unwrap_or(0).to_string()
-                } else if let Some(seq) = vector_cursor.as_ref().and_then(|m| m.get(&cid).copied()) {
-                    seq.to_string()
-                } else {
-                    last_event_id.as_deref().filter(|id| !id.starts_with(VECTOR_CURSOR_PREFIX)).unwrap_or(since_scalar).to_string()
-                };
+                let s = shard_since(multi, &cid, vector_cursor.as_ref(), last_event_id.as_deref(), since_scalar);
                 let has_nonzero_seq = objs.values().any(|v| v.unwrap_or(0) > 0);
                 let mut qs = String::new();
                 for (o, sv) in &objs {
@@ -1164,7 +1168,7 @@ fn percent_decode_query(s: &str) -> Result<String, String> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
             if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
@@ -1198,6 +1202,8 @@ mod tests {
         assert!(parse_canonical_path("/_tj//inspect").is_err());
         assert!(parse_canonical_path("/api/a%2Fb").is_err());
         assert!(parse_canonical_path("/api/a%ZZ").is_err());
+        assert!(parse_canonical_path("/api/Order/%+1").is_err());
+        assert_eq!(percent_decode_query("%+1").unwrap(), "% 1");
         assert!(parse_canonical_path("/api\\evil").is_err());
 
         // `%5Ftj` decodes to `_tj` so route matcher blocks it as 403.
@@ -1224,6 +1230,9 @@ mod tests {
         assert_eq!(parsed.get(&id_b), Some(&12));
         assert!(parse_vector_cursor("5000").is_none());
         assert!(parse_vector_cursor("tjv1:0=5000,1=12").is_none(), "positional indices are rejected");
+        assert_eq!(shard_since(false, &id_a, Some(&parsed), None, "0"), "5000");
+        assert_eq!(shard_since(false, "ffffffff", Some(&parsed), None, "99"), "99");
+        assert_eq!(shard_since(true, "ffffffff", Some(&parsed), Some("77"), "99"), "0");
     }
 
     #[test]
@@ -1241,6 +1250,10 @@ mod tests {
         let err = st.reserve_ticket(Some("203.0.113.1".into())).err().unwrap();
         assert_eq!(err.0, 429);
         assert!(st.take_ticket(&first).is_some(), "live tickets must never be evicted");
+        // Dropping an uncommitted reservation immediately frees the slot for the same IP.
+        let resv = st.reserve_ticket(Some("203.0.113.1".into())).unwrap();
+        drop(resv);
+        assert!(st.reserve_ticket(Some("203.0.113.1".into())).is_ok());
     }
 
     #[test]
