@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "tj-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "indexmap",
  "serde",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "tj-linux"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde_json",
  "tj-core",
