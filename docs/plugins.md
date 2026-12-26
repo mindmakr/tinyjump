@@ -217,3 +217,11 @@ is told that nothing has happened yet. `examples/refunds` shows it.
     (with `JSONB` + GIN `webhooks.json` sink) and pure-stdlib S3/R2/MinIO/GCS SigV4 blob
     storage plugin (0 bytes in `tj-core`). See `examples/distributed-orders` and
     [docs/scaling.md](scaling.md).
+14. **Companion vector, wide-column & graph plugins: `tj:vector`, `tj:cassandra` & `tj:graph`**
+    (`mindmakr/tj-plugins` `packages/vector`, `packages/cassandra`, `packages/graph`):
+    opt-in provider-agnostic vector & hybrid KB search (Qdrant, Pinecone, Chroma v2, local
+    SQLite dev store, optional OpenAI/Ollama/Gemini embeddings), Apache Cassandra / ScyllaDB
+    / DataStax Astra DB (native CQL + pure-stdlib HTTPS Data API), and graph databases
+    (Neo4j Community, Aura Free/Paid Query API v2, Memgraph Bolt, local JSON dev store).
+    Each ships an HMAC-verifying `webhook_sink.py` honoring `state: null` erasures and adds
+    0 bytes to `tj-core`, WASM, Android, or iOS.

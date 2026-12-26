@@ -360,8 +360,9 @@ Raised by the owner. To be discussed and critiqued before any work starts:
     `POST /webhooks/{name}` becomes a method call under `@allow` rules; outgoing: `@read` /
     `@pii`-masked change subscriptions delivered durably by HTTP with retries).
     Official companion plugins in `mindmakr/tj-plugins` cover analytics (`tj:duckdb`),
-    relational SQL + `pgvector` RAG (`tj:postgres`), and S3-compatible blobs (`tj:blob`)
-    with 0 bytes in `tj-core`.
+    relational SQL + `pgvector` RAG (`tj:postgres`), vector/KB search (`tj:vector`),
+    wide-column (`tj:cassandra`), graph databases (`tj:graph`), and S3-compatible blobs
+    (`tj:blob`) with 0 bytes in `tj-core`.
   - **Topics across objects and cross-object delivery (done):** `Class.all(prefix?)`
     subscribes to `Class/prefix*` streams, and `this.deliver(target, "method", ...args)`
     commits durable server messages alongside the caller's turn (`examples/collab-studio`).

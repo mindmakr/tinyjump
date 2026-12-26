@@ -16,6 +16,9 @@ Instead, TinyJump scales each workload with the right companion mechanism — ke
 | Small–medium SaaS, internal tools, booking, collab | **SQLite (`records.db`)** as-is + scheduled `VACUUM INTO` or **Litestream** WAL backups |
 | Dashboards, BI, reporting, Parquet archival | SQLite for live objects + **[`tj:duckdb`](plugins.md)** (`webhooks.json` projection) |
 | Cross-object joins, full-text search, PostGIS, `pgvector` RAG, legacy enterprise DB | SQLite for live objects + **[`tj:postgres`](plugins.md)** (`webhooks.json` projection + MCP plugin) |
+| Semantic / KB / related-item hybrid search | SQLite for live objects + **[`tj:vector`](plugins.md)** (Qdrant, Pinecone, Chroma v2, or local SQLite dev store) |
+| High-throughput wide-column, time-series, or globally distributed tables | SQLite for live objects + **[`tj:cassandra`](plugins.md)** (Apache Cassandra, ScyllaDB, or DataStax Astra DB) |
+| Connected knowledge graphs, recommendations, fraud / dependency traversal | SQLite for live objects + **[`tj:graph`](plugins.md)** (Neo4j Community, Aura Free/Paid, Memgraph, or local JSON dev store) |
 | Media, PDFs, audio/video, large payloads | SQLite for metadata/hashes + **[`tj:blob`](plugins.md)** (S3 / R2 / MinIO / GCS SigV4 presigned URLs) |
 | Multi-tenant SaaS, regional residency (GDPR / PDPL), high write scale | **Sharded TinyJump** (`tj proxy shards.json` + sharded `remotes.json`) over per-shard SQLite |
 | Global multi-entity ACID ledger across terabytes | External Postgres / CockroachDB / Spanner behind an MCP plugin |
@@ -134,3 +137,12 @@ official out-of-process MCP plugin:
 - **`tj:blob`** — S3-compatible object storage (AWS S3, Cloudflare R2, MinIO, GCS, or
   jailed `BLOB_LOCAL_DIR`) with pure-stdlib AWS SigV4 presigned URLs
   (`examples/distributed-orders`).
+- **`tj:vector`** — provider-agnostic vector and BM25/RRF hybrid knowledge-base search
+  (Qdrant, Pinecone, Chroma v2, or local SQLite WAL dev store) with optional
+  OpenAI/Ollama/Gemini-compatible embeddings and an HMAC `webhook_sink.py`.
+- **`tj:cassandra`** — Apache Cassandra, ScyllaDB (native CQL with `PreparedStatement`
+  `?` binding and `ALLOW FILTERING` guard), and DataStax Astra DB (free & paid pure-stdlib
+  HTTPS Data API including `$vector` search), plus an HMAC `webhook_sink.py`.
+- **`tj:graph`** — Neo4j (Community, Aura Free & AuraDB Paid via pure-stdlib Query API v2
+  or Bolt), Memgraph (Bolt), and a local atomic JSON dev store, with parameterized Cypher,
+  typed traversal helpers (`neighbors`, `shortestPath`), and an HMAC `webhook_sink.py`.
