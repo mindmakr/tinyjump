@@ -1141,7 +1141,7 @@
           </div>
           <div class="proof-item">
             <b>0 B core</b>
-            <span>Device plugins, Postgres/DuckDB/Blob, sharded <code>tj proxy</code> &amp; 16 registry packages</span>
+            <span>Device plugins, Postgres/Vector/Cassandra/Graph/DuckDB/Blob, sharded <code>tj proxy</code> &amp; 19 registry packages</span>
           </div>
         </div>
       </div>
@@ -1306,6 +1306,7 @@
             <ul>
               <li>Ship Web, Android, iOS, and a live server from one compact codebase.</li>
               <li>Offline sync, audit logs, GDPR/PDPL compliance checks, and sign-in are built in.</li>
+              <li>Connect existing production stores (Postgres, Qdrant/Pinecone, Cassandra/Astra, Neo4j Aura, S3/R2) over HMAC webhooks with built-in erasure and zero vendor lock-in.</li>
               <li>MIT / Apache-2.0 open source. Run on your own Linux box; your data stays yours.</li>
             </ul>
           </div>
@@ -1314,7 +1315,7 @@
             <ul>
               <li>Pure Rust I/O-free core: deterministic replay, explicit async effects, sub-millisecond ticks.</li>
               <li><code>@exclusive</code> actor turns, crash-safe atomic saves, resumable SSE change streams, and idempotent outbox retries.</li>
-              <li>Escape hatches everywhere: <code>&lt;Native&gt;</code> views, MCP plugins, <code>fetch</code>, OpenAPI bridges, and webhooks.</li>
+              <li>Escape hatches with <code>0 B</code> core cost: <code>&lt;Native&gt;</code> views, typed MCP plugins (<code>tj:postgres</code>, <code>tj:vector</code>, <code>tj:cassandra</code>, <code>tj:graph</code>, <code>tj:duckdb</code>, <code>tj:blob</code>) with local dev stores, <code>fetch</code>, OpenAPI bridges, and webhooks.</li>
             </ul>
           </div>
           <div class="card">
@@ -1407,7 +1408,7 @@
             <p>Package native artifacts in one command and connect cleanly to existing systems.</p>
             <ul class="feature-list">
               <li><code>tj build</code>: <code>--web</code>, standalone <code>--linux</code>, <code>--android --assemble</code>, <code>--ios --assemble</code></li>
-              <li>MCP plugins (<code>tj:ai</code>, <code>tj:agent</code>, <code>tj:duckdb</code>, <code>tj:postgres</code>, <code>tj:blob</code>) &amp; <code>tj bridge openapi</code></li>
+              <li>MCP plugins (<code>tj:ai</code>, <code>tj:agent</code>, <code>tj:postgres</code>, <code>tj:vector</code>, <code>tj:cassandra</code>, <code>tj:graph</code>, <code>tj:duckdb</code>, <code>tj:blob</code>) &amp; <code>tj bridge openapi</code></li>
               <li>Server-to-server object replicas &amp; HMAC-signed webhooks</li>
               <li>Live <a href="https://mindmakr.github.io/tj-plugins/"><code>tj-plugins</code></a> registry: <code>tj search</code>, <code>tj add</code>, SHA-256 lockfile</li>
             </ul>
@@ -1433,7 +1434,7 @@
           </div>
           <div class="num-card">
             <b>0 B wgpu cost</b>
-            <span>Opt-in <code>tj-gfx</code> (<code>wgpu</code>), <code>gfx.js</code>, <code>tj:duckdb</code>, <code>tj:postgres</code>, <code>tj:blob</code>, <code>tj proxy</code> sharding, device plugins (<code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>), WebRTC screen sharing, Whiteboard canvas, desktop hosts, audit log, and encryption add zero bytes to non-opting-in apps.</span>
+            <span>Opt-in <code>tj-gfx</code> (<code>wgpu</code>), <code>gfx.js</code>, <code>tj:duckdb</code>, <code>tj:postgres</code>, <code>tj:vector</code>, <code>tj:cassandra</code>, <code>tj:graph</code>, <code>tj:blob</code>, <code>tj proxy</code> sharding, device plugins (<code>files</code>, <code>notifications</code>, <code>location</code>, <code>camera</code>), WebRTC screen sharing, Whiteboard canvas, desktop hosts, audit log, and encryption add zero bytes to non-opting-in apps.</span>
           </div>
           <div class="num-card">
             <b>6 native targets</b>
@@ -1963,6 +1964,24 @@
               <span class="mini-tag">No borrowed rights</span>
               <span class="mini-tag">Survives restarts</span>
               <span class="mini-tag">examples/refunds</span>
+            </div>
+          </article>
+
+          <article class="tl-item done">
+            <div class="tl-head">
+              <h3>Phase 12 · Vector, Wide-Column &amp; Graph Plugins (<code>tj:vector</code>, <code>tj:cassandra</code>, <code>tj:graph</code>)</h3>
+              <div class="tl-badges">
+                <span class="badge date">Dec 26, 2026</span>
+                <span class="badge done">Shipped</span>
+              </div>
+            </div>
+            <p>Shipped three official out-of-process MCP plugins in <code>mindmakr/tj-plugins</code> with zero changes to <code>tj-core</code> (<code>+0 B</code> on Web, Android, iOS, macOS, and Linux). Install with <code>tj add vector</code>, <code>tj add cassandra</code>, or <code>tj add graph</code>. Local SQLite/JSON dev stores run with no database server in <code>tj dev</code> and <code>tj test</code>; production modes use pure-stdlib HTTPS for Qdrant, Pinecone, Chroma v2, DataStax Astra DB (free and paid), and Neo4j Query API v2 (Aura Free/Paid and Neo4j 5+), plus optional native drivers for Apache Cassandra/ScyllaDB (<code>PreparedStatement</code> CQL) and Bolt (Neo4j Community and Memgraph). Each ships read-only, TLS, and redirect-refusal defaults, optional OpenAI/Ollama/Gemini embeddings (<code>tj:vector</code>), and an HMAC webhook sink that honors <code>state: null</code> GDPR/PDPL erasures (19 Official packages total).</p>
+            <div class="tl-pills">
+              <span class="mini-tag">tj:vector</span>
+              <span class="mini-tag">tj:cassandra</span>
+              <span class="mini-tag">tj:graph</span>
+              <span class="mini-tag">0 B core</span>
+              <span class="mini-tag">19 Official packages</span>
             </div>
           </article>
 
